@@ -39,12 +39,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", required=True)
     ap.add_argument("--reinstall", action="store_true", help="overwrite an already installed folder")
+    ap.add_argument("--allow-running", action="store_true",
+                    help="replace files while Rock Band 3 is running (only safe when that song is not being "
+                         "played; the song list keeps its cached details until the game rescans)")
     a = ap.parse_args()
 
     title = running_title()
     print("console is running:", title)
     if "BLUS30463" in title:
-        raise SystemExit("Rock Band 3 is running - quit it first")
+        if not a.allow_running:
+            raise SystemExit("Rock Band 3 is running - quit it first (or pass --allow-running)")
+        print("WARNING: Rock Band 3 is running; replacing the song's files in place")
 
     pkg = Pkg(a.pkg)
     items = [it for it in pkg.items() if not it["is_dir"] and it["name"].startswith("USRDIR/")]

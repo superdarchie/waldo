@@ -457,6 +457,10 @@ def check_vocals(chart: Chart, tm: TempoMap, I: Issues, mode: str) -> None:
                 lyr.encode("latin-1")
             except UnicodeEncodeError:
                 I.err("vocal_latin1", "lyric is not Latin-1", name, None, n.tick)
+            if len(lyr) > 40:
+                # the Rock Band compiler rejects text events over 255 characters; anything near
+                # that is a recognition artefact (an elongated shout), never a real syllable
+                I.err("vocal_lyric_too_long", f"lyric token is {len(lyr)} characters long", name, None, n.tick)
             core = lyr.rstrip("$%#^-=")
             if any(c in core for c in ',"') or (core.endswith(".") and not _abbrev(core)):
                 I.warn("vocal_punct", "lyric contains , . or \"", name, None, n.tick)
