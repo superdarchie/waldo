@@ -377,6 +377,16 @@ def to_easy(M: dict, cx: _Ctx, sections=None) -> dict:
         if all(abs(t - u) >= gap - 2 for u in kept):
             kept.append(t)
     g = {t: g[t] for t in sorted(kept)}
+    # never empty a bar that Medium plays (a kick-only passage in a hands-only section would
+    # vanish): keep its strongest hits on the downbeat / mid-bar beat as legal shapes
+    have = _bars(g, tm)
+    for bar, ticks in _bars(M, tm).items():
+        if have.get(bar):
+            continue
+        strong = [t for t in ticks if cx.lvl(t) == "downbeat" or (cx.lvl(t) == "beat" and _mid_bar_beat(tm, t))]
+        for t in strong or ticks[:1]:
+            g[t] = legal_shape(M[t], "E")
+    g = {t: g[t] for t in sorted(g)}
     # one kick per bar at fast tempos
     for bar, ticks in _bars(g, tm).items():
         ks = [t for t in ticks if "K" in g[t]]
@@ -387,12 +397,42 @@ def to_easy(M: dict, cx: _Ctx, sections=None) -> dict:
 
 
 # ============================================================================ entry point
-def reduce_all(expert, tempo_map: TempoMap, sections=None, fill_bars=None) -> dict:
+def legal_shape(lanes: str, diff: str) -> str:
+    """The same hit simplified to what `diff` allows (<= 2 pads; M no 3 limbs; E no kick+pad)."""
+    ln = canon_drums(lanes)
+    pads = _pads(ln)
+    if len(pads) > 2:
+        from rb3f.chart.drums import limit_pads
+
+        ln = limit_pads(ln)
+        pads = _pads(ln)
+    if diff == "M" and "K" in ln and len(pads) >= 2:
+        ln = pads
+    if diff == "E" and "K" in ln and pads:
+        ln = pads
+    return canon_drums(_fix_clash(ln))
+
+
+def _protect(lower: dict, upper: dict, keep_ticks, diff: str, cx: "_Ctx") -> None:
+    """Make sure every tick in keep_ticks carries a gem (drum-fill activation notes)."""
+    for t in keep_ticks or ():
+        if t in lower or t not in upper:
+            continue
+        lower[t] = legal_shape(upper[t], diff)
+        if diff == "E":                 # keep Easy's spacing around the restored hit
+            gap = cx.beat(t) // 2
+            for u in [u for u in lower if u != t and abs(u - t) < gap - 2]:
+                lower.pop(u, None)
+
+
+def reduce_all(expert, tempo_map: TempoMap, sections=None, fill_bars=None, keep_ticks=None) -> dict:
     """Expert drum gems ([[tick, lanes]] or DrumGem) -> {"H": [...], "M": [...], "E": [...]}.
 
     `sections`: chart.json `[[tick, "prc_x"]]` or sections.json dicts (used for the Easy
     hands-only / kick-snare choice). `fill_bars`: bars holding the drummer's fills (from
-    `drums.build_expert` report); detected from tom density when omitted.
+    `drums.build_expert` report); detected from tom density when omitted. `keep_ticks`: ticks
+    that must keep a gem on every difficulty (drum-fill ends: Magma rejects a fill with no
+    gem after it), simplified to a legal shape.
     """
     X: dict[int, str] = {}
     for gm in expert:
@@ -402,8 +442,11 @@ def reduce_all(expert, tempo_map: TempoMap, sections=None, fill_bars=None) -> di
     cx = _Ctx(tempo_map)
     fb = set(fill_bars) if fill_bars is not None else detect_fill_bars(X, tempo_map)
     H = to_hard(X, cx, fb)
+    _protect(H, X, keep_ticks, "H", cx)
     M = to_medium(H, cx, fb)
+    _protect(M, H, keep_ticks, "M", cx)
     E = to_easy(M, cx, sections)
+    _protect(E, M, keep_ticks, "E", cx)
     return {k: [[t, v[t]] for t in sorted(v)] for k, v in (("H", H), ("M", M), ("E", E))}
 
 

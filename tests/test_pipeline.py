@@ -47,10 +47,11 @@ def test_chart_builds_everything(song):
     dr = {(s.tick, s.dur) for s in ch.parts["drums"].overdrive}
     assert g & b & dr
     # fills end on a bar line with a gem there and never touch overdrive
-    xs = {gm.tick for gm in ch.parts["drums"].diffs["X"]}
     for f in ch.parts["drums"].fills:
         e = f.tick + f.dur
-        assert tm.bar_start_tick(tm.bar_of(e)) == e and e in xs
+        assert tm.bar_start_tick(tm.bar_of(e)) == e
+        for d in "XHME":                      # Magma: a gem after every fill on every difficulty
+            assert e in {gm.tick for gm in ch.parts["drums"].diffs[d]}, d
         for o in ch.parts["drums"].overdrive:
             assert not (o.tick <= e and f.tick <= o.tick + o.dur)
     # nothing in the last 8 bars

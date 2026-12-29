@@ -116,3 +116,30 @@ def test_harmonix_charts_pass():
         p = config.ROOT / r["mid"]
         rep = V.validate_chart(read_midi(p), mode="corpus", midi_path=p, metrics=False)
         assert not rep["errors"], (p.name, rep["errors"][:3])
+
+
+def test_fill_needs_a_gem_after_it_on_every_difficulty(built):
+    """Magma: "No gems after drum fill at [..] for easy difficulty"."""
+    ch = _add_vocals(built)
+    tm = ch.tempo()
+    d = ch.parts["drums"]
+    assert d.fills
+    f = d.fills[-1]
+    e = f.tick + f.dur
+    d.diffs["E"] = [g for g in d.diffs["E"] if g.tick < e - 10]          # nothing after the fill
+    rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[])
+    it = [i for i in rep["errors"] if i["rule"] == "fill_no_gem_after"]
+    assert it and it[0]["diff"] == "E" and it[0]["part"] == "drums"
+    # hard in corpus mode too (it is a Magma rule, not a house rule)
+    rep = V.validate_chart(ch, mode="corpus", metrics=False)
+    assert "fill_no_gem_after" in rules(rep)
+
+
+def test_fill_end_gem_missing_on_one_difficulty(built):
+    ch = _add_vocals(built)
+    d = ch.parts["drums"]
+    f = d.fills[0]
+    e = f.tick + f.dur
+    d.diffs["M"] = [g for g in d.diffs["M"] if abs(g.tick - e) > 10]
+    rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[])
+    assert any(i["rule"] == "fill_no_end_gem" and i["diff"] == "M" for i in rep["errors"])

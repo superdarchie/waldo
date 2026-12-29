@@ -226,7 +226,13 @@ def percussion_plan(qbars: dict, tm: TempoMap, tom_split: dict | None = None) ->
         high_per_bar.append(hc)
     high_dense = sum(1 for h in high_per_bar if h >= 4) >= 0.4 * n_bars
     backbeat_snare = mid_total > 0 and mid_back >= 0.25 * mid_total
-    return {"high_dense": high_dense,
+    # a low drum playing a steady pulse (log drum / surdo ensembles): >= 4 hits in most bars.
+    # Charting every low hit as kick gives a degenerate all-kick part, so the pulse is split
+    # into a kit groove: low hits on beats 1/3 -> kick, on 2/4 -> snare (backbeat), 8th
+    # off-beats -> yellow hat (the steady pulse), accented 16ths -> kick.
+    low_per_bar = sorted(sum(1 for d in slots.values() if "perc_low" in d) for slots in qbars.values())
+    low_dense = bool(low_per_bar) and low_per_bar[len(low_per_bar) // 2] >= 4
+    return {"high_dense": high_dense, "low_dense": low_dense,
             "mid_backbeat_snare": backbeat_snare, "mid_back_share": round(mid_back / max(1, mid_total), 3),
             "tom_split": tom_split or {}}
 
@@ -243,7 +249,18 @@ def percussion_lanes(slot: dict[str, float], off: int, bar_beats_off: list[int],
         out["K"] = max(loud)
     for cls, v in slot.items():
         if cls == "perc_low":
-            out["K"] = max(out.get("K", 0.0), v)
+            if plan.get("low_dense"):
+                if on_beat:
+                    lane = "R" if (off in back and not plan.get("mid_backbeat_snare")) else "K"
+                elif off % 240 == 0:
+                    lane = "Y"
+                elif v >= 0.5:
+                    lane = "K"
+                else:
+                    continue
+                out[lane] = max(out.get(lane, 0.0), v)
+            else:
+                out["K"] = max(out.get("K", 0.0), v)
         elif cls == "perc_high":
             # a dense shaker/stick pulse is charted as its 8th-note pulse (one hand)
             if plan.get("high_dense") and off % 240 and v < 0.85:
@@ -415,13 +432,18 @@ def is_fill_pattern(p: dict, groove: dict | None) -> bool:
 # ============================================================================ playability
 def resolve_crossovers(gems: dict[int, str], tm: TempoMap) -> int:
     """Left-hand toms right of the right hand's hat: drop the hats beside the tom."""
+    import bisect
+
     ticks = sorted(gems)
     fixed = 0
-    for i, t in enumerate(ticks):
+    for t in list(ticks):
+        if t not in gems:                           # removed by an earlier fix in this pass
+            continue
         ln = gems[t]
         if not any(c in ln for c in "bgB") or "Y" in ln or "R" in ln:
             continue
         win = tm.beat_len_at(t) // 2 + 1            # an 8th
+        i = bisect.bisect_left(ticks, t)            # index in the *current* tick list
         prev = [u for u in ticks[max(0, i - 3):i] if t - u <= win and "Y" in gems[u]]
         nxt = [u for u in ticks[i + 1:i + 4] if u - t <= win and "Y" in gems[u]]
         if prev and nxt:

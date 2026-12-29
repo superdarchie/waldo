@@ -113,3 +113,56 @@ def test_reducer_on_a_few_corpus_charts():
     for d in "HME":
         assert res[d]["f1_median"]["*"] >= 0.8, res[d]
         assert not res[d]["violations"], res[d]["violations"]
+
+
+def test_resolve_crossovers_after_deleting_gems():
+    """Regression: the loop used a stale tick list after deleting hat-only gems (KeyError)."""
+    tm = TempoMap([(0, 120.0)], [(0, 4, 4)])
+    gems = {0: "Y", 240: "b", 480: "Y", 720: "b", 960: "Y", 1200: "g", 1440: "Y"}
+    fixed = D.resolve_crossovers(gems, tm)
+    assert fixed >= 1
+    assert all(gems[t] in ("b", "g") for t in (240, 720, 1200))
+    assert all(v for v in gems.values())
+
+
+def test_low_drum_pulse_becomes_a_kit_groove(tmp_path):
+    """Dense perc_low (log-drum pulse) must not chart as an all-kick part."""
+    from rb3f.validate import longest_run
+    from rb3f.model import DrumGem
+
+    tm, res, _a = _build(tmp_path, "logdrum")
+    assert res["report"]["percussion_plan"]["low_dense"]
+    lanes = res["report"]["lanes"]
+    assert lanes.get("R", 0) > 0.5 * lanes["K"] and lanes.get("Y", 0) > 0.5 * lanes["K"]
+    assert lanes.get("b", 0) + lanes.get("g", 0) > 0          # mid figures on toms
+    run, _ = longest_run([DrumGem(t, ln) for t, ln in res["X"]])
+    assert run <= 8, run
+    # backbeat: snare on beats 2 and 4 of most bars
+    back = sum(1 for t, ln in res["X"] if "R" in ln and tm.bar_beat(t)[1] in (2, 4) and tm.bar_beat(t)[2] == 0)
+    assert back > 40
+
+
+def test_keep_ticks_survive_every_difficulty(tmp_path):
+    from rb3f.tab import drum_shape_error
+
+    tm, res, a = _build(tmp_path)
+    X = res["X"]
+    plain = R.reduce_all(X, tm, sections=a["sections"]["sections"])
+    e_ticks = {t for t, _ in plain["E"]}
+    keep = [t for t, ln in X if t not in e_ticks and tm.bar_beat(t)[2] == 0][:6]
+    assert keep
+    red = R.reduce_all(X, tm, sections=a["sections"]["sections"], keep_ticks=keep)
+    for d in "HME":
+        got = dict((t, ln) for t, ln in red[d])
+        for t in keep:
+            assert t in got, (d, t)
+            assert drum_shape_error(d, got[t]) is None
+
+
+def test_easy_never_empties_a_bar_medium_plays():
+    tm = TempoMap([(0, 120.0)], [(0, 4, 4)])
+    X = [[1920 * 4 + 480 * k, "K"] for k in range(16)]              # 4 bars of kick only
+    red = R.reduce_all(X, tm, sections=[[0, "prc_chorus_1"]])
+    bars_m = {tm.bar_of(t) for t, _ in red["M"]}
+    bars_e = {tm.bar_of(t) for t, _ in red["E"]}
+    assert bars_m and bars_m <= bars_e

@@ -175,13 +175,18 @@ def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid
 
 
 # ============================================================================ drum fills
-def place_fills(chart: Chart, tm: TempoMap, musical_fills=None, sections=None) -> dict:
+def place_fills(chart: Chart, tm: TempoMap, musical_fills=None, sections=None, require_all_diffs=True) -> dict:
+    """Drum fill lanes. With require_all_diffs=False only Expert needs the end gem: the caller
+    then re-reduces with `reduce_all(keep_ticks=fill_end_ticks(chart))`."""
     d = chart.parts.get("drums")
     if not isinstance(d, DrumPart) or not d.diffs.get("X"):
         return {"fills": 0}
     X = d.diffs["X"]
     xt = sorted(g.tick for g in X)
     xs = set(xt)
+    # Magma: "No gems after drum fill ... for <diff> difficulty" -> the fill-end gem must exist
+    # on every difficulty (the reducers keep it when told: reduce_all(keep_ticks=...))
+    diff_sets = [{g.tick for g in d.diffs.get(k, [])} for k in (DIFFS if require_all_diffs else ('X',))]
     per_bar = defaultdict(int)
     for t in xt:
         per_bar[tm.bar_of(t)] += 1
@@ -206,8 +211,8 @@ def place_fills(chart: Chart, tm: TempoMap, musical_fills=None, sections=None) -
         if first < 1:
             return False
         end = tm.bar_start_tick(bar + 1)
-        if end not in xs:                       # activation note on the bar line
-            return False
+        if not all(end in dset for dset in diff_sets):
+            return False                        # activation note on the bar line, every difficulty
         start = tm.bar_start_tick(first) if L >= 1 else end - (tm.bar_end_tick(bar) - tm.bar_start_tick(bar)) // 2
         if start < first_od_end:
             return False
@@ -301,3 +306,22 @@ def check_phrases_have_gems(chart: Chart) -> list[str]:
                 if not (i < len(ts) and ts[i] < s.tick + s.dur):
                     out.append(f"{p} {d} phrase at tick {s.tick}")
     return out
+
+
+def fill_end_ticks(chart: Chart) -> list[int]:
+    d = chart.parts.get("drums")
+    return sorted(f.tick + f.dur for f in d.fills) if isinstance(d, DrumPart) else []
+
+
+def drop_unsupported_fills(chart: Chart) -> list[int]:
+    """Remove fills whose end tick lacks a gem on some difficulty (e.g. after a hand edit)."""
+    d = chart.parts.get("drums")
+    if not isinstance(d, DrumPart):
+        return []
+    sets = [{g.tick for g in d.diffs.get(k, [])} for k in DIFFS]
+    keep, dropped = [], []
+    for f in d.fills:
+        e = f.tick + f.dur
+        (keep if all(e in s_ for s_ in sets) else dropped).append(f)
+    d.fills = keep
+    return [f.tick for f in dropped]

@@ -184,3 +184,28 @@ Reference times are shifted with `beatgrid.trim.source_offset_seconds`; scanning
 - Fills before the first overdrive phrase and right before an overdrive bar are suppressed. Songs with dense overdrive get about 3-4 fills/min against the corpus 6.9.
 - The validator's motif consistency compares whole bars exactly, so corpus values are low (p50 about 0.33). Use it as a relative number.
 - Vocals: no generator here. The pipeline only places overdrive on what `vocals_to_chart` returns.
+
+## 4. Follow-up: first production song (`where_you_are`, hand percussion)
+
+- **Magma rejection:** `MIDI Compiler: (PART DRUMS): No gems after drum fill at [98:1:000] for easy difficulty`. Easy hands-only mode had removed a kick-only outro.
+
+  How it is prevented now:
+  1. `place_fills` first requires an Expert gem at the fill end.
+  2. The pipeline then re-reduces the drums with `reduce_all(keep_ticks=fill ends)`. Every tier keeps that gem in a legal shape (`legal_shape`: at most 2 pads, no 3 limbs on Medium, no kick+pad on Easy).
+  3. Easy never empties a bar that Medium plays.
+  4. `drop_unsupported_fills` removes any fill still lacking an end gem, for example after a hand edit.
+
+  New validator rules:
+  - `fill_no_gem_after` (the Magma rule) is hard in both modes. The corpus has 0 Harmonix violations.
+  - `fill_no_end_gem` (a gem exactly at the fill end on every difficulty) is a house rule: hard for our charts, a warning on the corpus (447 corpus hits).
+
+  After the fix `where_you_are`, `test_starman` and `test_yourewelcome` built with `--force --no-dist`. Magma reported no errors.
+- **Percussion mapping:** `drums.json` has perc_low 623 / perc_mid 264 / perc_high 45 hits. The old charter produced a degenerate all-kick part: a 35-gem kick run, entropy 0.9-1.2. A new `low_dense` plan applies when the median bar has 4 or more perc_low hits:
+  - low hits on beats 1/3 → kick;
+  - low hits on beats 2/4 → snare (backbeat);
+  - 8th off-beats → yellow (the steady pulse);
+  - loud 16ths → kick;
+  - mid log-drum figures → b/g toms by brightness.
+
+  Result: longest run 5, entropy 2.31, and every section has K, R and Y with toms in the figures.
+- `resolve_crossovers` stale-list crash: kept the coordinator's fix and added a regression test.

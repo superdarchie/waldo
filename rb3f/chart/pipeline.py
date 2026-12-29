@@ -255,6 +255,20 @@ def clean_tail(chart: Chart, tm: TempoMap, rep: dict) -> None:
         rep["dropped_tail"] = dropped
 
 
+def _fills_and_rereduce(chart, tm, fill_bars, sections_json, report, od_mod, reduce_drums) -> dict:
+    """Place fills where Expert has the activation gem, then re-reduce the drums so every
+    difficulty keeps that gem (Magma: "No gems after drum fill ... for easy difficulty")."""
+    res = od_mod.place_fills(chart, tm, musical_fills=fill_bars, require_all_diffs=False)
+    d = chart.parts.get("drums")
+    if isinstance(d, DrumPart) and d.fills:
+        X = [[g.tick, g.lanes] for g in d.diffs["X"]]
+        red = reduce_drums.reduce_all(X, tm, sections=chart.sections or sections_json.get("sections"),
+                                      fill_bars=sorted(fill_bars or []),
+                                      keep_ticks=od_mod.fill_end_ticks(chart))
+        d.diffs = drum_diffs(X, red)
+    return res
+
+
 # ============================================================================ main
 def build_chart(slug: str, only: str | None = None, only_reduce: str | None = None, log=print) -> dict:
     from rb3f.chart import drums as drums_mod
@@ -343,7 +357,8 @@ def build_chart(slug: str, only: str | None = None, only_reduce: str | None = No
         if isinstance(p, DrumPart):
             X = [[g.tick, g.lanes] for g in p.diffs["X"]]
             fb = (old_report.get("parts", {}).get("drums", {}).get("expert", {}) or {}).get("fill_bars")
-            red = reduce_drums.reduce_all(X, tm, sections=chart.sections, fill_bars=fb)
+            red = reduce_drums.reduce_all(X, tm, sections=chart.sections, fill_bars=fb,
+                                          keep_ticks=od_mod.fill_end_ticks(chart))
             p.diffs = drum_diffs(X, red)
         elif isinstance(p, FivePart):
             X = [list(g) for g in p.diffs["X"]]
@@ -370,7 +385,7 @@ def build_chart(slug: str, only: str | None = None, only_reduce: str | None = No
     if not partial:
         fb = set(report["parts"].get("drums", {}).get("expert", {}).get("fill_bars", []))
         report["overdrive"] = od_mod.place_overdrive(chart, tm, fills_avoid=fb)
-        report["fills"] = od_mod.place_fills(chart, tm, musical_fills=fb)
+        report["fills"] = _fills_and_rereduce(chart, tm, fb, sections_json, report, od_mod, reduce_drums)
         report["vocal_overdrive"] = od_mod.place_vocal_overdrive(chart, tm)
     elif only:
         if only == "vocals":
@@ -380,7 +395,11 @@ def build_chart(slug: str, only: str | None = None, only_reduce: str | None = No
             fb = set(report["parts"].get("drums", {}).get("expert", {}).get("fill_bars", []))
             report["overdrive"] = od_mod.place_overdrive(chart, tm, parts=[only], keep=others, fills_avoid=fb)
             if only == "drums":
-                report["fills"] = od_mod.place_fills(chart, tm, musical_fills=fb)
+                report["fills"] = _fills_and_rereduce(chart, tm, fb, sections_json, report, od_mod, reduce_drums)
+    gone = od_mod.drop_unsupported_fills(chart)
+    if gone:
+        report["fills_dropped_no_end_gem"] = gone
+        log(f"  WARNING: dropped {len(gone)} drum fill(s) whose end gem is missing on some difficulty")
     lost = od_mod.check_phrases_have_gems(chart)
     if lost:
         report["overdrive_without_gems"] = lost[:20]

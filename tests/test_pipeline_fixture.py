@@ -81,6 +81,15 @@ def make_song(songs_dir, slug: str = "synth_song", kit: str = "kit", seed: int =
                         hit(_t(b, 3 + k / 4 + 0.5), cls, 0.8)
                 if rnd.random() < 0.3:        # ghost detection
                     hits.append({"t": round(_t(b, 2.75), 4), "cls": "snare", "vel": 0.2})
+            elif kit == "logdrum":
+                # low drum pulse on every 8th (accent on 1), off-beat mid log-drum figures,
+                # a few high clicks: the "where_you_are" shape
+                for k in range(8):
+                    hit(_t(b, 1 + k / 2), "perc_low", 0.9 if k == 0 else 0.4)
+                for beat in (1.75, 4.5, 4.75):
+                    hit(_t(b, beat), "perc_mid", 0.5)
+                if b % 4 == 0:
+                    hit(_t(b, 1.5), "perc_high", 0.6)
             else:
                 for k in range(16):
                     beat = 1 + k / 4
@@ -93,7 +102,7 @@ def make_song(songs_dir, slug: str = "synth_song", kit: str = "kit", seed: int =
                     for k in range(4):
                         hit(_t(b, 3 + k / 4), "perc_mid", 0.6)
     hits.sort(key=lambda h: h["t"])
-    (an / "drums.json").write_text(json.dumps({"hits": hits, "kit": kit, "classes": sorted({h["cls"] for h in hits}),
+    (an / "drums.json").write_text(json.dumps({"hits": hits, "kit": "kit" if kit == "kit" else "percussion", "classes": sorted({h["cls"] for h in hits}),
                                                "class_map_note": "synthetic"}))
     if with_notes:
         scale = {"guitar": [64, 67, 69, 71, 74], "bass": [40, 43, 45, 47, 50], "keys": [72, 76, 79, 81, 84]}

@@ -1,0 +1,110 @@
+"""Speech recognition on the lead-vocal stem: faster-whisper (large-v3) in the isolated env
+R:\\envs\\asr, called as a subprocess. The transcript travels over the subprocess's stdout
+pipe straight into memory; it is never printed or written outside the song's vocals.json.
+
+Sung-vocal tuning:
+* decode only inside vocal-activity clips taken from the lead stem's energy (no decoding
+  of instrumental passages, which is where Whisper hallucinates);
+* condition_on_previous_text=False (no runaway repetition), temperature fallback,
+  compression-ratio / log-prob / no-speech thresholds, hallucination_silence_threshold;
+* every word is later cross-checked against voiced audio (rb3f.vocals.words).
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from rb3f.vocals.common import (ASR_PY, HOP, MODELS, SR16, TORCH_LIB, SongPaths, frame_db, log, wait_for_gpu)
+
+WORKER = Path(__file__).with_name("asr_worker.py")
+DEFAULT_MODEL = "large-v3"
+
+
+def activity_clips(x16: np.ndarray, rel_db: float = -32.0, merge_gap: float = 2.5, pad: float = 0.6,
+                   min_len: float = 0.25, max_len: float = 28.0) -> list[list[float]]:
+    db = frame_db(x16)
+    act = db[db > -70]
+    ref = float(np.percentile(act, 95)) if len(act) else -20.0
+    m = db > ref + rel_db
+    spans = []
+    on = None
+    for i, v in enumerate(m):
+        if v and on is None:
+            on = i
+        elif not v and on is not None:
+            spans.append([on * HOP, i * HOP])
+            on = None
+    if on is not None:
+        spans.append([on * HOP, len(m) * HOP])
+    spans = [s for s in spans if s[1] - s[0] >= 0.05]
+    merged: list[list[float]] = []
+    for s in spans:
+        if merged and s[0] - merged[-1][1] < merge_gap:
+            merged[-1][1] = s[1]
+        else:
+            merged.append(list(s))
+    dur = len(x16) / SR16
+    out = []
+    for a, b in merged:
+        if b - a < min_len:
+            continue
+        a, b = max(0.0, a - pad), min(dur, b + pad)
+        # split very long clips at their quietest point so each fits one Whisper window
+        while b - a > max_len:
+            lo, hi = int((a + max_len * 0.6) / HOP), int((a + max_len) / HOP)
+            cut = (lo + int(np.argmin(db[lo:hi]))) * HOP if hi > lo else a + max_len
+            out.append([round(a, 2), round(cut, 2)])
+            a = cut
+        out.append([round(a, 2), round(b, 2)])
+    return out
+
+
+def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model: str = DEFAULT_MODEL,
+               compute_type: str = "int8_float16", clips=None) -> dict:
+    if not ASR_PY.exists():
+        raise RuntimeError(f"ASR env missing: {ASR_PY} (see docs/VOCALS_NOTES.md for the install command)")
+    p.work.mkdir(parents=True, exist_ok=True)
+    npy = p.work / "lead_16k_asr.npy"
+    np.save(npy, x16.astype(np.float32))
+    clips = clips if clips is not None else activity_clips(x16)
+    device = "cuda" if wait_for_gpu(3000 if "int8" in compute_type else 4500, timeout_s=1800) else "cpu"
+    if device == "cpu":
+        compute_type = "int8"
+        log("ASR falls back to CPU (GPU memory short)")
+    local = MODELS / "whisper" / model           # pre-downloaded snapshot (HF cache paths resolve the
+    model_ref = str(local) if (local / "model.bin").exists() else model   # subst drive and hit MAX_PATH)
+    req = {"audio_npy": str(npy), "model": model_ref, "device": device, "compute_type": compute_type,
+           "download_root": str(MODELS / "whisper"), "hf_home": str(MODELS / "hf"),
+           "dll_dirs": [str(TORCH_LIB)], "language": language, "clips": clips, "beam_size": 5,
+           "temperature": [0.0, 0.2, 0.4, 0.6], "compression_ratio_threshold": 2.2,
+           "log_prob_threshold": -1.0, "no_speech_threshold": 0.6,
+           "hallucination_silence_threshold": 2.0, "vad_filter": False}
+    rq = p.work / "asr_request.json"
+    rq.write_text(json.dumps(req), encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    log(f"ASR: faster-whisper {model} ({compute_type}, {device}) on {len(clips)} vocal clips "
+        f"covering {sum(b - a for a, b in clips):.0f} s")
+    r = subprocess.run([str(ASR_PY), "-I", str(WORKER), str(rq)], stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=env)
+    for line in r.stderr.decode("utf-8", "replace").splitlines():
+        if line.startswith("[asr]"):
+            log(line[6:])
+    if r.returncode != 0:
+        tail = [l for l in r.stderr.decode("utf-8", "replace").splitlines() if "Error" in l or "error" in l][-5:]
+        raise RuntimeError("ASR worker failed: " + " | ".join(tail))
+    res = json.loads(r.stdout.decode("utf-8"))
+    res["clips"] = clips
+    res["device"] = device
+    res["model"] = model
+    try:
+        npy.unlink()
+    except OSError:
+        pass
+    nw = sum(len(s["words"]) for s in res["segments"])
+    log(f"ASR: {len(res['segments'])} segments, {nw} words in {res.get('wall_s')} s")
+    return res

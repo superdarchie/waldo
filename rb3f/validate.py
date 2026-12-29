@@ -403,6 +403,7 @@ def check_drums(p: DrumPart, tm: TempoMap, I: Issues, end: int | None, mode: str
     # fills
     X = p.diffs.get("X", [])
     xt = [g.tick for g in X]
+    dts = {d: sorted(g.tick for g in p.diffs.get(d, [])) for d in DIFFS}
     coda = None
     for f in p.fills:
         e = f.tick + f.dur
@@ -427,9 +428,14 @@ def check_drums(p: DrumPart, tm: TempoMap, I: Issues, end: int | None, mode: str
         for r in p.rolls + p.swells:
             if r.tick < e and f.tick < r.tick + r.dur:
                 I.warn("fill_over_roll", "fill over a roll lane", name, None, f.tick)
-        i = bisect.bisect_left(xt, e - 10)
-        if not (i < len(xt) and xt[i] <= e + 10):
-            I.warn("fill_no_end_gem", "no Expert gem where the fill ends (activation note)", name, None, f.tick)
+        for d in DIFFS:
+            dt = dts[d]
+            i = bisect.bisect_left(dt, e - 10)
+            if i >= len(dt):
+                # Magma: "MIDI Compiler: (PART DRUMS): No gems after drum fill at [..] for easy difficulty"
+                I.err("fill_no_gem_after", f"no gem after the fill on {d} (Magma rejects this)", name, d, f.tick)
+            elif dt[i] > e + 10:
+                I.style("fill_no_end_gem", f"no gem where the fill ends on {d} (activation note)", name, d, f.tick)
 
 
 # ============================================================================ vocals
