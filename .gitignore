@@ -49,3 +49,6 @@ build/
 *.ark
 *.iso
 !tests/data/*.mid
+
+# audio-stage evaluation outputs derived from console songs
+corpus/audio_tests/
