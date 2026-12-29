@@ -218,10 +218,25 @@ onsets (median |ms|), percentage of gems with no audible onset nearby.
 
 ## 8. Build / deploy facts
 
-- Onyx project: `song.yml` + `notes.mid` + stems + `cover.png`; build PS3 PKG with the hidden
-  target `onyx debug song.yml gen/target/<target>/rb3-ps3.pkg` (plain `onyx build` only makes Xbox
-  CONs). Onyx adds lipsync, venue (via bundled Magma), BEAT/[end] if missing, pro-keys placeholder,
-  and re-encrypts for PS3. Use Onyx >= 20261111 (earlier builds made PS3 songs hang at the end).
-- Folder name on the console is derived by Onyx (`O<hash><TITLE><ARTIST>`, <= 27 chars).
+Verified by running Onyx (details and the exact recipe: `docs/BUILD_NOTES.md`):
+- Onyx project: `song.yml` + `notes.mid` + stems + `cover.png`; build the PS3 PKG with the hidden
+  target `onyx debug song.yml gen/target/rb3/rb3-ps3.pkg` (plain `onyx build` only makes Xbox
+  CONs). Use Onyx >= 20261111 (earlier builds made PS3 songs hang at the end).
+- **Onyx cannot build under `R:\`**: it resolves the `subst` alias back to the 180-character real
+  path and fails on MAX_PATH. `rb3f build` copies the project to a short real directory
+  (`%TEMP%\rb3fb\<slug>\`) and builds there. A 4-minute song builds in about 40 s.
+- We must author: Expert gems for every part, vocals/harmonies, real practice-section names.
+  Onyx + bundled Magma generate: H/M/E reductions when a lower difficulty is absent, BEAT,
+  `[music_start]`/`[music_end]`/`[end]`, drum mix events, drum/keys animations, venue, lipsync, and
+  pro-keys tracks (as an unplayable rank-0 placeholder). We still write our own reductions, BEAT
+  and events so the chart is what we validated; Onyx's reducer is the fallback and the benchmark.
+- With `magma: require` any Magma error fails the build in about a second (use it; `try` packages
+  an invalid chart anyway). Gems before 2.5 s are **not** rejected: Onyx silently pads the whole
+  song by a second, so our validator must enforce the lead-in itself.
+- Genre and sub-genre must be RB3 symbols that belong together, or Onyx falls back to `other`.
+- Folder name on the console: `"O" + hash + TITLE + ARTIST`, ASCII letters/digits, uppercase,
+  27 characters; the hash depends on song-id, title, artist and target options (not on the MIDI or
+  audio). `build.json` records the folder read back from the built PKG; deploy uses that.
+- Song IDs: a third-party custom already sits at 1962600299, so allocation starts at 1962600300.
 - Deploy: upload PKG to `/dev_hdd0/packages/`, then `GET http://<ip>/install.ps3/dev_hdd0/packages/<file>`
   (installs and deletes the PKG). The console must be on the XMB.
