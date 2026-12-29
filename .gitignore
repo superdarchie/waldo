@@ -1,0 +1,51 @@
+# --- never commit: other people's music, game files, console data, secrets ---
+# songs pulled from the console (charts, audio, art) and anything derived from them
+corpus/ps3_raw/
+corpus/mid/
+corpus/library.json
+corpus/library.csv
+corpus/ps3_inventory.json
+# per-song working folders: source audio, stems, analysis, charts, built packages
+songs/
+input/
+dist/
+queue.csv
+# console backups and the Deluxe / Onyx downloads
+ps3/
+tools/
+# credentials and machine-specific config
+credentials/
+config.yaml
+*.json.key
+google_service_account*.json
+
+# --- environments, model weights and caches ---
+.venv/
+envs/
+models/
+tmp/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+*.part
+*.tmp
+
+# --- large binary formats, wherever they turn up ---
+*.wav
+*.ogg
+*.mogg
+*.mp3
+*.m4a
+*.flac
+*.mp4
+*.mkv
+*.pkg
+*.edat
+*.mid
+*.milo_ps3
+*.png_ps3
+*.ark
+*.iso
+!tests/data/*.mid

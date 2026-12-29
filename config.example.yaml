@@ -1,0 +1,33 @@
+# Copy to config.yaml and edit. Every key below mirrors rb3f.config.DEFAULTS;
+# anything you leave out keeps its default.
+
+ps3:
+  ip: 10.0.0.246                     # console address (webMAN MOD FTP + HTTP)
+  ftp_port: 21
+  game_dir: /dev_hdd0/game/BLUS30463 # Rock Band 3 install folder
+  packages_dir: /dev_hdd0/packages   # PKGs are uploaded here, then installed
+  webman_install: install.ps3        # webMAN URL verb used to install a PKG
+
+song_id:
+  min: 1950000000                    # range new custom song IDs are drawn from
+  max: 1999999999
+
+audio:
+  sample_rate: 44100                 # Hz of the working mix/stems
+  min_lead_in_sec: 3.0               # first music no earlier than this (Magma rule)
+  tail_silence_sec: 4.0              # silence appended after the music
+
+author: RB3 Custom Factory           # shown in the Library "Author" column
+
+# Folders searched (recursively) for the audio file of a queued song, in addition to R:\input.
+# The factory never downloads audio; use files you own.
+music_library:
+  - C:/Users/you/Music
+  # - D:/Music/FLAC
+
+google_sheets:
+  enabled: false                     # false -> local queue.csv / corpus/library.csv are used
+  spreadsheet_id: ""                 # the long id in https://docs.google.com/spreadsheets/d/<ID>/edit
+  credentials_file: credentials/google_service_account.json   # relative to R:\ (or absolute); a SECRET
+  library_tab: Library
+  queue_tab: Request Queue
