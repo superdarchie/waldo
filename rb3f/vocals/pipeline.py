@@ -82,9 +82,162 @@ def _mfcc(x16: np.ndarray) -> np.ndarray | None:
         return None
 
 
+def _r3(v):
+    return None if v is None else round(float(v), 3)
+
+
+def _syllables_and_notes(words: list[dict], trk: dict) -> None:
+    W.extend_through_voicing(words, trk)
+    W.place_syllables(words, trk)
+    for w in words:
+        for s in w["syllables"]:
+            notes.analyse_syllable(s, trk)
+
+
+def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
+    out_ph = []
+    for ph in phr:
+        ow = []
+        for w in ph["words"]:
+            sy = []
+            for s in w["syllables"]:
+                unp = bool(w.get("unpitched"))
+                d = {"text": s["text"] + s["join"], "t0": _r3(s["t0"]), "t1": _r3(s["t1"]),
+                     "pitch": None if unp else (None if s.get("pitch") is None else round(float(s["pitch"]), 2)),
+                     "voiced": bool(s.get("voiced"))}
+                if not unp and len(s.get("notes", [])) > 1:
+                    d["notes"] = s["notes"]
+                    cnt["mel"] += 1
+                if unp and s.get("pitch") is not None:
+                    d["pitch_est"] = round(float(s["pitch"]), 2)
+                d["stable"] = round(float(s.get("stable_frac", 0.0)), 2)
+                sy.append(d)
+                cnt["syl"] += 1
+            ow.append({"text": w["text"], "t0": _r3(w["t0"]), "t1": _r3(w["t1"]), "conf": _r3(w.get("conf")),
+                       "syllables": sy})
+        d = {"t0": _r3(ph["t0"]), "t1": _r3(ph["t1"]), "words": ow, "spoken": bool(ph.get("spoken")),
+             "singer_hint": ph.get("singer_hint"), "median_pitch": _r3(ph.get("median_pitch")),
+             "speech_features": ph.get("speech_features"), "singer_mix": ph.get("singer_mix")}
+        for k in ("voice_role", "follow_stream", "overlap_share", "blanked_s", "words_moved", "words_dropped"):
+            if k in ph:
+                d[k] = ph[k]
+        out_ph.append(d)
+    return out_ph
+
+
+def _reset_words(ws: list[dict]) -> list[dict]:
+    out = []
+    for w in ws:
+        w2 = {k: v for k, v in w.items() if k not in ("syllables", "unpitched")}
+        w2["t0"], w2["t1"] = w["ctc_t0"], w["ctc_t1"]
+        out.append(w2)
+    return out
+
+
+def _ensemble(p: SongPaths, phr: list[dict], trk: dict, dur: float, promoted: list) -> tuple[dict, list, list]:
+    """Solo-line selection for songs with several lead voices (see rb3f/vocals/voices.py)."""
+    from rb3f.vocals import voices as V
+
+    trks = V.stream_tracks(V.split_voices(p), len(trk["f0"]))
+    quiet = V.quiet_passage(p, dur)
+    ov_spans = V.spans(trks["overlap"], V.MIN_OVERLAP, merge=0.3)
+    log(f"ensemble: {len(ov_spans)} overlap spans ({sum(b - a for a, b in ov_spans):.1f} s); quiet passage {quiet}")
+    st = {"words_kept": 0, "words_moved_to_harmony_line": 0, "words_dropped_unattributable": 0,
+          "overlap_frames_followed": 0, "frames_blanked": 0, "phrases_split": 0}
+    new_phr, lines, extra = [], [], []
+    trim_tot: dict = {}
+    for ph in phr:
+        info = V.phrase_role(ph, trks, quiet, promoted, dur / 2)
+        adj, c = V.adjusted_track(trk, trks, info["follow"], info["other"], ph["t0"] - 0.3, ph["t1"] + 0.3)
+        st["overlap_frames_followed"] += c["overlap_frames"]
+        st["frames_blanked"] += c["blanked_frames"]
+        keep, moved = [], []
+        f_med = info["streams"][info["follow"]]["med"]
+        n_moved0, n_drop0 = st["words_moved_to_harmony_line"], st["words_dropped_unattributable"]
+        for w in _reset_words(ph["words"]):
+            m = V.word_matches(w, trks, info["follow"], info["other"], f_med)
+            if m == "keep":
+                keep.append(w)
+            elif m == "other":
+                moved.append(w)
+            else:
+                st["words_dropped_unattributable"] += 1
+        # split where removing words left a long hole (never one phrase across a silence)
+        parts, cur = [], []
+        for w in keep:
+            if cur and w["t0"] - cur[-1]["t1"] > 1.6:
+                parts.append(cur)
+                cur = []
+            cur.append(w)
+        if cur:
+            parts.append(cur)
+        st["phrases_split"] += max(0, len(parts) - 1)
+        for ws in parts:
+            _syllables_and_notes(ws, adj)
+            q = {"t0": ws[0]["t0"], "t1": ws[-1]["t1"], "words": ws, "singer_hint": ph.get("singer_hint"),
+                 "voice_role": info["role"], "follow_stream": info["follow"], "overlap_share": info["overlap_share"],
+                 "singer_mix": ph.get("singer_mix"), "streams": info["streams"], "_src": ph,
+                 "blanked_s": round(c["blanked_frames"] * 0.01, 2)}
+            notes.decide_spoken([q], adj)
+            notes.fix_octaves([q])
+            one = [q]
+            t = notes.trim_to_voicing(one, adj)
+            for k, v in t.items():
+                trim_tot[k] = round(trim_tot.get(k, 0) + v, 2)
+            if one:
+                ps = [s["pitch"] for w in q["words"] for s in w["syllables"] if s.get("pitch") is not None]
+                q["median_pitch"] = float(np.median(ps)) if ps else None
+                q.pop("streams", None)
+                new_phr.append(q)
+                st["words_kept"] += len(q["words"])
+        # the other voice: its own words as a harmony line (if clean), else its notes as candidates
+        if moved:
+            oadj, _ = V.adjusted_track(trk, trks, info["other"], info["follow"], ph["t0"] - 0.3, ph["t1"] + 0.3)
+            _syllables_and_notes(moved, oadj)
+            hl = {"t0": moved[0]["t0"], "t1": moved[-1]["t1"], "words": moved, "role": "other_voice",
+                  "stream": info["other"], "spoken": False}
+            one = [hl]
+            notes.trim_to_voicing(one, oadj)
+            nsy = sum(len(w["syllables"]) for w in hl["words"]) if one else 0
+            vf = np.mean([s.get("voiced_frac", 0) for w in hl["words"] for s in w["syllables"]]) if nsy else 0
+            if one and nsy >= 3 and vf >= 0.6:
+                lines.append(hl)
+                st["words_moved_to_harmony_line"] += len(hl["words"])
+            else:
+                st["words_dropped_unattributable"] += len(moved)
+        if info["overlap_share"] > 0:
+            extra.extend(V.other_stream_notes(trks, info["other"], ph["t0"], ph["t1"]))
+        first = True
+        for q in new_phr:
+            if q.get("_src") is ph:
+                q["words_moved"] = st["words_moved_to_harmony_line"] - n_moved0 if first else 0
+                q["words_dropped"] = st["words_dropped_unattributable"] - n_drop0 if first else 0
+                q.pop("_src", None)
+                first = False
+    new_phr.sort(key=lambda q: q["t0"])
+    for a, b in zip(new_phr, new_phr[1:]):           # words were re-extended per phrase: no overlaps
+        lim = b["t0"] - 0.03
+        if a["t1"] > lim:
+            w = a["words"][-1]
+            s = w["syllables"][-1]
+            s["t1"] = max(s["t0"] + 0.05, lim)
+            for x in s.get("notes", []):
+                x["t1"] = min(x["t1"], s["t1"])
+            s["notes"] = [x for x in s.get("notes", []) if x["t1"] - x["t0"] >= 0.03]
+            w["t1"] = a["t1"] = s["t1"]
+    phr[:] = new_phr
+    roles = {}
+    for q in new_phr:
+        roles[q["voice_role"]] = roles.get(q["voice_role"], 0) + 1
+    log(f"ensemble: roles {roles}; " + ", ".join(f"{k} {v}" for k, v in st.items()))
+    ens = {"model": V.MODEL, "overlap_spans": ov_spans, "quiet_passage": quiet, "roles": roles, **st,
+           "harmony_lines": len(lines), "other_stream_candidates": len(extra), "_trim": trim_tot}
+    return ens, lines, extra
+
+
 def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool = True,
             write: bool = True, language: str | None = None, harmonies: bool = True,
-            asr_model: str = "large-v3") -> dict:
+            asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -141,11 +294,9 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
 
     words = W.voice_check(words, trk)
     W.fix_order(words)
-    W.extend_through_voicing(words, trk)
-    W.place_syllables(words, trk)
     for w in words:
-        for s in w["syllables"]:
-            notes.analyse_syllable(s, trk)
+        w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
+    _syllables_and_notes(words, trk)
 
     # 5. phrases (needed before the spoken decision, which is phrase-level)
     feats = PH.word_features(words, mf, trk["midi"])
@@ -157,11 +308,12 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     phr = []
     for g in groups:
         ws = [words[i] for i in g]
-        phr.append({"t0": ws[0]["t0"], "t1": ws[-1]["t1"], "words": ws})
+        phr.append({"t0": ws[0]["t0"], "t1": ws[-1]["t1"], "words": ws, "_g": g})
     notes.decide_spoken(phr, trk)
     n_oct = notes.fix_octaves(phr)
     pfeats, wfeats = [], []
-    for g, ph in zip(groups, phr):
+    for ph in phr:
+        g = ph.pop("_g")
         ps = [s["pitch"] for w in ph["words"] for s in w["syllables"] if s.get("pitch") is not None]
         ph["median_pitch"] = float(np.median(ps)) if ps else None
         fs = [feats[i] for i in g if feats[i] is not None]
@@ -170,40 +322,28 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     voices = PH.singer_hints(phr, pfeats, wfeats)
     log(f"voices: {voices.get('k')} clusters (silhouette {voices.get('silhouette')})")
 
+    # 5b. ensemble numbers: one coherent solo line, other simultaneous voices to harmony
+    ens = None
+    harmony_lines: list[dict] = []
+    extra_back: list[dict] = []
+    if ensemble is True or (ensemble is None and song.get("ensemble")):
+        ens, harmony_lines, extra_back = _ensemble(p, phr, trk, dur, promoted)
+
+    # 5c. no tube without a voice
+    trim = notes.trim_to_voicing(phr, trk) if ens is None else ens.pop("_trim")
+    log("tail trim: " + ", ".join(f"{k} {v}" for k, v in trim.items()))
+
     # 6. backing
     back = []
     if harmonies and p.stem("vocals_backing").exists():
         xb = cached_mono16(p, "vocals_backing")
         back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"])
+    back = sorted(back + extra_back, key=lambda b: (b["t"], b["pitch"]))
 
     # ---------------------------------------------------------------- assemble vocals.json
-    def r3(v):
-        return None if v is None else round(float(v), 3)
-
-    out_ph = []
-    n_syl = n_mel = 0
-    for ph in phr:
-        ow = []
-        for w in ph["words"]:
-            sy = []
-            for s in w["syllables"]:
-                unp = bool(w.get("unpitched"))
-                d = {"text": s["text"] + s["join"], "t0": r3(s["t0"]), "t1": r3(s["t1"]),
-                     "pitch": None if unp else (None if s.get("pitch") is None else round(float(s["pitch"]), 2)),
-                     "voiced": bool(s.get("voiced"))}
-                if not unp and len(s.get("notes", [])) > 1:
-                    d["notes"] = s["notes"]
-                    n_mel += 1
-                if unp and s.get("pitch") is not None:
-                    d["pitch_est"] = round(float(s["pitch"]), 2)
-                d["stable"] = round(float(s.get("stable_frac", 0.0)), 2)
-                sy.append(d)
-                n_syl += 1
-            ow.append({"text": w["text"], "t0": r3(w["t0"]), "t1": r3(w["t1"]), "conf": r3(w.get("conf")),
-                       "syllables": sy})
-        out_ph.append({"t0": r3(ph["t0"]), "t1": r3(ph["t1"]), "words": ow, "spoken": bool(ph["spoken"]),
-                       "singer_hint": ph.get("singer_hint"), "median_pitch": r3(ph.get("median_pitch")),
-                       "speech_features": ph.get("speech_features"), "singer_mix": ph.get("singer_mix")})
+    cnt = {"syl": 0, "mel": 0}
+    out_ph = _serialise(phr, cnt)
+    n_syl, n_mel = cnt["syl"], cnt["mel"]
 
     pitched = [s["pitch"] for ph in out_ph for w in ph["words"] for s in w["syllables"] if s["pitch"] is not None]
     med = float(np.median(pitched)) if pitched else None
@@ -224,6 +364,11 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                    "asr": None if asr_raw is None else f"faster-whisper 1.2.1 {asr_raw.get('model')} ({asr_raw.get('compute_type')})",
                    "syllables": "CMUdict 0.7b counts + pyphen 0.19 en_US", "backing": "basic-pitch 0.4.0 ONNX"},
     }
+    res["summary"]["tail_trim"] = trim
+    if ens is not None:
+        res["harmony_lines"] = [{"role": hl["role"], "stream": hl["stream"], "phrases": _serialise([hl], {"syl": 0, "mel": 0})}
+                                for hl in harmony_lines]
+        res["ensemble"] = ens
     if asr_raw is not None:
         res["asr_raw"] = asr_raw            # raw transcript kept only here (reused by --reuse-asr)
     s = res["summary"]
@@ -233,7 +378,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if write:
         config.save_json(p.vocals_json, res, indent=None)
         song = config.load_json(p.song_json, default={}) if p.song_json.exists() else {}
-        if song:
+        if song and update_song:
             song["lyrics_source"] = "file" if source == "file" else ("asr" if source == "asr" else song.get("lyrics_source"))
             config.save_song(slug, song)
             config.mark_stage(slug, "vocals", f"{s['phrases']} phrases, {s['syllables']} syllables, source {source}"

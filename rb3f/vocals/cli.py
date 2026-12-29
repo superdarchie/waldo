@@ -9,12 +9,13 @@ def cmd_vocals(a):
 
     t0 = time.time()
     analyse(a.slug, reuse_asr=not a.fresh_asr, language=a.language, harmonies=not a.no_harmony,
-            asr_model=a.asr_model)
+            asr_model=a.asr_model, ensemble={"on": True, "off": False, "auto": None}[a.voices],
+            update_song=not a.analysis_only)
     from rb3f import config
     from rb3f.timing import TempoMap
 
     bgp = config.song_dir(a.slug) / "analysis" / "beatgrid.json"
-    if a.chart:
+    if a.chart and not a.analysis_only:
         from rb3f.vocals.tochart import write_into_chart
 
         write_into_chart(a.slug)
@@ -23,7 +24,7 @@ def cmd_vocals(a):
         # suggestions to song.json (chart.json is left to `rb3f chart`)
         from rb3f.vocals.tochart import vocals_to_chart
 
-        parts = vocals_to_chart(a.slug, TempoMap.from_beatgrid(config.load_json(bgp)))
+        parts = vocals_to_chart(a.slug, TempoMap.from_beatgrid(config.load_json(bgp)), update_song=not a.analysis_only)
         v = parts["vocals"]
         print(f"[vocals] chart preview: {len(v['notes'])} lead notes in {len(v['phrases'])} phrases "
               f"({sum(1 for n in v['notes'] if n[2] is None)} talky, {sum(1 for n in v['notes'] if n[4] == '+')} '+'), "
@@ -45,6 +46,11 @@ def register(sub):
     p.add_argument("--asr-model", default="large-v3")
     p.add_argument("--language", default=None, help="ASR language code (default: song.json 'language' or en)")
     p.add_argument("--no-harmony", action="store_true", help="skip backing-vocal analysis")
+    p.add_argument("--voices", choices=["auto", "on", "off"], default="auto",
+                   help="ensemble mode (several lead voices): split the lead into voice streams and keep ONE "
+                        "coherent solo line; auto = song.json 'ensemble' flag")
+    p.add_argument("--analysis-only", action="store_true",
+                   help="write analysis/vocals.json only (no song.json hints / stage mark, no chart.json)")
     p.add_argument("--chart", action="store_true",
                    help="also write vocals/harm2/harm3 into chart/chart.json (if it exists) and song.json hints")
     p.set_defaults(func=cmd_vocals)

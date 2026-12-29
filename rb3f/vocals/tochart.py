@@ -22,7 +22,7 @@ import numpy as np
 from rb3f import config
 from rb3f.timing import TempoMap
 from rb3f.vocals import harmony
-from rb3f.vocals.lyrics import capitalize_first, to_latin1
+from rb3f.vocals.lyrics import MAX_CORE, capitalize_first, collapse_repeats, to_latin1
 
 GAP = 30                  # 1/64 note at 480 TPQ
 TALKY_GAP = 120           # 1/16 between a pitched phrase end and a talky phrase start
@@ -49,7 +49,38 @@ def sanitize_token(tok: str) -> str:
     """Final lyric clean-up: Latin-1, no , . " ; keeps - = ' ? ! $ +."""
     t = to_latin1(tok or "")
     t = "".join(c for c in t if c.isalnum() or c in "-='?!$+")
-    return t
+    if t == "+":
+        return t
+    m = len(t) - len(t.rstrip("-=$#^%"))
+    core, tail = (t[:-m], t[-m:]) if m else (t, "")
+    core = collapse_repeats(core, MAX_CORE)          # never a 255+ character text event
+    return core + tail[:2]
+
+
+def fix_continuations(notes: list[list], phrases: list[list]) -> int:
+    """Every `+` note must follow, inside the same phrase, a note that carries a real token (or
+    a chain of `+` notes back to one) and sit within a beat of it; orphans are removed."""
+    if not notes:
+        return 0
+    spans = [(s, s + d) for s, d in phrases]
+
+    def phrase_of(t):
+        for k, (a, b) in enumerate(spans):
+            if a <= t < b:
+                return k
+        return -1
+    keep, removed = [], 0
+    for n in sorted(notes, key=lambda n: n[0]):
+        if n[3] == "+" or "+" in (n[4] or ""):
+            prev = keep[-1] if keep else None
+            ok = (prev is not None and phrase_of(prev[0]) == phrase_of(n[0]) and phrase_of(n[0]) >= 0
+                  and n[0] - (prev[0] + prev[1]) <= 480 and prev[2] is not None and n[2] is not None)
+            if not ok:
+                removed += 1
+                continue
+        keep.append(n)
+    notes[:] = keep
+    return removed
 
 
 def lead_events(vj: dict) -> list[dict]:
@@ -154,15 +185,18 @@ def _phrase_spans(notes: list[list], groups: list[list[int]], tm: TempoMap) -> l
         eighth = tm.tpq // 2
         e8 = ((e + eighth - 1) // eighth) * eighth
         limit = (nxt - GAP) if nxt is not None else e8
-        if e8 <= limit and e8 - b <= 2 * HEAD:
+        if e8 <= limit and e8 - b <= HEAD:          # tight: never show a phrase over silence
             e = e8
         elif nxt is not None:
             e = min(e, max(b, nxt - GAP // 2))
-        if e - s < MIN_PHRASE:
-            room = (nxt - GAP // 2) if nxt is not None else s + MIN_PHRASE
-            e = max(e, min(room, s + MIN_PHRASE))
-            if e - s < MIN_PHRASE:
-                s = max(prev_end, e - MIN_PHRASE)
+        if e - s < MIN_PHRASE:                       # Magma minimum: grow both sides evenly
+            need = MIN_PHRASE - (e - s)
+            room_e = ((nxt - GAP // 2) if nxt is not None else e + need) - e
+            room_s = s - prev_end
+            add_s = min(room_s, need // 2)
+            add_e = min(room_e, need - add_s)
+            add_s = min(room_s, need - add_e)
+            s, e = s - add_s, e + add_e
         out.append([s, e])
     return out
 
@@ -269,7 +303,14 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
             if notes[i][4] != "+":
                 notes[i][3] = capitalize_first(notes[i][3])
                 break
-    part = {"kind": "vocals", "phrases": [[s, e - s] for s, e in spans],
+    phr_json = [[s, e - s] for s, e in spans]
+    tagged = [n + [i] for i, n in enumerate(notes)]
+    n_orphan = fix_continuations(tagged, phr_json)
+    if n_orphan:
+        keep_idx = [n[5] for n in tagged]
+        notes = [notes[i] for i in keep_idx]
+        meta = [meta[i] for i in keep_idx]
+    part = {"kind": "vocals", "phrases": phr_json,
             "notes": [[int(n[0]), int(n[1]), n[2], n[3], n[4]] for n in notes],
             "overdrive": [], "percussion": []}
     info = {"octave_shifts": {int(k): v for k, v in shift.items()}, "lenient_phrases": sorted(lenient),
@@ -311,13 +352,86 @@ def build_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict) -> tupl
     return part(h2, False), part(h3, True)
 
 
+def _line_notes(vj: dict, tm: TempoMap) -> list[list]:
+    """Harmony lines with their own words (ensemble numbers: a second voice singing other words
+    at the same time as the solo line) -> notes with their own lyric tokens."""
+    out = []
+    for hl in vj.get("harmony_lines") or []:
+        if not hl.get("phrases"):
+            continue
+        part, _m, _i = build_lead({"lead": {"phrases": hl["phrases"]}, "summary": vj.get("summary") or {}}, tm)
+        out.extend(part["notes"])
+    return sorted(out, key=lambda n: n[0])
+
+
+def _free(slot: list[list], n: list) -> bool:
+    a, b = n[0] - GAP, n[0] + max(1, n[1]) + GAP
+    return all(m[0] + max(1, m[1]) <= a or m[0] >= b for m in slot)
+
+
+def merge_harmony_slots(lines: list[list], par2: list[list], par3: list[list]) -> tuple[list, list, dict]:
+    """HARM2 takes the other voice's own lines first; parallel (lead-timed) harmony notes fill
+    HARM2 where it is free, else HARM3; anything that collides with both is dropped. Lyrics of
+    lead-timed notes in HARM3 are hidden ($); HARM2 always shows its words."""
+    h2, h3 = [list(n) for n in lines], []
+    dropped = 0
+    for n in sorted(par2 + par3, key=lambda n: n[0]):
+        base = [n[0], n[1], n[2], n[3].rstrip("$"), n[4]]
+        if _free(h2, base):
+            h2.append(base)
+        elif _free(h3, base):
+            h3.append([base[0], base[1], base[2], base[3] + ("$" if base[3] != "+" else ""), base[4]])
+        else:
+            dropped += 1
+    h2.sort(key=lambda n: n[0])
+    h3.sort(key=lambda n: n[0])
+    for slot in (h2, h3):
+        for a, b in zip(slot, slot[1:]):
+            if a[0] + a[1] > b[0] - GAP:
+                a[1] = max(MIN_NOTE, b[0] - GAP - a[0])
+    return h2, h3, {"harmony_line_notes": len(lines), "parallel_dropped": dropped}
+
+
 def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     """Pure conversion (no file access): vocals.json dict -> ({vocals, harm2, harm3}, info)."""
     lead, meta, info = build_lead(vj, tempo_map)
     h2, h3 = build_harmonies(vj, lead, meta, info["octave_shifts"])
+    lines = _line_notes(vj, tempo_map)
+    if lines:
+        # the other simultaneous voice's own words go to HARM2 (HARM1 phrases are extended over
+        # them by the MIDI writer's cover_phrases; PART VOCALS is unaffected)
+        n2, n3, st = merge_harmony_slots(lines, h2["notes"] if h2 else [], h3["notes"] if h3 else [])
+        info.update(st)
+        mk = lambda ns: {"kind": "vocals", "phrases": [], "notes": ns, "overdrive": [], "percussion": []} if ns else None
+        h2, h3 = mk(n2), mk(n3)
     if h2 is None and h3 is not None:
         h2, h3 = h3, None
         h2["notes"] = [[a, b, c, d.rstrip("$"), e] for a, b, c, d, e in h2["notes"]]
+    # harmony parts are scored under HARM1 (= lead) phrases plus their own line phrases
+    cover = list(lead["phrases"])
+    for hl in vj.get("harmony_lines") or []:
+        for ph in hl.get("phrases") or []:
+            cover.append([tempo_map.sec_to_tick(ph["t0"]) - HEAD, tempo_map.sec_to_tick(ph["t1"]) -
+                          tempo_map.sec_to_tick(ph["t0"]) + 2 * HEAD])
+    # The Rock Band compiler rejects harmony notes that fall outside the lead's own phrases, and
+    # stretching HARM1 phrases over them breaks vocal overdrive (which must match a phrase
+    # exactly). So a harmony note is kept only when it sits fully inside a lead phrase.
+    spans = [(s, s + d) for s, d in lead["phrases"]]
+    info["harmony_outside_phrase_removed"] = 0
+    for h in (h2, h3):
+        if h is not None:
+            keep = [n for n in h["notes"] if any(a <= n[0] and n[0] + n[1] <= b for a, b in spans)]
+            info["harmony_outside_phrase_removed"] += len(h["notes"]) - len(keep)
+            h["notes"] = keep
+    cover = list(lead["phrases"])
+    info["orphan_continuations_removed"] = 0
+    for k, h in (("h2", h2), ("h3", h3)):
+        if h is not None:
+            info["orphan_continuations_removed"] += fix_continuations(h["notes"], cover)
+    if h2 is not None and not h2["notes"]:
+        h2 = None
+    if h3 is not None and not h3["notes"]:
+        h3 = None
     return {"vocals": lead, "harm2": h2, "harm3": h3}, info
 
 

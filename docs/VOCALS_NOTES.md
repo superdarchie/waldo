@@ -216,6 +216,90 @@ All charts pass the shared validator's vocal checks with no errors or warnings e
 4. HARM2/HARM3 passages: they are sparse; confirm they are audible harmony and not lead bleed.
 5. Short-note pitches in fast lines (`tab show --part vocals` list form).
 
+## 8a. Round 2 — ensemble mode, solo vs harmony, tail trimming, token caps
+
+**Trigger.** `rb3f vocals <slug> --voices on` (or `"ensemble": true` in song.json). Single-singer
+songs never take this path. `--analysis-only` writes `analysis/vocals.json` only (no song.json
+hints or stage mark, no chart.json).
+
+**Solo vs harmony.** PART VOCALS (= HARM1, what a solo player sees) is ONE line at every moment:
+* the lead stem is split into two voice streams with BS-Roformer "Chorus Male-Female" by Sucial
+  (`model_chorus_bs_roformer_ep_267_sdr_24.1275.ckpt`, about 170 s on the 2070, via the audio
+  area's separation worker; cached in `analysis/_vocals_work/voices/`). On where_you_are the
+  model's male/female labels do **not** identify singers (the older woman and parts of the man's
+  verse land in either output), so the streams are used only to tell *simultaneous* lines apart;
+* overlap = both streams voiced, within 9 dB of each other, pitches >= 2 st apart, not an octave;
+* each phrase follows one stream, chosen by its voice role (`voices.phrase_role`): adult male
+  (default) -> the lower stream; child / young woman (high register, or a high stream >= 8 dB in
+  front) -> the higher stream; older woman (the quiet middle passage from sections.json) and group
+  -> the louder stream;
+* inside a phrase: where the followed voice sings, its pitch replaces the mixed-lead tracker
+  whenever that tracker is >= 1.5 st away from it (always in overlaps). Frames where only the
+  other voice sings, at a different register (>= 3 st from the followed voice's median), are
+  unvoiced for the lead. So the tube cannot continue on the other singer;
+* words: a word whose span and onset match the other stream (and not the followed one) is taken
+  off the solo line. If it is clean (>= 3 syllables, >= 60 % voiced) it becomes a **harmony
+  line with its own words** (`vocals.json: harmony_lines`, HARM2 first). Otherwise it is
+  dropped. Words that cannot be attributed are dropped rather than paired with the wrong pitch.
+  A phrase left with a > 1.6 s hole is split;
+* HARM2 = the other voice's own lines, then lead-timed parallel harmony (backing stem +
+  other-stream notes inside overlaps) where HARM2 is free. HARM3 only takes parallel notes that
+  collide with HARM2 (lyric hidden with `$`). The rest is dropped.
+
+**No tube without a voice (all songs).** `notes.trim_to_voicing` (run in both modes):
+* every syllable / melisma note ends at its last voiced frame + 20 ms;
+* mostly unvoiced continuation notes are removed;
+* a mostly unvoiced syllable is merged into its word's neighbour, and a voiceless word is removed.
+
+Phrase markers keep at most a 1/16 lead-in / tail. An 8th-note rounding is applied only within
+that tail. The Magma minimum (a quarter note) grows both sides evenly.
+
+**Lyric tokens.** `lyrics.collapse_repeats` runs in `clean_word` and again in `tochart.sanitize_token`.
+A character repeated 3+ times becomes 3, a 2-4 character unit repeated 3+ times becomes 2 repeats,
+and the core is capped at 24 characters before the trailing marks. A held shout therefore becomes
+one short token plus `+` continuation notes. `tochart.fix_continuations` removes any `+` note that
+does not follow (within a beat, in the same phrase) a note carrying a real token. This runs on
+PART VOCALS and on HARM2/HARM3.
+
+**Regression (single-singer songs, ASR path)**: Starman onset F1 0.768 (was 0.769), pitch ±1 0.886
+(same), phrase F1 0.465 (same), syllables-per-phrase exact 0.279 (was 0.302); You're Welcome is
+unchanged in every metric (onset F1 0.873, pitch ±1 0.819, phrase F1 0.828, talky hit 0.773).
+
+### where_you_are, round 2 (`analysis/vocals.json`; round 1 kept as `vocals_v1.json`)
+
+| | round 1 | round 2 |
+|---|---|---|
+| phrases / words / syllables | 44 / 394 / 487 | 46 / 362 / 450 |
+| chart notes (talky, `+`) | 542 (7, 55) | 502 (7, 52) |
+| HARM2 / HARM3 notes | 23 / 17 | 63 / 0 (22 of them the other voice's own words) |
+| octave-moved phrases | 2 | 1 (bars 38–41) |
+
+Round 2 moved 16 words to harmony lines and dropped 16 unattributable words. It unvoiced 13.0 s
+of lead frames where only the other voice sang and trimmed 0.8 s of tails.
+
+Solo line by stretch (heuristic voice roles, for checking against the record):
+
+| bars | time (s) | solo line follows |
+|---|---|---|
+| 9–37 | 16.2–75.1 | adult man (17 phrases) |
+| 38–41 | 75.6–81.6 | child; overlaps with the man at 76.5–82.3 s. The man's simultaneous notes go to HARM2 (bars 39–41) or are dropped (1 word) |
+| 41–54 | 82.0–108.8 | adult man; the other voice's 2-word line at bars 41–42 goes to HARM2 |
+| 57–74 | 114.2–151.2 | older woman (10 phrases); a 5-word second line at bars 63–64 goes to HARM2 |
+| 78–79 | 158.1–161.7 | group alone (backing promoted), no words recognised, left empty |
+| 80–84 | 163.1–171.7 | young woman; a 5-word line of the other stream at bars 83–84 goes to HARM2 |
+| 85–89 | 172.3–180.3 | adult man; overlap at 178.7–179.7 s (bar 88): 2 words dropped |
+| 89–101 | 180.4–205.2 | young woman; overlap at 186.5–186.8 s (bar 92): the other line goes to HARM2 |
+
+Also an overlap at 49.3–49.6 s (bar 25): the solo phrase had ended. The other voice's 4-word line
+(bars 24–25) goes to HARM2.
+
+Talkies: still one confident spoken phrase, 118.4–119.9 s (bar 59). Bars 57–58 and 60–63 score
+0.3–0.6 on the speech score and bar 34 scores 0.0 (threshold 1.0), so they stay sung. Listen first:
+* bars 38–42 and 83–84 (who is in front);
+* bars 63–64 (is the second line real or the older woman's own voice moving between streams);
+* bars 57–63 (half-sung speech?);
+* bars 78–79 (wordless group).
+
 ## 8. Contract / shared-module observations
 
 * `chart/pipeline.py` drops harmonies per `song.json:target_vocals`; `vocals_to_chart` now caps the

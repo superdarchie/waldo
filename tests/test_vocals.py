@@ -261,3 +261,114 @@ def test_offset_estimate():
     ref = np.sort(rng.uniform(10, 200, 300))
     est = ref + 3.21 + rng.normal(0, 0.02, 300)
     assert estimate_offset(ref, est) == pytest.approx(3.21, abs=0.02)
+
+
+# ----------------------------------------------------------------------------- long tokens / continuations
+def test_runon_shout_is_collapsed_and_capped():
+    assert L.clean_word("w" + "o" * 900) == "wooo"
+    assert L.clean_word("wooooooooooo") == "wooo"
+    w = L.clean_word("la" * 400)
+    assert len(w) <= L.MAX_CORE and w.startswith("lala")
+    assert L.clean_word("hello") == "hello" and L.clean_word("boo") == "boo"
+    assert TC.sanitize_token("wooooooooooo-") == "wooo-"
+    tok = TC.sanitize_token("ab" * 500 + "$")
+    assert len(tok) <= L.MAX_CORE + 2 and tok.endswith("$")
+    vj = _vj([_phrase([_word("wooo", [_syl("w" + "o" * 300, 2.0, 4.0, 60,
+                                           notes=[{"t0": 2.0, "t1": 3.0, "pitch": 60},
+                                                  {"t0": 3.0, "t1": 4.0, "pitch": 64}])])])])
+    lead, _, _ = TC.build_lead(vj, TM120)
+    assert [n[3] for n in lead["notes"]] == ["Wooo", "+"]      # one short token + continuation
+    assert all(len(n[3]) <= 40 for n in lead["notes"])
+
+
+def test_orphan_continuation_notes_are_removed():
+    phrases = [[0, 2000], [2400, 2000]]
+    notes = [[100, 200, 60, "la", ""], [330, 200, 62, "+", "+"],     # ok: follows a real token
+             [2400, 200, 60, "+", "+"],                                 # first note of a phrase
+             [3000, 200, 60, "la", ""], [3900, 200, 60, "+", "+"]]      # more than a beat later
+    assert TC.fix_continuations(notes, phrases) == 2
+    assert [n[0] for n in notes] == [100, 330, 3000]
+
+
+def test_harmony_parts_have_no_orphan_continuations():
+    words = [_word("la", [_syl("la", 2.0 + k * 0.6, 2.5 + k * 0.6, 60,
+                               notes=[{"t0": 2.0 + k * 0.6, "t1": 2.25 + k * 0.6, "pitch": 60},
+                                      {"t0": 2.25 + k * 0.6, "t1": 2.5 + k * 0.6, "pitch": 62}])]) for k in range(8)]
+    vj = _vj([_phrase(words)])
+    # the backing harmonises only the continuation notes -> they must not appear on their own
+    vj["backing"]["notes"] = [{"t": 2.25 + k * 0.6, "dur": 0.25, "pitch": 66, "conf": 0.9} for k in range(8)]
+    parts, _ = TC.parts_from_vocals(vj, TM120)
+    for k in ("harm2", "harm3"):
+        if parts[k]:
+            assert all(n[3] != "+" for n in parts[k]["notes"])
+
+
+# ----------------------------------------------------------------------------- tail trimming / overlaps
+def test_tail_trim_ends_notes_at_last_voiced_frame():
+    from rb3f.vocals import notes as N
+
+    f0 = np.zeros(600)
+    f0[200:260] = 220.0                                   # voiced 2.00-2.60 s only
+    trk = {"f0": f0}
+    syl = {"text": "la", "join": "", "t0": 2.0, "t1": 3.2, "pitch": 57.0,
+           "notes": [{"t0": 2.0, "t1": 2.5, "pitch": 57.0}, {"t0": 2.5, "t1": 3.2, "pitch": 59.0}]}
+    ph = {"t0": 2.0, "t1": 3.2, "spoken": False,
+          "words": [{"text": "la", "t0": 2.0, "t1": 3.2, "syllables": [syl]}]}
+    phr = [ph]
+    st = N.trim_to_voicing(phr, trk)
+    assert syl["t1"] == pytest.approx(2.62, abs=0.011)    # last voiced frame + 20 ms
+    assert all(x["t1"] <= syl["t1"] + 1e-9 for x in syl["notes"])
+    assert ph["t1"] == syl["t1"] and st["trimmed_s"] > 0.5
+    # an unvoiced syllable merges into its word; a word with no voice at all disappears
+    f0[300:340] = 220.0
+    hello = {"text": "hello", "t0": 3.0, "t1": 3.6, "syllables": [
+        {"text": "hel", "join": "-", "t0": 3.0, "t1": 3.4}, {"text": "lo", "join": "", "t0": 3.4, "t1": 3.6}]}
+    silent = {"t0": 4.0, "t1": 4.5, "spoken": False, "words": [
+        {"text": "la", "t0": 4.0, "t1": 4.5, "syllables": [{"text": "la", "join": "", "t0": 4.0, "t1": 4.5}]}]}
+    phr = [{"t0": 3.0, "t1": 3.6, "spoken": False, "words": [hello]}, silent]
+    st = N.trim_to_voicing(phr, trk)
+    assert len(phr) == 1 and st["phrases_dropped"] == 1
+    assert [s["text"] + s["join"] for s in hello["syllables"]] == ["hello"]
+
+
+def _stream(n, voiced, midi_val, db=-20.0):
+    f0 = np.zeros(n)
+    f0[voiced] = 440.0 * 2 ** ((midi_val - 69) / 12)
+    midi = np.where(f0 > 0, float(midi_val), np.nan)
+    return {"f0": f0, "midi": midi, "midi_s": midi.copy(), "db": np.where(f0 > 0, db, -90.0),
+            "active": f0 > 0, "ref_db": -20.0}
+
+
+def test_overlap_follows_one_voice_and_blanks_the_other():
+    from rb3f.vocals import voices as V
+
+    n = 1000
+    low = _stream(n, slice(100, 500), 52)                 # followed voice: 1.0-5.0 s
+    high = _stream(n, slice(300, 700), 67)                # other voice: 3.0-7.0 s
+    trks = {"male": low, "female": high, "overlap": low["active"] & high["active"]}
+    # the mixed lead track jumps to the high voice from 3.0 s
+    lead = {"f0": np.where(low["f0"] > 0, low["f0"], high["f0"]), "db": np.full(n, -20.0), "ref_db": -20.0}
+    lead["midi"] = np.where(np.arange(n) >= 300, np.where(high["f0"] > 0, 67.0, np.nan), low["midi"])
+    lead["midi_s"] = lead["midi"].copy()
+    adj, c = V.adjusted_track(lead, trks, "male", "female", 1.0, 5.0)
+    assert np.allclose(adj["midi"][300:500], 52.0)       # overlap: the followed voice's pitch
+    assert np.all(adj["f0"][500:520] == 0)                # other voice alone right after: no lead tube
+    assert np.all(adj["f0"][600:700] > 0)                 # (outside the phrase window: untouched)
+    assert c["overlap_frames"] == 200 and c["blanked_frames"] > 0
+    assert V.word_matches({"t0": 2.0, "t1": 2.5}, trks, "male", "female", 52.0) == "keep"
+    # a word sung only by the other voice is taken off the solo line
+    assert V.word_matches({"t0": 5.2, "t1": 5.6}, trks, "male", "female", 52.0) == "other"
+    # ...unless the "other" stream sings in the followed voice's register (one voice split
+    # across both separator outputs): then it stays on the solo line
+    same = _stream(n, slice(300, 700), 53)
+    trks2 = {"male": low, "female": same, "overlap": low["active"] & same["active"]}
+    assert V.word_matches({"t0": 5.2, "t1": 5.6}, trks2, "male", "female", 52.0) == "keep"
+
+
+def test_harmony_slots_put_the_other_voice_line_first():
+    line = [[1000, 200, 67, "La", ""], [1300, 200, 69, "la", ""]]
+    par = [[1000, 200, 64, "la", ""], [2000, 200, 64, "la", ""]]
+    h2, h3, st = TC.merge_harmony_slots(line, par, [])
+    assert [n[0] for n in h2] == [1000, 1300, 2000]       # parallel note fills HARM2 where free
+    assert [n[0] for n in h3] == [1000] and h3[0][3].endswith("$")
+    assert st["harmony_line_notes"] == 2 and st["parallel_dropped"] == 0

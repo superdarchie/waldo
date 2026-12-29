@@ -470,6 +470,13 @@ def check_vocals(chart: Chart, tm: TempoMap, I: Issues, mode: str) -> None:
             elif b.tick - (a.tick + a.dur) < VOCAL_GAP_MIN:
                 I.warn("vocal_gap", f"only {b.tick - a.tick - a.dur} ticks between notes (1/64 = 30)",
                        name, None, b.tick)
+        if name in ("harm2", "harm3") and mode == "full" and isinstance(v, VocalPart):
+            # the Rock Band compiler rejects harmony notes that fall outside the lead's phrases
+            lead_ph = v.phrases
+            for n in notes:
+                if not any(s.tick <= n.tick and n.tick + max(1, n.dur) <= s.tick + s.dur for s in lead_ph):
+                    I.err("harm_outside_lead_phrase", "harmony note is not inside a lead vocal phrase",
+                          name, None, n.tick)
         phrases = sorted(p.phrases, key=lambda s: s.tick)
         cover = sorted(p.phrases + p.phrases_p2, key=lambda s: s.tick)     # 106 = player-2 phrases
         if name in ("vocals", "harm1") or phrases:

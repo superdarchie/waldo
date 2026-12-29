@@ -186,6 +186,92 @@ def decide_spoken(phrases: list[dict], trk: dict) -> None:
             w["unpitched"] = bool(spoken)
 
 
+TAIL_PAD = 0.02          # s kept after the last voiced frame
+MIN_SYL = 0.06
+
+
+def _voiced_idx(trk: dict, t0: float, t1: float) -> np.ndarray:
+    a, b = int(round(t0 / HOP)), max(int(round(t0 / HOP)) + 1, int(round(t1 / HOP)))
+    return np.where(trk["f0"][a:b] > 0)[0] + a
+
+
+def _vfrac(trk: dict, t0: float, t1: float) -> float:
+    n = max(1, int(round((t1 - t0) / HOP)))
+    return len(_voiced_idx(trk, t0, t1)) / n
+
+
+def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
+    """No tube without a voice (pitched phrases only; talkies keep their consonants):
+    * every syllable / melisma note ends at its last voiced frame (+20 ms);
+    * melisma continuation notes that are mostly unvoiced are removed;
+    * a mostly unvoiced syllable is merged into its neighbour in the same word (lyric kept);
+    * a single-syllable word that is mostly unvoiced is dropped;
+    * phrase spans shrink to their words; empty phrases disappear."""
+    st = {"trimmed_s": 0.0, "notes_removed": 0, "syllables_merged": 0, "words_dropped": 0, "phrases_dropped": 0}
+    keep_ph = []
+    for ph in phrases:
+        if ph.get("spoken"):
+            keep_ph.append(ph)
+            continue
+        new_words = []
+        for w in ph["words"]:
+            sy = w["syllables"]
+            i = 0
+            while len(sy) > 1 and i < len(sy):
+                s = sy[i]
+                if _vfrac(trk, s["t0"], s["t1"]) < 0.25:
+                    if i > 0:
+                        p = sy[i - 1]
+                        p["text"], p["join"], p["t1"] = p["text"] + s["text"], s["join"], s["t1"]
+                        p["notes"] = [dict(x) for x in p.get("notes", [])][:1]
+                        del sy[i]
+                    else:
+                        q = sy[1]
+                        q["text"], q["t0"] = s["text"] + q["text"], s["t0"]
+                        q["notes"] = [dict(x) for x in q.get("notes", [])][:1]
+                        del sy[0]
+                    st["syllables_merged"] += 1
+                    i = max(0, i - 1)
+                    continue
+                i += 1
+            if len(sy) == 1 and _vfrac(trk, sy[0]["t0"], sy[0]["t1"]) < 0.2:
+                st["words_dropped"] += 1
+                continue
+            for s in sy:
+                v = _voiced_idx(trk, s["t0"], s["t1"])
+                if len(v):
+                    end = max(s["t0"] + MIN_SYL, min(s["t1"], (v[-1] + 1) * HOP + TAIL_PAD))
+                    st["trimmed_s"] += max(0.0, s["t1"] - end)
+                    s["t1"] = end
+                nn = [dict(x) for x in s.get("notes", []) if x["t0"] < s["t1"] - 0.03]
+                out = []
+                for k, x in enumerate(nn):
+                    x["t1"] = min(x["t1"], s["t1"])
+                    if k > 0 and _vfrac(trk, x["t0"], x["t1"]) < 0.4:
+                        st["notes_removed"] += 1
+                        continue
+                    vv = _voiced_idx(trk, x["t0"], x["t1"])
+                    if len(vv) and k < len(nn) - 1:
+                        x["t1"] = max(x["t0"] + 0.05, min(x["t1"], (vv[-1] + 1) * HOP + TAIL_PAD))
+                    out.append(x)
+                if out:
+                    out[0]["t0"] = s["t0"]
+                    out[-1]["t1"] = s["t1"]
+                    s["notes"] = out
+                    s["pitch"] = out[0]["pitch"]
+            w["t0"], w["t1"] = sy[0]["t0"], sy[-1]["t1"]
+            new_words.append(w)
+        ph["words"] = new_words
+        if new_words:
+            ph["t0"], ph["t1"] = new_words[0]["t0"], new_words[-1]["t1"]
+            keep_ph.append(ph)
+        else:
+            st["phrases_dropped"] += 1
+    phrases[:] = keep_ph
+    st["trimmed_s"] = round(st["trimmed_s"], 2)
+    return st
+
+
 def fix_octaves(phrases: list[dict]) -> int:
     """Shift single notes that sit an octave away from their phrase context."""
     fixed = 0

@@ -25,11 +25,44 @@ def rb3f(*args: str) -> int:
     return r.returncode
 
 
+def install(slug: str) -> str:
+    """End-of-song check on the built audio, then folder install. Never installs a failed build."""
+    import glob
+    import shutil
+    import tempfile
+
+    pkg = ROOT / "songs" / slug / "dist" / f"{slug}.pkg"
+    if not pkg.exists():
+        return "built but no pkg found"
+    moggs = sorted(glob.glob(str(Path(tempfile.gettempdir()) / "rb3fb" / slug / "onyx" / "gen-*" / "target" / "rb3"
+                                 / "rb3-ps3" / "songs" / "*" / "*.mogg")), key=os.path.getmtime)
+    if not moggs:
+        return "built, NOT installed (built audio not found for the end-of-song check)"
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "fix_mogg_end.py"), "inspect", moggs[-1],
+                        "--mid", str(ROOT / "songs" / slug / "onyx" / "notes.mid")], capture_output=True, text=True)
+    if '"verdict": "OK"' not in r.stdout:
+        return "built, NOT installed (end-of-song check failed)"
+    n = 1
+    while (ROOT / "dist" / f"{slug}_v{n}.pkg").exists():
+        n += 1
+    out = ROOT / "dist" / f"{slug}_v{n}.pkg"
+    shutil.copy2(pkg, out)
+    for attempt in range(3):
+        r = subprocess.run([sys.executable, "-I", "-u", str(ROOT / "scripts" / "ps3_install_folder.py"), "--pkg", str(out),
+                            "--reinstall", "--allow-running"], capture_output=True, text=True)
+        if r.returncode == 0 and "is on the console" in r.stdout:
+            return f"ok, installed {out.name}"
+        time.sleep(60)          # the console's FTP server handles one transfer at a time
+    return "built, install FAILED: " + (r.stdout + r.stderr)[-200:].replace(chr(10), " | ")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("slugs", nargs="+")
     ap.add_argument("--from", dest="start", default="separate", choices=STAGES)
     ap.add_argument("--through", default="build", choices=STAGES)
+    ap.add_argument("--install", action="store_true",
+                    help="after a successful build, run the end-of-song check and copy the song to the console")
     a = ap.parse_args()
     meta = {m["slug"]: m for m in json.loads((ROOT / "input" / "queue_meta.json").read_text(encoding="utf-8"))}
     stages = STAGES[STAGES.index(a.start):STAGES.index(a.through) + 1]
@@ -54,6 +87,8 @@ def main():
             if rc != 0:
                 status = f"FAILED at {st} (rc {rc})"
                 break
+        if status == "ok" and a.install and "build" in stages:
+            status = install(slug)
         summary[slug] = f"{status} in {time.time() - t0:.0f}s"
         print(f"### {slug}: {summary[slug]}", flush=True)
     print("BATCH SUMMARY", json.dumps(summary, indent=1))

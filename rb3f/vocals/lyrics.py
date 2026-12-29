@@ -56,12 +56,25 @@ def to_latin1(s: str) -> str:
 
 
 _KEEP = re.compile(r"[^0-9A-Za-zÀ-ÿ'\-?!]")
+MAX_CORE = 24            # longest lyric core (before trailing - = # ^ $ marks); Magma rejects > 255
+
+
+def collapse_repeats(s: str, max_core: int = MAX_CORE) -> str:
+    """Held shouts transcribed as one huge token ("wooooo...", "ahahah..."): a character repeated
+    3+ times in a row becomes 3, a 2-4 character unit repeated 3+ times becomes 2 repeats, and the
+    result is capped at `max_core` characters."""
+    s = re.sub(r"(.)\1{3,}", r"\1\1\1", s)
+    for n in (2, 3, 4):
+        s = re.sub(r"(.{%d})\1{2,}" % n, r"\1\1", s)
+    s = re.sub(r"(.)\1{3,}", r"\1\1\1", s)
+    return s[:max_core]
 
 
 def clean_word(raw: str) -> str:
-    """One word as it may appear in a lyric: Latin-1, no , . " etc. Keeps ' - ? !"""
+    """One word as it may appear in a lyric: Latin-1, no , . " etc. Keeps ' - ? !
+    Run-on repeats are collapsed and the word is capped at MAX_CORE characters."""
     w = to_latin1(raw.strip())
-    w = _KEEP.sub("", w)
+    w = collapse_repeats(_KEEP.sub("", w), 4 * MAX_CORE)
     w = re.sub(r"-{2,}", "-", w).strip("-")
     w = re.sub(r"^'+(?=[A-Za-z]{0,1}$)", "", w)              # stray quote marks
     if w.startswith("'") and not re.match(r"^'(cause|til|bout|em|round|s|n|twas)", w.lower()):
@@ -76,6 +89,7 @@ def clean_word(raw: str) -> str:
     w = w.replace("?", "").replace("!", "")
     if not re.search(r"[A-Za-zÀ-ÿ0-9]", w):
         return ""
+    w = w[:MAX_CORE]                       # a run-on / non-lexical token keeps a short sung form
     low = w.lower()
     if low == "i" or re.match(r"^i'(m|ll|d|ve|s)$", low):
         w = "I" + w[1:]
