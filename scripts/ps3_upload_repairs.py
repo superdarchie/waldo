@@ -172,6 +172,7 @@ def main():
                             bs.INSTALL_LOCK.rmdir()
                         except OSError:
                             pass
+                    time.sleep(12)   # yield: a waiting song install polls every 5 s and must get a turn
             res.update(when=time.strftime("%Y-%m-%d %H:%M:%S"), folder=e["folder"], group=g, remote=e["remote"],
                        new_bytes=(e.get("repair") or {}).get("bytes"),
                        new_sha256=(e.get("repair") or {}).get("sha256"), original_backup=e.get("kept"),

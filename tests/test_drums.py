@@ -444,3 +444,15 @@ def test_easy_never_empties_a_bar_medium_plays():
     bars_m = {tm.bar_of(t) for t, _ in red["M"]}
     bars_e = {tm.bar_of(t) for t, _ in red["E"]}
     assert bars_m and bars_m <= bars_e
+
+
+def test_hits_after_music_end_are_dropped():
+    """A click in the dead air after a fade must not become a drum gem; a hit just past the
+    estimated end is kept (the validator warns about it)."""
+    from rb3f.chart.drums import cut_after_music_end
+    from rb3f.chart.five_qa import MUSIC_END_GRACE_S
+    hits = [{"t": 10.0, "cls": "kick"}, {"t": 163.5, "cls": "snare"},
+            {"t": 163.72 + MUSIC_END_GRACE_S / 2, "cls": "crash"}, {"t": 165.3, "cls": "snare"}]
+    kept, dropped = cut_after_music_end(hits, 163.72)
+    assert dropped == 1 and [h["t"] for h in kept] == [h["t"] for h in hits[:3]]
+    assert cut_after_music_end(hits, None) == (hits, 0)
