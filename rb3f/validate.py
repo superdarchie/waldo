@@ -882,6 +882,10 @@ def validate_chart(chart: Chart, *, mode: str = "full", midi_path=None, song: di
         from rb3f.vocals.check import warnings_from_report
 
         warnings_from_report(analysis["vocal_check"], chart, tm, I)
+    if mode == "full":
+        from rb3f.vocals.rbn_rules import check as rbn_vocal_rules   # RBN vocal / harmony authoring rules
+
+        rbn_vocal_rules(chart, tm, I)
     if midi_path is not None:
         check_raw_midi(midi_path, I)
     elif mode == "full" and end is not None:

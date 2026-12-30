@@ -961,3 +961,121 @@ def test_line_spans_and_names_helpers():
     ws = [{"t0": 1.0, "t1": 1.5, "line": 0}, {"t0": 1.6, "t1": 2.0, "line": 0}, {"t0": 3.0, "t1": 3.4, "line": 2}]
     assert P._line_spans(ws) == {0: (1.0, 2.0), 2: (3.0, 3.4)}
     assert P._names({"section_singers": ["ann", "bob", "both"]}) == ["ann", "bob"]
+
+
+# ----------------------------------------------------------------------------- round 8: RBN authoring rules
+def _vchart(phrases_s, notes, od=(), harm2=None, harm3=None, harm1=None, h1_od=None):
+    """Chart from seconds at 120 BPM: phrases [(t0, t1)], notes [(t0, t1, pitch, lyric, flags)]."""
+    from rb3f.model import Chart, Span, VocalNote, VocalPart
+
+    tk = TM120.sec_to_tick
+    mkn = lambda ns: [VocalNote(tk(a), tk(b) - tk(a), p, l, f) for a, b, p, l, f in ns]
+    v = VocalPart(phrases=[Span(tk(a), tk(b) - tk(a)) for a, b in phrases_s], notes=mkn(notes))
+    v.overdrive = [Span(tk(a), tk(b) - tk(a)) for a, b in od]
+    ch = Chart(tempo_map=[(0, 120.0)], time_signatures=[(0, 4, 4)])
+    ch.parts["vocals"] = v
+    for k, ns in (("harm2", harm2), ("harm3", harm3), ("harm1", harm1)):
+        if ns is not None:
+            ch.parts[k] = VocalPart(notes=mkn(ns))
+    if harm1 is not None:
+        ch.parts["harm1"].phrases = list(v.phrases)
+        ch.parts["harm1"].overdrive = [Span(tk(a), tk(b) - tk(a)) for a, b in (h1_od if h1_od is not None else od)]
+    return ch
+
+
+def _rules(ch):
+    from rb3f.vocals import rbn_rules as R
+
+    return [r for r, *_x in R.issues(ch, TM120)]
+
+
+def _lines(n, start=1.0, gap=0.2, length=2.0):
+    ph, ns = [], []
+    t = start
+    for k in range(n):
+        ph.append((t, t + length))
+        ns += [(t + 0.1 + 0.4 * j, t + 0.4 + 0.4 * j, 60, "La" if j == 0 else "la", "") for j in range(4)]
+        t += length + gap
+    return ph, ns
+
+
+def test_rbn_overdrive_rules():
+    ph, ns = _lines(20, gap=0.2)                        # no deploy gap anywhere until the end
+    assert "vocal_od_count" in _rules(_vchart(ph, ns, od=[ph[0]]))                 # 1 OD for 20 phrases: too few
+    assert "vocal_od_count" not in _rules(_vchart(ph, ns, od=[ph[2], ph[7], ph[12], ph[16]]))
+    assert "vocal_od_late" in _rules(_vchart(ph, ns, od=[ph[2], ph[7], ph[12], ph[19]]))
+    ph2, ns2 = _lines(30, gap=0.2)
+    ph2 = ph2[:25] + [(a + 1.0, b + 1.0) for a, b in ph2[25:]]          # first deploy gap after phrase 25
+    ns2 = [n for n in ns2 if n[0] < ph2[24][1]] + [(a + 1.0, b + 1.0, p, l, f) for a, b, p, l, f in ns2 if a >= ph2[24][1]]
+    od = [ph2[k] for k in (1, 6, 11, 16, 21)]
+    assert "vocal_od_before_gap" in _rules(_vchart(ph2, ns2, od=od))
+    ch = _vchart(ph, ns, od=[ph[2], ph[7]], harm1=ns, h1_od=[ph[2]])
+    assert "vocal_od_harm1" in _rules(ch)
+
+
+def test_rbn_overdrive_placement_respects_first_deploy_gap():
+    from rb3f.chart.overdrive import place_vocal_overdrive
+
+    ph, ns = _lines(30, gap=0.2)
+    ch = _vchart(ph, ns)
+    place_vocal_overdrive(ch, TM120)
+    assert len(ch.parts["vocals"].overdrive) <= 4           # no deploy gap before the end: at most 4 first
+
+
+def test_rbn_phrase_lyric_and_talky_rules():
+    ph = [(1.0, 16.0)]
+    ns = [(1.1 + 0.4 * j, 1.4 + 0.4 * j, 60, "La" if j == 0 else "la", "") for j in range(34)]
+    assert "vocal_phrase_long" in _rules(_vchart(ph, ns))
+    ns = [(1.1, 1.4, 60, "La", ""), (1.5, 1.8, None, "lo", "#"), (1.9, 2.2, None, "lu", "#"), (2.3, 2.6, 60, "li", ""),
+          (2.7, 3.0, 60, "le", "")]
+    assert "vocal_talky_mix" in _rules(_vchart([(1.0, 3.5)], ns))
+    ns = [(1.1, 1.4, 60, "La", ""), (1.5, 1.8, 62, "3", "")]
+    assert "vocal_digits" in _rules(_vchart([(1.0, 2.0)], ns))
+    # the same word split two ways
+    ns = [(1.1, 1.3, 60, "Lo-", ""), (1.4, 1.6, 60, "la", ""), (2.1, 2.3, 60, "Lol-", ""), (2.4, 2.6, 60, "a", "")]
+    assert "vocal_split_inconsistent" in _rules(_vchart([(1.0, 1.8), (2.0, 2.8)], ns))
+    ns = [(1.1, 1.4, 40, "La", ""), (1.5, 1.8, 75, "la", "")]
+    assert "vocal_range_split" in _rules(_vchart([(1.0, 2.0)], ns))
+    assert "vocal_range_split" not in _rules(_vchart([(1.0, 2.0)], [(1.1, 1.4, 40, "La%", ""), (1.5, 1.8, 75, "la", "")]))
+
+
+def test_rbn_harmony_rules():
+    ph, ns = _lines(2)
+    h2 = [(n[0], n[1], 64, n[3] + "$", "") for n in ns[:2]]                  # hidden while singing alone
+    assert "harm_hidden_alone" in _rules(_vchart(ph, ns, harm2=h2))
+    h2 = [(n[0], n[1], 55, n[3], "") for n in ns]
+    h3 = [(n[0], n[1], 64, n[3], "") for n in ns]                            # HARM3 above HARM2
+    assert "harm_order" in _rules(_vchart(ph, ns, harm2=h2, harm3=h3))
+
+
+def test_range_divider_added_for_wide_parts():
+    lo = _phrase([_word("la", [_syl("la", 2.0 + 0.5 * k, 2.4 + 0.5 * k, 40)]) for k in range(4)])
+    hi = _phrase([_word("la", [_syl("la", 5.0 + 0.5 * k, 5.4 + 0.5 * k, 75)]) for k in range(4)])
+    lo["singer"], hi["singer"] = "A", "B"                  # two singers: no octave move between them
+    lead, _m, info = TC.build_lead(_vj([lo, hi]), TM120)
+    assert info["range_dividers"] == 1 and lead["notes"][3][3].endswith("%")
+
+
+def test_response_spans_keep_backing_voices_and_build_follows_entry_order():
+    from rb3f.vocals import streams as S
+
+    lead = [{"t0": 1.0, "t1": 2.0, "pitch": 60.0}]
+    back = [_bk(1.0, 1.0, 60), _bk(1.0, 1.0, 72)]
+    ev, info = S.prepare_events(back, lead)                       # unison / octave with the lead: removed
+    assert ev == [] and info["doubling_removed"] == 2
+    ev, info = S.prepare_events(back, lead, exempt=[[0.9, 2.1, 3]])  # inside a response span: kept
+    assert len(ev) == 2
+    # a build: voices enter one at a time; parts follow entry order, not pitch
+    ev, _ = S.prepare_events([_bk(1.0, 6.0, 55), _bk(3.0, 4.0, 67)], [])
+    st, _ = S.form_streams(ev)
+    h2, h3, _i = S.assign(st, [(0.5, 7.5)], entry_order=[(0.9, 7.0)])
+    assert [e["pitch"] for e in h2] == [55] and [e["pitch"] for e in h3] == [67]
+    h2, h3, _i = S.assign(st, [(0.5, 7.5)])                         # no build: higher stream on HARM2
+    assert [e["pitch"] for e in h2] == [67]
+
+
+def test_lyrics_reader_marks_responses_written_after_the_line(tmp_path):
+    f = tmp_path / "lyrics.txt"
+    f.write_text("la la (lo lo)\n(nu) le le\n", encoding="utf-8")
+    ln = L.read_lyrics_txt(f)
+    assert ln[0]["backing_after"] == [True] and ln[1]["backing_after"] == [False]

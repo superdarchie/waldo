@@ -17,6 +17,7 @@ Steps (all times are seconds of the padded audio):
 """
 from __future__ import annotations
 
+import re
 import time
 
 import numpy as np
@@ -747,29 +748,34 @@ def _align_backing_parts(aligner, lines: list[dict], words: list[dict], xb, trk_
         nxt = min((k for k in keys if k > li), default=None)
         t0 = spans[prev][0] if prev is not None else 0.0
         t1 = (spans[nxt][0] + 0.5) if nxt is not None else t0 + 12.0
-        for part in ln["backing"]:
+        after = ln.get("backing_after") or [False] * len(ln["backing"])
+        for pi_, part in enumerate(ln["backing"]):
             st["parts"] += 1
-            res = aligner.align_words(logp_b, part, int(t0 * FPS), int(np.ceil(t1 * FPS)), sil_b)
+            # a response written after its line is sung after it (call and response): search from just
+            # before the line's end, so it cannot land on the lead singing the same words
+            w0 = max(t0, spans[li][1] - 0.5) if (after[pi_] and li in spans) else t0
+            res = aligner.align_words(logp_b, part, int(w0 * FPS), int(np.ceil(t1 * FPS)), sil_b)
             if not res:
                 continue
             ws = [{"text": t, "t0": r["t0"], "t1": r["t1"], "chars": r["chars"], "conf": r["score"], "line": li,
-                   "route": "lyrics", "sent_start": k == 0, "seg": li, "stanza": False, "spoken_hint": False}
+                   "route": "lyrics", "sent_start": k == 0, "seg": li, "stanza": False, "spoken_hint": False,
+                   "part": st["parts"] - 1}
                   for k, (t, r) in enumerate(zip(part, res)) if r]
             if not ws:
                 continue
+            # a response is sung in one go: words strung out across a long rest (an instrumental
+            # break inside the search window) are alignment drift - keep the first contiguous run
+            for k in range(1, len(ws)):
+                if ws[k]["t0"] - ws[k - 1]["t1"] > 2.5:
+                    st["truncated"] = st.get("truncated", 0) + 1
+                    ws = ws[:k]
+                    break
             st["aligned"] += 1
-            a, b = ws[0]["t0"], ws[-1]["t1"]
-            inprom = sum(max(0.0, min(b, e) - max(a, s0)) for s0, e in promoted) >= 0.6 * max(0.05, b - a)
-            # PART VOCALS carries a response it already sings: inside a promoted passage (the backing
-            # stem carries the song there, so PART VOCALS follows the backing) and clear of the lead's
-            # own words (Harmonix: PART VOCALS takes the answering voice in 43 % of such notes)
-            clear = not any(w.get("t0") is not None and w["t0"] < b and a < w["t1"] for w in words)
-            if inprom and (ln.get("response_only") or clear):
-                pv_words.extend(ws)
-                st["to_part_vocals"] += 1
-            else:
-                back_words.extend(ws)
-            t0 = max(t0, b)                       # the next part of the same line comes after this one
+            # PART VOCALS rests on responses: in the 14 Harmonix harmony charts with call-and-response
+            # structure (>= 10 harmony passages while HARM1 rests), PART VOCALS rests in 12 (170 of 259
+            # passages); the response voices go to HARM2 / HARM3 (rb3f.vocals.tochart)
+            back_words.extend(ws)
+            t0 = max(t0, ws[-1]["t1"])           # the next part of the same line comes after this one
     return pv_words, back_words, st
 
 
@@ -948,8 +954,27 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         same_stem_ab = sorted({w["line"] for w in words if w.get("lyr_singer") == "AB"})
     # 2b. pitch only: confident singing that no word covers
     pf_stats = None
+    resp_spans = []
+    if back_lyr_words:
+        by_part: dict = {}
+        for w in back_lyr_words:
+            a_ = by_part.setdefault(w["part"], [w["t0"], w["t1"], 0, w["line"]])
+            a_[0], a_[1], a_[2] = min(a_[0], w["t0"]), max(a_[1], w["t1"]), a_[2] + 1
+        vowel = re.compile(r"^[aeiouhw]+$")
+
+        def is_build(li):                       # a sung vowel line with a stacked (...) of the same kind
+            if li >= len(lines):
+                return False
+            toks = [w.lower().strip("?!") for w in lines[li]["words"]]
+            back = [w.lower().strip("?!") for b_ in lines[li].get("backing") or [] for w in b_]
+            return bool(toks) and bool(back) and all(vowel.match(t) for t in toks + back)
+        resp_spans = [[round(a_ - 0.05, 3), round(b_ + 0.1, 3), n_, bool(is_build(li))]
+                      for a_, b_, n_, li in sorted(by_part.values())]
     if pitch_fill:
-        extra, pf_stats = PO.fill(words, trk, conf)
+        conf_fill = conf
+        if resp_spans:                          # response time is the harmony parts', not PART VOCALS'
+            conf_fill = conf & ~COV._interval_mask(len(conf), [(r_[0], r_[1]) for r_ in resp_spans], 0.0)
+        extra, pf_stats = PO.fill(words, trk, conf_fill)
         for w in extra:
             w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
         words = sorted(words + extra, key=lambda w: w["t0"])
@@ -1104,6 +1129,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                        "syllables": [{"text": sy["text"] + sy["join"], "t0": _r3(sy["t0"]), "t1": _r3(sy["t1"])}
                                      for sy in w["syllables"]]} for w in back_lyr_words]
         back_asr = {"source": "lyrics.txt parentheses", "parts": back_lyr_stats}
+        for w, sw in zip(back_words, back_lyr_words):
+            w["part"] = sw.get("part")
     elif harmonies and back and dm is None and trk_b is not None and mode == "asr":
         try:
             back_asr, back_words = _backing_words(p, xb_d, trk, trk_b, old, language, asr_model, reuse_asr)
@@ -1141,7 +1168,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     res = {
         "lead": {"phrases": out_ph, "stem": f"stems/{lead_name}.wav"},
         "backing": {"notes": back, "stem": "stems/vocals_backing.wav" if back else None,
-                    **({"words": back_words, "asr_raw": back_asr} if back_asr is not None else {})},
+                    **({"words": back_words, "asr_raw": back_asr} if back_asr is not None else {}),
+                    **({"response_spans": resp_spans} if resp_spans else {})},
         "lyrics_source": source,
         "summary": {"phrases": len(out_ph), "words": sum(len(ph["words"]) for ph in out_ph), "syllables": n_syl,
                     "melisma_syllables": n_mel, "spoken_phrases": sum(1 for ph in out_ph if ph["spoken"]),

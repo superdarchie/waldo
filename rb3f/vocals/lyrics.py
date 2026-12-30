@@ -251,8 +251,12 @@ def read_lyrics_txt(path: str | Path, artist: str | None = None, title: str | No
             s = s[m.end():]
         spoken = s.startswith(">")
         s = s.lstrip(">").strip()
-        backing = [split_words(x) for x in _PAREN.findall(s)]
-        backing = [b for b in backing if b]
+        backing, after = [], []
+        for m_p in _PAREN.finditer(s):
+            bw = split_words(m_p.group(1))
+            if bw:
+                backing.append(bw)
+                after.append(not split_words(s[m_p.end():].replace("(", " ").replace(")", " ")))
         lead = _PAREN.sub(" ", s)
         rep["backing_parts"] += len(backing)
         words = split_words(lead)
@@ -263,7 +267,7 @@ def read_lyrics_txt(path: str | Path, artist: str | None = None, title: str | No
                 rep["response_lines"] += 1
             out.append({"words": words, "stanza_start": new_stanza, "spoken": spoken, "dropped_tokens": dropped,
                         "singer": singer, "section": sec, "section_label": sec_label,
-                        "section_singers": list(sec_singers), "backing": backing,
+                        "section_singers": list(sec_singers), "backing": backing, "backing_after": after,
                         "response_only": bool(backing and not words)})
             new_stanza = False
     return out

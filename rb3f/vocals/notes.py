@@ -149,7 +149,8 @@ FLAT_STEP = 0.15        # st per 10 ms: contour counts as "held" below this
 FLAT_SPOKEN = 0.42      # held share below which a phrase is speech regardless of rate
 FLAT_MID = 0.56         # centre of the held-share term of the speech score
 RATE_MID = 4.3          # syllables per second, centre of the rate term
-SPOKEN_MIN_RATE = 2.5   # a phrase slower than this is never judged spoken (unless lyrics.txt marks it)
+SPOKEN_MIN_RATE = 3.5   # a phrase slower than this is never judged spoken (unless lyrics.txt marks it);
+                        # sung phrases run 2.4-2.8 syl/s, rap / talky ~5.3 (reference charts)
 
 
 def phrase_speech_features(ph: dict, trk: dict) -> tuple[float, float]:

@@ -39,7 +39,8 @@ MERGE_GAP = 0.05
 MIN_PIECE = 0.15         # s: shortest remainder of a held note after its doubled stretch is removed
 
 
-def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CONF) -> tuple[list[dict], dict]:
+def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CONF,
+                   exempt: list | None = None) -> tuple[list[dict], dict]:
     """Backing notes -> events {t0, t1, pitch, conf}; merged duplicates, lead doubling removed.
     `lead`: [{t0, t1, pitch}] in seconds at the sung (analysis) pitch."""
     ev = sorted(({"t0": float(b["t"]), "t1": float(b["t"]) + float(b["dur"]), "pitch": int(b["pitch"]),
@@ -56,7 +57,13 @@ def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CON
     ln = sorted((x for x in lead if x.get("pitch") is not None), key=lambda x: x["t0"])
     starts = np.array([x["t0"] for x in ln]) if ln else np.zeros(0)
     out, n_dbl = [], 0
+    exempt = exempt or []
     for e in merged:
+        # inside a response span (lyrics: a parenthesised response) the backing voices ARE the
+        # response, whatever the lead line did there: never cut as doubling
+        if any(min(e["t1"], b_) - max(e["t0"], a_) >= 0.5 * (e["t1"] - e["t0"]) for a_, b_, *_r in exempt):
+            out.append(e)
+            continue
         i0 = int(np.searchsorted(starts, e["t0"] - 10.0))
         cuts = []                                  # stretches where the event doubles a lead note
         for x in ln[i0:]:
@@ -117,7 +124,8 @@ def form_streams(events: list[dict], max_voices: int = MAX_VOICES, max_jump: flo
     return streams, {"streams": len(streams), "dropped_4th_voice": dropped}
 
 
-def assign(streams: list[list[dict]], spans: list[tuple[float, float]]) -> tuple[list[dict], list[dict], dict]:
+def assign(streams: list[list[dict]], spans: list[tuple[float, float]],
+           entry_order: list[tuple[float, float]] | None = None) -> tuple[list[dict], list[dict], dict]:
     """Per span (a HARM1 phrase, seconds), rank the streams sounding in it by median pitch: the
     highest -> HARM2, the next -> HARM3. Returns (harm2 events, harm3 events, info)."""
     h2, h3 = [], []
@@ -130,7 +138,12 @@ def assign(streams: list[list[dict]], spans: list[tuple[float, float]]) -> tuple
             if k is not None:
                 by_span.setdefault(k, {}).setdefault(e["stream"], []).append(e)
     for k, per in by_span.items():
-        ranked = sorted(per, key=lambda sid: -float(np.median([e["pitch"] for e in per[sid]])))
+        a_, b_ = spans[k]
+        if entry_order and any(x < b_ and a_ < y for x, y in entry_order):
+            # a stacked build: voices enter one at a time and hold - parts follow the order of entry
+            ranked = sorted(per, key=lambda sid: min(e["t0"] for e in per[sid]))
+        else:
+            ranked = sorted(per, key=lambda sid: -float(np.median([e["pitch"] for e in per[sid]])))
         if ranked:
             h2.extend(per[ranked[0]])
         if len(ranked) > 1:

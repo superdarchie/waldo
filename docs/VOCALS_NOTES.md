@@ -1006,3 +1006,65 @@ the song stays one solo line plus ensemble mode.
   * You're Welcome: 0.846 → 0.835 and 0.943 → 0.932 (one boundary).
 * `vocals-check` uses the full vocal stem for duets, and checks HARM1 when it exists.
 * lyrics-mode vocals.json keeps the recognition transcript, so the QA match can be recomputed.
+
+## 15. Round 8 — call-and-response (Twist and Shout), RBN authoring rules
+
+### 15.1 Responses and stacked builds
+
+* **Search window.** A parenthesised response written after its line is aligned on the backing
+  stem from just before that line's end. Words strung out across a gap > 2.5 s are cut back to the
+  first contiguous run (alignment drift into an instrumental).
+* **Response spans.** The aligned spans go to `backing.response_spans` as [t0, t1, words, build].
+  * Backing notes inside a span are never removed as "doubling the lead" (`streams.prepare_events(exempt=...)`).
+  * They become HARM2 (higher) / HARM3 (lower) with the response's words.
+  * The pitch-only fill leaves response time to the harmony parts.
+* **PART VOCALS rests on responses.** In the 14 Harmonix harmony charts with call-and-response
+  structure (≥ 10 harmony passages while HARM1 rests), PART VOCALS rests in 12 songs: 170 of 259
+  passages.
+* **Builds.** A vowel line with a vowel `(...)` stack is a build. Its parts follow entry order
+  (`streams.assign(entry_order=...)`). Where PART VOCALS moves to the top voice of a promoted stack,
+  a distinct HARM1 keeps the voice it left; HARM1 phrases and overdrive equal PART VOCALS'.
+* **Twist and Shout** (scratch run):
+  * responses with harmony notes: 11 → 27 of 31; with words: 7 → 23;
+  * HARM2 29 → 60, HARM3 12 → 24;
+  * backing singing with no harmony note: 54.7 → 4.1 s;
+  * validate: 0 errors.
+  * **Not solved:** the held 3-voice chord of the build. On this recording basic-pitch hears the
+    voices one after another, not stacked.
+
+### 15.2 RBN rules as validator warnings (`rb3f/vocals/rbn_rules.py`, hooked in `validate.validate_chart`)
+
+Each rule was run over the 115 Harmonix charts. The table gives the share of charts that trip it;
+all stay warnings.
+
+| rule | what | Harmonix charts hit |
+|---|---|---|
+| `vocal_od_count` | vocal OD phrases outside 1 per 3-8 phrases (about 1 per 5) | 8.7 % |
+| `vocal_od_late` | OD in the last 8 bars | 15.7 % |
+| `vocal_od_before_gap` | > 4 OD phrases before the first deploy gap (> 600 ms between phrases) | 3.5 % |
+| `vocal_od_harm1` | HARM1 OD differs from PART VOCALS OD | 33 % (Harmonix HARM1 phrases often differ; ours are equal) |
+| `vocal_phrase_long` | > 24 beats or > 32 syllables (static view) | 11.3 % (at 16 beats / 24 syllables it was 39 %) |
+| `vocal_talky_mix` | ≥ 2 talky words inside a pitched phrase, away from its first / last word | 16.5 % |
+| `vocal_split_inconsistent` | a word split into syllables differently where it recurs | 5.2 % |
+| `vocal_digits` | a digit in a lyric | 0 |
+| `vocal_range_split` | pitched range > 30 st without `%` | 0 |
+| `harm_hidden_alone` | `$` on a harmony part singing alone | 12.2 % |
+| `harm_order` | HARM3 above HARM2 in a phrase | 13 % |
+| `harm3_phrases`, `harm_percussion` | HARM3 phrase markers; percussion in harmony parts | 0 |
+
+Not checked:
+* The docs' 1/64-1/128 gap between a phrase marker and its notes: 35 % of Harmonix charts start
+  markers exactly on the note.
+* Capitals on proper nouns and acronyms: no list of names.
+
+**Encoded in the conversion:**
+* `chart/overdrive.place_vocal_overdrive` keeps ≤ 4 OD phrases before the first deploy gap (the
+  whole song when there is none). It already did 1 per 5, none in the last 8 bars, and HARM1 = PART
+  VOCALS.
+* `tochart.add_range_dividers` adds `%` at the largest register move when PART VOCALS spans
+  > 30 st.
+* HARM2 above HARM3 (streams), `$` only where HARM2 sings other words, and no HARM3 markers were
+  already there. Vocals are not part of instrument unisons.
+* **Duets:** no octave plan (each singer in their own octave).
+* **Talkies:** a phrase slower than 3.5 syllables/s is never a talky (sung phrases run 2.4-2.8,
+  rap ~5.3).

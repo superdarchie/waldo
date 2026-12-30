@@ -128,6 +128,10 @@ def octave_plan(ev: list[dict], n_phr: int) -> dict[int, int]:
     rng = {pi: (min(e["pitch"] for e in ev if e["phrase"] == pi and e["pitch"] is not None),
                 max(e["pitch"] for e in ev if e["phrase"] == pi and e["pitch"] is not None)) for pi in order}
     states = (-24, -12, 0, 12, 24)
+    if any(e.get("singer") for e in ev):
+        # duets: each singer is charted in their own octave (RBN: author in the singer's real octave);
+        # the octave plan exists for one mixed male/female line, which the duet layout does not have
+        return {}
 
     def local(pi, s):
         lo, hi = rng[pi][0] + s, rng[pi][1] + s
@@ -250,6 +254,41 @@ def round_pitch(p: float, scale: set[int] | None, amb: float = 0.3) -> int:
     return r
 
 
+RANGE_SPLIT_ST = 30      # RBN: split the static display range (%) when the part spans more than 2.5 octaves
+
+
+def add_range_dividers(notes: list[list], groups: list[list[int]]) -> int:
+    """`%` on the last lyric of the phrase before the largest register move, when the pitched range
+    exceeds RANGE_SPLIT_ST (static-HUD range divider). Repeats inside each half until each fits."""
+    pitched = [n[2] for n in notes if n[2] is not None]
+    if not pitched or max(pitched) - min(pitched) <= RANGE_SPLIT_ST or len(groups) < 2:
+        return 0
+    med = []
+    for g in groups:
+        ps = [notes[i][2] for i in g if notes[i][2] is not None]
+        med.append(float(np.median(ps)) if ps else None)
+    count = 0
+
+    def split(lo, hi):                          # phrases groups[lo:hi]
+        nonlocal count
+        ps = [notes[i][2] for g in groups[lo:hi] for i in g if notes[i][2] is not None]
+        if hi - lo < 2 or not ps or max(ps) - min(ps) <= RANGE_SPLIT_ST:
+            return
+        cand = [(abs(med[k + 1] - med[k]), k) for k in range(lo, hi - 1) if med[k] is not None and med[k + 1] is not None]
+        if not cand:
+            return
+        _d, k = max(cand)
+        last = next((i for i in reversed(groups[k]) if notes[i][3] != "+"), None)
+        if last is None or "%" in notes[last][3]:
+            return
+        notes[last][3] += "%"
+        count += 1
+        split(lo, k + 1)
+        split(k + 1, hi)
+    split(0, len(groups))
+    return count
+
+
 def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
     ev = lead_events(vj)
     scale = key_pitch_classes((vj.get("summary") or {}).get("key"))
@@ -324,6 +363,7 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
                 notes[i][3] = capitalize_first(notes[i][3])
                 break
     phr_json = [[s, e - s] for s, e in spans]
+    n_div = add_range_dividers(notes, glist)
     tagged = [n + [i] for i, n in enumerate(notes)]
     n_orphan = fix_continuations(tagged, phr_json)
     if n_orphan:
@@ -334,7 +374,7 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
             "notes": [[int(n[0]), int(n[1]), n[2], n[3], n[4]] for n in notes],
             "overdrive": [], "percussion": []}
     info = {"octave_shifts": {int(k): v for k, v in shift.items()}, "lenient_phrases": sorted(lenient),
-            "folded_notes": n_fold}
+            "folded_notes": n_fold, "range_dividers": n_div}
     return part, meta, info
 
 
@@ -376,13 +416,15 @@ PLACEHOLDER = "ah"
 TOP_VOICE_MIN = 2.0      # st: a backing voice this far above the promoted lead line is the top voice
 
 
-def top_voice_in_promoted(vj: dict, lead: dict, meta: list[dict]) -> tuple[list[dict], int]:
+def top_voice_in_promoted(vj: dict, lead: dict, meta: list[dict], moved_list: list | None = None) -> tuple[list[dict], int]:
     """Where PART VOCALS carries a promoted backing passage (lead stem silent, backing loud) and a
     stack sounds, PART VOCALS takes the TOP voice - measured on the 78 Harmonix harmony charts: where
     PART VOCALS sings while HARM1 rests, it sings the top harmony voice 91 % of the time. Returns
     extra backing events (the voice PART VOCALS left, now a harmony candidate) and the count."""
     spans = (vj.get("summary") or {}).get("backing_promoted_spans") or []
     back = (vj.get("backing") or {}).get("notes") or []
+    moved_list = moved_list if moved_list is not None else []
+    moved_list.clear()
     if not spans or not back:
         return [], 0
     extra, moved = [], 0
@@ -401,6 +443,7 @@ def top_voice_in_promoted(vj: dict, lead: dict, meta: list[dict]) -> tuple[list[
         top = max(above, key=lambda bk: bk["pitch"])
         d = int(round(top["pitch"] - m["pitch"]))
         extra.append({"t": m["t0"], "dur": L_, "pitch": int(round(m["pitch"])), "conf": 0.8})
+        moved_list.append((i, n[2]))
         n[2] = min(VMAX, n[2] + d)
         m["pitch"] = float(top["pitch"])
         moved += 1
@@ -418,7 +461,8 @@ def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, 
         return None, None, info
     ln = [{"t0": m["t0"], "t1": m["t1"], "pitch": None if (m["spoken"] or m["pitch"] is None) else m["pitch"]}
           for m in meta]
-    events, i1 = S.prepare_events(back, ln)
+    resp = (vj.get("backing") or {}).get("response_spans") or []
+    events, i1 = S.prepare_events(back, ln, exempt=resp)
     streams, i2 = S.form_streams(events)
     info.update(i1)
     info.update(i2)
@@ -464,7 +508,8 @@ def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, 
     info["phrases_extended"] = extend_phrases(lead["phrases"], [[c["tick"], c["dur"], c["p"], "", ""]
                                                                   for c in cand.values()])
     spans = [(tm.tick_to_sec(s), tm.tick_to_sec(s + d)) for s, d in lead["phrases"]]
-    h2e, h3e, i3 = S.assign(streams, spans)
+    builds = [(a_, b_) for a_, b_, *r_ in resp if r_[1:2] == [True]]      # [t0, t1, n_words, build]
+    h2e, h3e, i3 = S.assign(streams, spans, entry_order=builds)
     info.update(i3)
     words = ((vj.get("backing") or {}).get("words") or [])
     syls = sorted(((sy["t0"], sy["t1"], sy["text"]) for w in words for sy in w.get("syllables", [])), key=lambda x: x[0])
@@ -599,9 +644,19 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     """Pure conversion (no file access): vocals.json dict -> ({vocals, harm2, harm3}, info)."""
     lead, meta, info = build_lead(vj, tempo_map)
     duet = any(hl.get("role") == "second_singer" for hl in vj.get("harmony_lines") or [])
+    h1_keep = None
     if HARMONY_MODE == "streams" and not duet:      # duets keep their round-4 harmony path unchanged
-        extra, moved = top_voice_in_promoted(vj, lead, meta)
+        moved_list: list = []
+        extra, moved = top_voice_in_promoted(vj, lead, meta, moved_list)
         info["pv_top_voice_moves"] = moved
+        if moved_list:
+            # PART VOCALS took the top voice of a stack; HARM1 keeps the voice it left (the first
+            # voice of a build), so that voice is not added again as a harmony candidate
+            h1_keep = {"kind": "vocals", "phrases": None, "notes": [list(n) for n in lead["notes"]],
+                       "overdrive": [], "percussion": []}
+            for i, old in moved_list:
+                h1_keep["notes"][i][2] = old
+            extra = []
         h2, h3, hi = build_stream_harmonies(vj, lead, meta, info["octave_shifts"], tempo_map, extra)
         info.update(hi)
     else:
@@ -648,6 +703,9 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     if h3 is not None and not h3["notes"]:
         h3 = None
     singers = {ph.get("singer") for ph in vj["lead"]["phrases"]} - {None}
+    if h1_keep is not None and not ({"A", "B"} <= singers):
+        h1_keep["phrases"] = [list(x) for x in lead["phrases"]]       # = PART VOCALS phrases (covers HARM2/3)
+        return {"vocals": lead, "harm1": h1_keep, "harm2": h2, "harm3": h3}, info
     if {"A", "B"} <= singers:
         h1, h2, h3, di = duet_layout(vj, lead, meta, tempo_map)
         info.update(di)

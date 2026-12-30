@@ -334,6 +334,13 @@ def place_vocal_overdrive(chart: Chart, tm: TempoMap) -> dict:
         i = min(usable, key=lambda i: (abs(i - tgt), i))
         if i not in picked and all(abs(i - j) >= 2 for j in picked):
             picked.append(i)
+    # RBN: no more than 4 vocal OD phrases before the first deploy point (a > 600 ms gap between phrases)
+    gap_k = next((k for k in range(len(ph) - 1)
+                  if tm.tick_to_sec(ph[k + 1].tick) - tm.tick_to_sec(ph[k].tick + ph[k].dur) > 0.6), None)
+    if gap_k is None:
+        gap_k = len(ph) - 1                       # no deploy point at all: the whole song is "before" it
+    early = sorted(i for i in picked if i <= gap_k)
+    picked = [i for i in picked if i not in early[4:]]
     v.overdrive = [Span(ph[i].tick, ph[i].dur) for i in sorted(picked)]
     h1 = chart.parts.get("harm1")
     if isinstance(h1, VocalPart):
