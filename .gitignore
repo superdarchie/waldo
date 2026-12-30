@@ -52,3 +52,4 @@ build/
 
 # audio-stage evaluation outputs derived from console songs
 corpus/audio_tests/
+corpus/friend/

@@ -323,3 +323,12 @@ def test_merge_carries_provenance(tmp_path, monkeypatch):
     assert provenance.status(merged, "bass", "H", cf) == "tab"
     assert provenance.status(merged, "bass", "M", cf) == "reducer"
     assert merged.events.end == Chart.load(main / "chart" / "chart.json").events.end
+
+
+def test_sparse_part_still_gets_overdrive_threshold():
+    """A part with about two notes a bar must still be eligible for overdrive phrases."""
+    from rb3f.chart.overdrive import MIN_X_GEMS, min_x_gems
+    assert min_x_gems({b: 2 for b in range(1, 40)}) == 2
+    assert min_x_gems({b: 1 for b in range(1, 40)}) == 1
+    assert min_x_gems({b: 8 for b in range(1, 40)}) == MIN_X_GEMS
+    assert min_x_gems({}) == MIN_X_GEMS

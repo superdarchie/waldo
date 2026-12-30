@@ -51,11 +51,24 @@ def bar_counts(part, tm: TempoMap) -> dict[str, dict[int, int]]:
     return per
 
 
+def min_x_gems(per_x: dict[int, int]) -> int:
+    """MIN_X_GEMS, lowered for a sparse part to its own typical bar. A slow single-note part
+    (two notes a bar) has no bar with four Expert gems, and a part without any overdrive phrase
+    fails validation; the rule is there to keep phrases off bars far emptier than the part's norm."""
+    vals = sorted(v for v in per_x.values() if v > 0)
+    if not vals:
+        return MIN_X_GEMS
+    # the part's fuller bars (upper quartile), never below two gems while any bar has two
+    thr = max(2, min(MIN_X_GEMS, vals[min(len(vals) - 1, (3 * len(vals)) // 4)]))
+    return thr if vals[-1] >= thr else vals[-1]
+
+
 def bars_with_gems(part, tm: TempoMap) -> dict[int, int]:
     """bar -> minimum gem count over the four difficulties (0 if any difficulty is empty there,
     or when Expert has fewer than MIN_X_GEMS gems there: such a bar never gets a phrase)."""
     per = bar_counts(part, tm)
-    return {b: (min(per[d].get(b, 0) for d in DIFFS) if per["X"][b] >= MIN_X_GEMS else 0) for b in per["X"]}
+    thr = min_x_gems(per["X"])
+    return {b: (min(per[d].get(b, 0) for d in DIFFS) if per["X"][b] >= thr else 0) for b in per["X"]}
 
 
 def bar_tiers(part, tm: TempoMap, orchestrated=None) -> dict[int, int]:
@@ -162,7 +175,8 @@ def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid
                 every = all(bisect.bisect_left(ticks[d], s.tick) < bisect.bisect_left(ticks[d], s.tick + s.dur)
                             for d in DIFFS)
                 nx = bisect.bisect_left(ticks["X"], s.tick + s.dur) - bisect.bisect_left(ticks["X"], s.tick)
-                if every and nx >= MIN_X_GEMS and b <= last_bar[p] - NO_OD_LAST_BARS and tiers[p].get(b, 0) < 2:
+                if (every and nx >= min_x_gems(bar_counts(chart.parts[p], tm)["X"])
+                        and b <= last_bar[p] - NO_OD_LAST_BARS and tiers[p].get(b, 0) < 2):
                     chosen[p].add(b)
                     exact[p][b] = s
                     unison.add(b)
