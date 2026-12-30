@@ -91,7 +91,8 @@ def words_from_lyrics(lines: list[dict], language: str | None = None) -> list[di
             out.append({"text": w, "t0": None, "t1": None, "conf": 1.0, "sent_start": k == 0, "seg": li,
                         "line": li, "stanza": bool(ln.get("stanza_start")) and k == 0,
                         "spoken_hint": bool(ln.get("spoken")), "route": "lyrics", "lang": language,
-                        "lyr_singer": ln.get("singer")})
+                        "lyr_singer": ln.get("singer"), "section": ln.get("section"),
+                        "sec_singers": ln.get("section_singers") or []})
     return out
 
 

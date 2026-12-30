@@ -144,7 +144,7 @@ def vocals_part(slug: str, tm: TempoMap, rep: dict, target_vocals=None) -> dict:
         rep["vocals_source"] = f"vocals_to_chart failed: {type(e).__name__}: {e}"
         return {}
     out = {}
-    for k in ("vocals", "harm2", "harm3"):
+    for k in ("vocals", "harm1", "harm2", "harm3"):       # harm1: duet layout (rb3f.vocals.tochart.duet_layout)
         v = (res or {}).get(k)
         if v:
             out[k] = VocalPart.from_json({**v, "kind": "vocals"})
@@ -154,6 +154,7 @@ def vocals_part(slug: str, tm: TempoMap, rep: dict, target_vocals=None) -> dict:
             out.pop("harm3", None)
         if n < 2:
             out.pop("harm2", None)
+            out.pop("harm1", None)
     rep["vocals_source"] = "vocals_to_chart"
     rep["vocal_parts"] = 1 + sum(1 for k in ("harm2", "harm3") if k in out and out[k].notes)
     return out

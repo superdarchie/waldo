@@ -134,6 +134,8 @@ def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
                 od["lang"] = w["lang"]
             if w.get("singer"):
                 od["singer"] = w["singer"]
+            if w.get("route") == "lyrics" and w.get("line") is not None:
+                od["line"] = int(w["line"])          # lyrics.txt line (phrase = line checks, evaluation)
             if w.get("seg") is not None and w.get("route") in ("asr", "asr_lang"):
                 od["seg"] = int(w["seg"])          # recogniser segment / sentence start (phrase cues)
                 od["sent"] = bool(w.get("sent_start"))
@@ -537,6 +539,240 @@ def _clamp_word_overlaps(phr: list[dict]) -> None:
             ph["t0"], ph["t1"] = ph["words"][0]["t0"], ph["words"][-1]["t1"]
 
 
+
+# ----------------------------------------------------------------------------- lyrics: singers, parts
+def _names(ln: dict) -> list[str]:
+    return [n for n in (ln.get("section_singers") or []) if n not in L.BOTH_TOKENS]
+
+
+def _line_spans(words: list[dict]) -> dict[int, tuple[float, float]]:
+    out: dict[int, list[float]] = {}
+    for w in words:
+        if w.get("t0") is None:
+            continue
+        a = out.setdefault(w["line"], [w["t0"], w["t1"]])
+        a[0], a[1] = min(a[0], w["t0"]), max(a[1], w["t1"])
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+def _assign_line_singers(p: SongPaths, lines: list[dict], words: list[dict], trk: dict, trk_b: dict | None,
+                         x, stems_duet: bool = False) -> dict | None:
+    """Who sings each lyric line when section headers name several singers and the lines are not
+    tagged. A preliminary whole-song alignment on the full vocal stem (every singer is in it) gives
+    line spans; then per line:
+    * **two stems** (the separator put one singer in the backing stem): the stem that sings the line
+      (dominance-aware activity, rb3f.vocals.duet.masks); both stems singing in a "Both" block -> AB;
+    * **one stem**: register - the lines of multi-name blocks split into a lower and a higher group
+      (1-D two-means on the line's median sung pitch); lines in a block that lists "Both" and where
+      the two voice streams of the lead stem (rb3f.vocals.voices) sing together -> AB.
+    Returns {"mode", "singer": {line: A|B|AB}, ...} or None when the file names fewer than 2 singers."""
+    all_names = {n for ln in lines for n in _names(ln)}
+    if len(all_names) != 2:
+        # one singer, or an ensemble number with many named singers (ensemble mode / one solo line);
+        # the per-line two-singer assignment is for duets
+        return None
+    if not any(len(_names(ln)) >= 2 or (set(ln.get("section_singers") or []) & L.BOTH_TOKENS)
+                                     for ln in lines):
+        return None
+    from rb3f.vocals.align import CTCAligner, silent_mask
+
+    xv = cached_mono16(p, "vocals") if p.stem("vocals").exists() else x
+    from rb3f.vocals.common import frame_db
+
+    tv = {"db": frame_db(xv)}
+    act = tv["db"][tv["db"] > -70]
+    ref = float(np.percentile(act, 95)) if len(act) else -20.0
+    ws = [dict(w, t0=None, t1=None) for w in words]
+    al = CTCAligner()
+    try:
+        lp = al.emissions(xv)
+        W.refine_with_ctc(ws, al, lp, silent_mask(tv["db"], ref, len(lp)), "lyrics")
+    except RuntimeError:
+        al.close()
+        return None
+    al.close()
+    release_gpu()
+    spans = _line_spans(ws)
+    n = len(trk["f0"])
+    fr = lambda t: max(0, min(n, int(round(t / HOP))))
+    m = D.masks(trk, trk_b) if trk_b is not None else None
+    feats = {}
+    for li, (a, b) in spans.items():
+        i0, i1 = fr(a), max(fr(a) + 1, fr(b))
+        la = float(m["lead_active"][i0:min(i1, m["n"])].mean()) if m is not None and i1 <= m["n"] + 1 else 1.0
+        ba = float(m["back_active"][i0:min(i1, m["n"])].mean()) if m is not None and i1 <= m["n"] + 1 else 0.0
+        mp = trk["midi"][i0:i1]
+        mp = mp[~np.isnan(mp)]
+        feats[li] = {"la": la, "ba": ba, "pitch": float(np.median(mp)) if len(mp) else None}
+    multi = [li for li in feats if li < len(lines) and len(_names(lines[li])) >= 2]
+    back_lines = [li for li in multi if feats[li]["ba"] >= 0.4 and feats[li]["la"] < 0.25]
+    mode = "two_stem" if stems_duet or (multi and len(back_lines) >= max(2, 0.2 * len(multi))) else "same_stem"
+    singer: dict[int, str] = {}
+    second_src: dict[int, str] = {}
+    both_ok = lambda li: bool(set(lines[li].get("section_singers") or []) & L.BOTH_TOKENS)
+    if mode == "two_stem":
+        for li, f in feats.items():
+            if len(_names(lines[li])) < 2 and not both_ok(li):
+                singer[li] = "A" if f["la"] >= f["ba"] else "B"
+            elif f["la"] >= 0.35 and f["ba"] >= 0.35 and both_ok(li):
+                singer[li] = "AB"
+            else:
+                singer[li] = "A" if f["la"] >= f["ba"] else "B"
+    else:
+        ps = [feats[li]["pitch"] for li in multi if feats[li]["pitch"] is not None]
+        if len(ps) < 4:
+            return None
+        lo_c, hi_c = float(np.percentile(ps, 25)), float(np.percentile(ps, 75))
+        for _ in range(20):                       # 1-D two-means
+            g = [q for q in ps if abs(q - lo_c) <= abs(q - hi_c)]
+            h = [q for q in ps if abs(q - lo_c) > abs(q - hi_c)]
+            if not g or not h:
+                break
+            lo_c, hi_c = float(np.mean(g)), float(np.mean(h))
+        if hi_c - lo_c < 3.0:
+            return None                            # one register: cannot tell the singers apart
+        cut = 0.5 * (lo_c + hi_c)
+        ov = None
+        if any(both_ok(li) for li in feats):
+            try:
+                from rb3f.vocals import voices as V
+
+                trks = V.stream_tracks(V.split_voices(p), n)
+                # both voices active at once, whatever the interval (unison / octave co-singing too)
+                ov = trks[V.STREAMS[0]]["active"] & trks[V.STREAMS[1]]["active"]
+            except Exception as e:
+                log(f"lyrics singers: voice split unavailable ({type(e).__name__}); 'Both' lines charted as one voice")
+        # A = the register with more lines (the main voice), B = the other
+        n_hi = sum(1 for li in multi if (feats[li]["pitch"] or cut) > cut)
+        a_high = n_hi > len(multi) - n_hi
+        for li, f in feats.items():
+            if f["pitch"] is None:
+                singer[li] = "A"
+                continue
+            hi = f["pitch"] > cut
+            singer[li] = "A" if hi == a_high else "B"
+            if both_ok(li) and f["la"] >= 0.35 and f["ba"] >= 0.35:
+                singer[li] = "AB"                  # the other singer joins from the backing stem
+                second_src[li] = "backing"
+            elif ov is not None and both_ok(li):
+                a, b = spans[li]
+                if float(ov[fr(a):max(fr(a) + 1, fr(b))].mean()) >= 0.25:
+                    singer[li] = "AB"              # both voices in the lead stem
+                    second_src[li] = "split"
+    cnt = {k: sum(1 for v in singer.values() if v == k) for k in ("A", "B", "AB")}
+    log(f"lyrics singers: {mode}, lines A {cnt['A']}, B {cnt['B']}, both {cnt['AB']} (from the audio, per line)")
+    return {"mode": mode, "singer": singer, "counts": cnt, "spans": spans, "second_src": second_src}
+
+
+def _co_singer_lines(p: SongPaths, phr: list[dict], ab_lines: list[int], trk: dict, lyr_info: dict,
+                     trk_b: dict | None = None, src: dict | None = None) -> list[dict]:
+    """Lines both singers sing, both in the lead stem: the voice PART VOCALS does not follow, from
+    the lead stem's two voice streams (rb3f.vocals.voices), with the line's own words, as a HARM2
+    line. Its pitch is whatever that voice sings - a different melody, the same melody an octave
+    away, or unison: Harmonix charts all three (corpus: 1 630 octave and 3 099 unison harmony notes
+    against the HARM1 note at the same tick, in 42 and 59 of 78 songs), so none is dropped by rule."""
+    from rb3f.vocals import voices as V
+
+    src = src or {}
+    trks = None
+    if any(src.get(li, "split") == "split" for li in ab_lines):
+        try:
+            trks = V.stream_tracks(V.split_voices(p), len(trk["f0"]))
+        except Exception as e:
+            log(f"co-singer lines (one stem) skipped: {type(e).__name__}")
+    out, st = [], {"lines": 0, "octave": 0, "unison": 0, "other": 0, "from_backing_stem": 0}
+    for li in ab_lines:
+        ws = [w for ph in phr for w in ph["words"] if w.get("line") == li]
+        if not ws:
+            continue
+        t0, t1 = ws[0]["t0"], ws[-1]["t1"]
+        a, b = int(t0 / HOP), max(int(t0 / HOP) + 1, int(t1 / HOP))
+        pv = np.nanmedian([s_["pitch"] for w in ws for s_ in w["syllables"] if s_.get("pitch") is not None] or [np.nan])
+        if np.isnan(pv):
+            continue
+        if src.get(li) == "backing" and trk_b is not None:
+            adj, other = trk_b, "backing"
+            mb = trk_b["midi"][a:b]
+            mb = mb[~np.isnan(mb)]
+            if not len(mb):
+                continue
+            meds = {"lead": pv, "other": float(np.median(mb))}
+            st["from_backing_stem"] += 1
+        else:
+            if trks is None:
+                continue
+            mm = {v: V._stat(trks[v], a, b)["med"] for v in V.STREAMS}
+            if any(m_ is None for m_ in mm.values()):
+                continue
+            follow = min(V.STREAMS, key=lambda v: abs(mm[v] - pv))
+            other = [v for v in V.STREAMS if v != follow][0]
+            meds = {"lead": mm[follow], "other": mm[other]}
+            adj, _c = V.adjusted_track(trk, trks, other, follow, t0 - 0.3, t1 + 0.3)
+        copy = [{k: v for k, v in w.items() if k not in ("syllables", "unpitched")} for w in ws]
+        for w in copy:
+            w["t0"], w["t1"] = w.get("ctc_t0", w["t0"]), w.get("ctc_t1", w["t1"])
+        _syllables_and_notes(copy, adj)
+        hl = {"t0": copy[0]["t0"], "t1": copy[-1]["t1"], "words": copy, "role": "co_singer", "stream": other,
+              "spoken": False, "singer": "B"}
+        one = [hl]
+        notes.trim_to_voicing(one, adj)
+        if not one:
+            continue
+        d = abs(meds["other"] - meds["lead"])
+        st["lines"] += 1
+        st["octave" if abs(d - 12) <= 1.5 else ("unison" if d <= 1.0 else "other")] += 1
+        out.append(hl)
+    lyr_info["co_singer_lines"] = st
+    log(f"co-singer lines (both singers, one stem): {st}")
+    return out
+
+
+def _align_backing_parts(aligner, lines: list[dict], words: list[dict], xb, trk_b: dict, promoted: list) -> tuple[list[dict], list[dict], dict]:
+    """Parenthesised parts of the lyrics (backing / echo / response words) aligned on the backing
+    stem, each in a window from its line's start to the next line's start (+0.5 s). Response-only
+    lines that fall in a promoted span (the backing carries the song there and PART VOCALS sings
+    it) become PART VOCALS words; the rest are the words of harmony lines (backing.words)."""
+    from rb3f.vocals.align import FPS, silent_mask
+
+    spans = _line_spans(words)
+    keys = sorted(spans)
+    logp_b = aligner.emissions(xb)
+    sil_b = silent_mask(trk_b["db"], trk_b["ref_db"], len(logp_b))
+    pv_words, back_words = [], []
+    st = {"parts": 0, "aligned": 0, "to_part_vocals": 0}
+    for li, ln in enumerate(lines):
+        if not ln.get("backing"):
+            continue
+        prev = max((k for k in keys if k <= li), default=None)
+        nxt = min((k for k in keys if k > li), default=None)
+        t0 = spans[prev][0] if prev is not None else 0.0
+        t1 = (spans[nxt][0] + 0.5) if nxt is not None else t0 + 12.0
+        for part in ln["backing"]:
+            st["parts"] += 1
+            res = aligner.align_words(logp_b, part, int(t0 * FPS), int(np.ceil(t1 * FPS)), sil_b)
+            if not res:
+                continue
+            ws = [{"text": t, "t0": r["t0"], "t1": r["t1"], "chars": r["chars"], "conf": r["score"], "line": li,
+                   "route": "lyrics", "sent_start": k == 0, "seg": li, "stanza": False, "spoken_hint": False}
+                  for k, (t, r) in enumerate(zip(part, res)) if r]
+            if not ws:
+                continue
+            st["aligned"] += 1
+            a, b = ws[0]["t0"], ws[-1]["t1"]
+            inprom = sum(max(0.0, min(b, e) - max(a, s0)) for s0, e in promoted) >= 0.6 * max(0.05, b - a)
+            # PART VOCALS carries a response it already sings: inside a promoted passage (the backing
+            # stem carries the song there, so PART VOCALS follows the backing) and clear of the lead's
+            # own words (Harmonix: PART VOCALS takes the answering voice in 43 % of such notes)
+            clear = not any(w.get("t0") is not None and w["t0"] < b and a < w["t1"] for w in words)
+            if inprom and (ln.get("response_only") or clear):
+                pv_words.extend(ws)
+                st["to_part_vocals"] += 1
+            else:
+                back_words.extend(ws)
+            t0 = max(t0, b)                       # the next part of the same line comes after this one
+    return pv_words, back_words, st
+
+
 def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool = True,
             write: bool = True, language: str | None = None, harmonies: bool = True,
             asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True,
@@ -617,6 +853,17 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                                     redecode)
     asr_b, words_b = None, []
     lyr_duet = False
+    lyr_assign = None
+    if mode == "lyrics" and lyrics_lines is None and not any(w.get("lyr_singer") for w in words):
+        lyr_assign = _assign_line_singers(p, lines, words, trk, trk_b, x, stems_duet=dm is not None)
+        if lyr_assign:
+            for w in words:
+                w["lyr_singer"] = lyr_assign["singer"].get(w["line"], "A")
+            lyr_info["singers"] = {"mode": lyr_assign["mode"], **lyr_assign["counts"]}
+            if lyr_assign["mode"] == "two_stem" and dm is None and trk_b is not None:
+                dm = D.masks(trk, trk_b)          # the lyrics name two singers and the stems carry them
+                duet_info["detected"] = True
+                duet_info["why"] = "lyrics headers name two singers; their lines sit on different stems"
     if dm is not None and mode == "lyrics":
         if any(w.get("lyr_singer") in ("B", "AB") for w in words):
             # singer-tagged lyrics.txt: A lines are aligned on the lead stem, B lines on the backing stem
@@ -664,6 +911,15 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                                             language_search)
     if mode == "asr":
         W.refine_with_ctc(words, aligner, logp, sil, mode)
+    back_lyr_words, back_lyr_stats = [], None
+    if mode == "lyrics" and lyrics_lines is None and xb_d is not None and trk_b is not None \
+            and any(ln.get("backing") for ln in lines):
+        pv_resp, back_lyr_words, back_lyr_stats = _align_backing_parts(aligner, lines, words, xb_d, trk_b, promoted)
+        if pv_resp:
+            words = sorted(words + pv_resp, key=lambda w: w["t0"] if w.get("t0") is not None else 1e9)
+        lyr_info["backing_parts"] = back_lyr_stats
+        log(f"lyrics backing parts: {back_lyr_stats['aligned']}/{back_lyr_stats['parts']} aligned on the backing stem, "
+            f"{back_lyr_stats['to_part_vocals']} carried by PART VOCALS (lead resting)")
     if dm is not None and words_b:
         logp_b = aligner.emissions(xb_d)
         try:
@@ -676,10 +932,20 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     del aligner
     release_gpu()
 
+    if mode == "lyrics":
+        lyr_info["placed"] = sum(1 for w in words if w.get("t0") is not None)
+        lyr_info["lines"] = len({w["line"] for w in words if w.get("line") is not None})
     words = W.voice_check(words, trk)
     W.fix_order(words)
     for w in words:
         w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
+    same_stem_ab: list[int] = []
+    if lyr_assign and lyr_assign["mode"] == "same_stem":
+        # both singers are in the lead stem: PART VOCALS takes every line, tagged by singer (a phrase
+        # never spans a change of singer); lines both sing get the second voice on HARM2 below
+        for w in words:
+            w["singer"] = "B" if w.get("lyr_singer") == "B" else "A"
+        same_stem_ab = sorted({w["line"] for w in words if w.get("lyr_singer") == "AB"})
     # 2b. pitch only: confident singing that no word covers
     pf_stats = None
     if pitch_fill:
@@ -738,6 +1004,9 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         phr.append({"t0": ws[0]["t0"], "t1": ws[-1]["t1"], "words": ws, "_g": g})
     if dm is None:
         notes.decide_spoken(phr, trk)
+        for ph in phr:                       # same-stem duet (lyrics singers): the phrase's singer
+            if ph["words"] and ph["words"][0].get("singer"):
+                ph["singer"] = ph["words"][0]["singer"]
     else:
         for ph in phr:
             ph["singer"] = ph["words"][0]["singer"]
@@ -812,6 +1081,9 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         duet_info["harmony_lines"] = len(harmony_lines)
     else:
         trim = notes.trim_to_voicing(phr, trk) if ens is None else ens.pop("_trim")
+    if same_stem_ab and ens is None:
+        harmony_lines.extend(_co_singer_lines(p, phr, same_stem_ab, trk, lyr_info, trk_b,
+                                              (lyr_assign or {}).get("second_src") or {}))
     log("tail trim: " + ", ".join(f"{k} {v}" for k, v in trim.items()))
 
     # 6. backing
@@ -820,10 +1092,19 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         xb = cached_mono16(p, "vocals_backing")
         back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"])
     back = sorted(back + extra_back, key=lambda b: (b["t"], b["pitch"]))
+    # 6a. lyrics: the parenthesised parts are the words of the backing's lines
+    if back_lyr_words:
+        W.fix_order(back_lyr_words)
+        W.place_syllables(back_lyr_words, trk_b)
     # 6b. words for harmony lines the backing sings on its own (echoes, answers, stacked builds):
     #     recognition on the backing stem where it sings and the lead does not
     back_words, back_asr = [], None
-    if harmonies and back and dm is None and trk_b is not None and mode == "asr":
+    if back_lyr_words:
+        back_words = [{"t0": _r3(w["t0"]), "t1": _r3(w["t1"]), "conf": _r3(w.get("conf")),
+                       "syllables": [{"text": sy["text"] + sy["join"], "t0": _r3(sy["t0"]), "t1": _r3(sy["t1"])}
+                                     for sy in w["syllables"]]} for w in back_lyr_words]
+        back_asr = {"source": "lyrics.txt parentheses", "parts": back_lyr_stats}
+    elif harmonies and back and dm is None and trk_b is not None and mode == "asr":
         try:
             back_asr, back_words = _backing_words(p, xb_d, trk, trk_b, old, language, asr_model, reuse_asr)
         except Exception as e:                      # optional: harmony lines fall back to placeholders
@@ -840,6 +1121,17 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         duet_info["backing_notes_on_second_singer_removed"] = n0 - len(back)
 
     # ---------------------------------------------------------------- assemble vocals.json
+    if mode == "lyrics":
+        nline = {}
+        for w in words:
+            if w.get("line") is not None:
+                nline[w["line"]] = nline.get(w["line"], 0) + 1
+        eq = 0
+        for ph in phr:
+            ids = {w.get("line") for w in ph["words"]}
+            if len(ids) == 1 and None not in ids and len(ph["words"]) == nline.get(next(iter(ids)), -1):
+                eq += 1
+        lyr_info["phrases_equal_line"] = eq
     cnt = {"syl": 0, "mel": 0}
     out_ph = _serialise(phr, cnt)
     n_syl, n_mel = cnt["syl"], cnt["mel"]
@@ -915,6 +1207,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     res["summary"]["pitch_fill"] = pf_stats
     if lyr_info:
         res["summary"]["lyrics_file"] = lyr_info
+        res["summary"]["phrases_equal_line"] = lyr_info.get("phrases_equal_line")
     if asr_raw is not None and asr_raw.get("retry"):
         rt = asr_raw["retry"]
         acc = _accepted_retry(asr_raw, conf, language) if language_search else {"decisions": [], "uncovered_share": None}
@@ -930,7 +1223,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         + f"; confident sung {cov['confident_sung_s']} s, uncovered {cov['uncovered_sung_s']} s, "
           f"notes over silence {cov['notes_over_silence_s']} s")
     if ens is not None or harmony_lines:
-        res["harmony_lines"] = [{"role": hl["role"], "stream": hl["stream"], "phrases": _serialise([hl], {"syl": 0, "mel": 0})}
+        res["harmony_lines"] = [{"role": hl["role"], "stream": hl["stream"], "singer": hl.get("singer"),
+                                 "phrases": _serialise([hl], {"syl": 0, "mel": 0})}
                                 for hl in harmony_lines]
         if ens is not None:
             res["ensemble"] = ens
@@ -945,6 +1239,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         log("duet coverage: " + ", ".join(f"{k} {v}" for k, v in res["duet"]["coverage"].items()))
     if asr_raw is not None:
         res["asr_raw"] = asr_raw            # raw transcript kept only here (reused by --reuse-asr)
+    elif mode == "lyrics" and old.get("asr_raw"):
+        res["asr_raw"] = old["asr_raw"]     # keep the recognition transcript: the lyrics QA match uses it
     s = res["summary"]
     log(f"{s['phrases']} phrases, {s['words']} words, {s['syllables']} syllables, {s['melisma_syllables']} melismas, "
         f"{s['spoken_phrases']} spoken phrases, {len(back)} backing notes, median pitch {med}, "

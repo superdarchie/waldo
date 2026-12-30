@@ -49,17 +49,22 @@ def vocals_hash(chart) -> str:
 
 def lead_audio(song_dir: Path) -> np.ndarray:
     """Lead stem at 16 kHz, with the backing mixed in over the spans vocals.json promoted (as the
-    analysis did). Read only - nothing is cached or written."""
+    analysis did); for a duet the full vocal stem (PART VOCALS alternates between the singers).
+    Read only - nothing is cached or written."""
     st = song_dir / "stems"
-    name = "vocals_lead" if (st / "vocals_lead.wav").exists() else "vocals"
-    x = read_mono(st / f"{name}.wav")
     vj = song_dir / "analysis" / "vocals.json"
-    spans = []
+    spans, duet = [], False
     if vj.exists():
         try:
-            spans = (json.loads(vj.read_text(encoding="utf-8")).get("summary") or {}).get("backing_promoted_spans") or []
+            sm = json.loads(vj.read_text(encoding="utf-8")).get("summary") or {}
+            spans = sm.get("backing_promoted_spans") or []
+            duet = bool((sm.get("duet") or {}).get("detected"))
         except Exception:
             spans = []
+    if duet and (st / "vocals.wav").exists():
+        return read_mono(st / "vocals.wav")      # duet: PART VOCALS alternates between the two stems
+    name = "vocals_lead" if (st / "vocals_lead.wav").exists() else "vocals"
+    x = read_mono(st / f"{name}.wav")
     if spans and (st / "vocals_backing.wav").exists():
         from scipy.ndimage import uniform_filter1d
 
@@ -224,7 +229,7 @@ def check_harmony(chart, tm, trk_b: dict) -> dict:
     fr = lambda t: max(0, min(n_fr, int(round(t / HOP))))
     res = {}
     under = np.zeros(n_fr, bool)
-    for k in ("harm2", "harm3"):
+    for k in ("harm1", "harm2", "harm3"):          # harm1 exists only in the duet layout
         p = chart.parts.get(k)
         if p is None or not p.notes:
             continue
@@ -255,6 +260,8 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
     trk = crepe_track(lead_audio(song_dir))
     rep = check(ch, tm, trk)
     xb = backing_audio(song_dir)
+    if "harm1" in ch.parts and (song_dir / "stems" / "vocals.wav").exists():
+        xb = read_mono(song_dir / "stems" / "vocals.wav")     # duet layout: both singers' own lines
     if xb is not None and any(ch.parts.get(k) is not None for k in ("harm2", "harm3")):
         rep["harmony"] = check_harmony(ch, tm, crepe_track(xb))
     rep["chart_vocals_hash"] = vocals_hash(ch)

@@ -718,7 +718,7 @@ def test_lyrics_file_skips_labels_names_and_flags_repeats(tmp_path):
     ln = L.read_lyrics_txt(f, artist="The Testers", title="Lala", report=rep)
     assert [x["words"] for x in ln] == [["la", "la", "lu"], ["lo", "li"], ["nu", "three"]]
     assert [x["singer"] for x in ln] == [None, "B", None]
-    assert rep == {"section_labels": 3, "name_lines": 1, "repeat_marks": 1}
+    assert {k: rep[k] for k in ("section_labels", "name_lines", "repeat_marks")} ==         {"section_labels": 3, "name_lines": 1, "repeat_marks": 1}
     assert L.LYRICS_TEMPLATE.format(slug="x").startswith("#")
 
 
@@ -889,3 +889,75 @@ def test_harmony_coverage_and_harmony_check():
     r = K.check_harmony(chart, TM120, {"midi": midi, "voiced": voiced})
     assert r["harm2"] == {"ok": 1, "other": 1, "silent": 1, "notes": 3}
     assert r["backing_without_harmony_note_s"] == pytest.approx(0.0, abs=0.05)
+
+
+# ----------------------------------------------------------------------------- round 7: pasted lyrics form
+def test_pasted_form_headers_singers_and_parenthesised_parts(tmp_path):
+    f = tmp_path / "lyrics.txt"
+    f.write_text("[Verse 1: Ann Lee and Bob Ray]\nla la lu\nlo li (na na)\n\n[Chorus: Ann, Bob, Both]\n"
+                 "(nu nu nu)\nla lo\n\n[Ann, Villagers]\nle le (ta ta) le\n", encoding="utf-8")
+    ln = L.read_lyrics_txt(f)
+    assert [x["words"] for x in ln] == [["la", "la", "lu"], ["lo", "li"], [], ["la", "lo"], ["le", "le", "le"]]
+    assert [x["backing"] for x in ln] == [[], [["na", "na"]], [["nu", "nu", "nu"]], [], [["ta", "ta"]]]
+    assert [x["response_only"] for x in ln] == [False, False, True, False, False]
+    assert ln[0]["section_singers"] == ["ann lee", "bob ray"] and ln[0]["section_label"] == "verse 1"
+    assert "both" in ln[3]["section_singers"] and ln[4]["section_singers"] == ["ann", "villagers"]
+    assert len({x["section"] for x in ln}) == 3
+
+
+def test_duet_layout_harm1_singer_a_harm2_singer_b_pv_composite(tmp_path):
+    from rb3f.midi_io import read_midi, write_midi
+    from rb3f.model import Chart, part_from_json
+
+    def ph(t0, singer, p):
+        d = _phrase([_word("la", [_syl("la", t0 + 0.5 * k, t0 + 0.45 + 0.5 * k, p)]) for k in range(4)])
+        d["singer"] = singer
+        return d
+    vj = _vj([ph(2.0, "A", 50), ph(5.0, "B", 62), ph(8.0, "A", 50)])
+    # B sings along (her own words) during A's last line
+    hl_ph = _phrase([_word("lo", [_syl("lo", 8.0 + 0.5 * k, 8.45 + 0.5 * k, 62)]) for k in range(4)])
+    vj["harmony_lines"] = [{"role": "second_singer", "stream": "B", "singer": "B", "phrases": [hl_ph]}]
+    parts, info = TC.parts_from_vocals(vj, TM120)
+    pv, h1, h2 = parts["vocals"], parts["harm1"], parts["harm2"]
+    assert len(pv["notes"]) == 12                                    # composite: always someone to sing
+    assert {n[2] for n in h1["notes"]} == {50} and len(h1["notes"]) == 8    # A only
+    assert {n[2] for n in h2["notes"]} == {62} and len(h2["notes"]) == 8    # B's turn + her line with A
+    assert h1["phrases"] == pv["phrases"] and h2["phrases"] == []
+    # the written MIDI keeps HARM1's phrases = PART VOCALS phrases (they cover every HARM2 note)
+    ch = Chart(tempo_map=[(0, 120.0)], time_signatures=[(0, 4, 4)])
+    for k in ("vocals", "harm1", "harm2"):
+        ch.parts[k] = part_from_json(parts[k])
+    ch.parts["vocals"].overdrive = list(ch.parts["vocals"].phrases[:1])
+    ch.parts["harm1"].overdrive = list(ch.parts["vocals"].overdrive)
+    mp = tmp_path / "n.mid"
+    write_midi(ch, mp)
+    back = read_midi(mp)
+    h1b = back.parts.get("harm1")
+    assert h1b is not None and [(s.tick, s.dur) for s in h1b.phrases] == [(s.tick, s.dur) for s in back.parts["vocals"].phrases]
+    assert [(o.tick, o.dur) for o in h1b.overdrive] == [(o.tick, o.dur) for o in back.parts["vocals"].overdrive]
+
+
+def test_slow_held_phrase_is_never_a_talky():
+    from rb3f.vocals import notes as N
+
+    trk = _track(800)
+    t = np.arange(800) * 0.01
+    trk["f0"][100:600] = 220.0
+    trk["midi"][100:600] = 57.0 + 1.2 * np.sin(2 * np.pi * 6.0 * t[100:600])      # heavy vibrato, no held frames
+    trk["db"][100:600] = -22.0
+    from rb3f.vocals.pitch import smooth_midi
+
+    trk["midi_s"] = trk["midi"].copy()
+    w = {"text": "la", "t0": 1.0, "t1": 6.0, "syllables": [{"text": "la", "join": "", "t0": 1.0, "t1": 6.0, "voiced": True,
+                                                            "stable_frac": 0.1, "pitch_spread": 1.0}]}
+    ph = [{"t0": 1.0, "t1": 6.0, "words": [w]}]
+    N.decide_spoken(ph, trk)
+    assert ph[0]["spoken"] is False                      # 0.2 syllables/s: singing, however wobbly
+
+
+def test_line_spans_and_names_helpers():
+    from rb3f.vocals import pipeline as P
+
+    ws = [{"t0": 1.0, "t1": 1.5, "line": 0}, {"t0": 1.6, "t1": 2.0, "line": 0}, {"t0": 3.0, "t1": 3.4, "line": 2}]
+    assert P._line_spans(ws) == {0: (1.0, 2.0), 2: (3.0, 3.4)}
+    assert P._names({"section_singers": ["ann", "bob", "both"]}) == ["ann", "bob"]

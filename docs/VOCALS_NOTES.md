@@ -935,3 +935,74 @@ vocals-check of the harmony parts (ok / other / silent):
 * Echoes more than 1 bar away from a lead phrase cannot be covered by a phrase and are dropped.
 * The vocals-check harmony verdict is limited by a monophonic tracker ("other" ≠ wrong).
 * Twist and Shout itself is untested until the audio arrives.
+
+## 14. Round 7 — owner's lyrics files, singers per line, duet layout
+
+### 14.1 The pasted lyrics form is read natively (`lyrics.read_lyrics_txt`)
+
+* **`[...]` headers** start a section and name its singers (`parse_header`):
+  * `[Verse 1: Ann and Bob]` → label + singers;
+  * `[Chorus: Ann, Bob, Both]` → "Both" (also "All" / "Together") means the singers may sing together;
+  * `[Ann, Villagers]` (no colon) → singers only.
+* **`(...)`** inside or after a line holds backing / echo / response words (`backing`). A line that is
+  only `(...)` is a response line.
+* The **artist line** is skipped. A line equal to the **title** is kept: titles are usually sung (an
+  earlier rule dropped five sung lines of Baby It's Cold Outside).
+* **Overrides:** `A:` / `B:` / `AB:` line tags still win.
+* **Counts** go to `summary.lyrics_file`: `sections`, `backing_parts`, `response_lines`, `placed`,
+  `lines`, `phrases_equal_line`, `recognition_match`.
+
+### 14.2 Which singer sings each line (`pipeline._assign_line_singers`)
+
+This runs only when the headers name **exactly two** singers. With many named singers (Where You Are)
+the song stays one solo line plus ensemble mode.
+
+1. A preliminary whole-song alignment on the full vocal stem gives line spans.
+2. Each line is then assigned:
+   * **two stems** (audio duet detection, or ≥ 20 % of the multi-singer lines sit on the backing
+     stem): the stem that sings the line; both stems singing in a "Both" block → AB;
+   * **one stem**: register. A 1-D two-means split of the lines' median pitch, ≥ 3 st apart. A
+     "Both" line where the backing stem also sings → AB with the second voice from the backing
+     stem; where the lead stem's two voice streams sing together → AB with the second voice from
+     the voice split.
+3. Measured:
+   * Baby It's Cold Outside: two stems, lines A 26 / B 30 / both 11.
+   * Little Talks: one stem; its "Both" blocks mostly alternate in the lead stem, and the
+     co-singing comes from the backing stem. Lines A 24 / B 9 / both 6: 4 octave, 2 unison.
+
+### 14.3 Duet layout (`tochart.duet_layout`, all duet sources)
+
+* **PART VOCALS** is the single-player composite.
+* **HARM1** is singer A's own line only. It rests while B sings alone, and includes A's simultaneous
+  lines.
+* **HARM2** is singer B's own line.
+* **Phrase markers.** HARM1's markers are PART VOCALS' markers, so they cover every HARM2 note and
+  vocal overdrive is identical on both: `overdrive.py` copies it, and `write_into_chart` sets it.
+  HARM2 takes HARM1's markers from the writer. No HARM3.
+* **Corpus checks (76 Harmonix charts with a separate HARM1):**
+  * phrases without HARM1 notes but with HARM2 notes are legal (72 such phrases);
+  * HARM1 phrases equal PART VOCALS phrases in 11 charts;
+  * PART VOCALS and HARM1 overdrive are equal in 38.
+
+  Equal markers is the simple legal case, so we do not copy the friend tool's
+  unterminated / overlapping markers.
+* **Octave or unison co-singing stays on HARM2.** Harmonix charts both: 1 630 octave and 3 099
+  unison harmony notes against the HARM1 note at the same tick, in 42 and 59 of 78 songs.
+* **Echo responses.** Harmonix never makes a PART VOCALS phrase for echoes alone. Echo notes either
+  share a phrase with lead notes (649) or sit under HARM1-only phrases (617). We keep extending the
+  PART VOCALS = HARM1 phrase by ≤ 1 bar.
+* **Shared change:** `chart/pipeline.py vocals_part` now also takes `harm1` (a 2-line local edit).
+
+### 14.4 Other changes
+
+* Parenthesised parts are aligned on the backing stem, in a window from the line start to the
+  next line start + 0.5 s. They become `backing.words`, the words of the round-6 harmony streams.
+  Response lines inside a promoted passage become PART VOCALS words.
+* A phrase slower than 2.5 syllables/s is never judged a talky unless lyrics.txt marks it. Baby
+  It's Cold Outside's crooning was being marked spoken.
+* `PARAMS["SENT_REWARD"]` was raised from 1.0 to 2.5 on the recognition path. Measured against the
+  owner's line breaks on five songs, line-break F1 went from 0.622 to 0.637. Reference songs:
+  * Starman: ASR phrase F1 0.495 → 0.505, align 0.747 → 0.759;
+  * You're Welcome: 0.846 → 0.835 and 0.943 → 0.932 (one boundary).
+* `vocals-check` uses the full vocal stem for duets, and checks HARM1 when it exists.
+* lyrics-mode vocals.json keeps the recognition transcript, so the QA match can be recomputed.

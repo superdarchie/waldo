@@ -169,20 +169,53 @@ def _plain(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", to_latin1(s).lower())
 
 
+_NAME_SPLIT = re.compile(r"\s*(?:,|&|\+|/|\band\b|\bwith\b|\bfeat\.?\b|\bft\.?\b)\s*", re.I)
+BOTH_TOKENS = {"both", "all", "together", "everyone", "everybody", "tutti"}
+_PAREN = re.compile(r"\(([^()]*)\)")
+
+
+def parse_header(inner: str) -> tuple[str | None, list[str]]:
+    """Section header text (inside [...]) -> (label, singer names). '[Verse 1: Ann & Bob]' ->
+    ('verse 1', ['ann', 'bob']); '[Chorus: Both]' -> ('chorus', ['both']); '[Ann, Villagers]' ->
+    (None, ['ann', 'villagers']); '[Bridge]' -> ('bridge', []). Names are lower-cased; a name in
+    BOTH_TOKENS means "every singer of the song" for that block."""
+    inner = inner.strip()
+    label, names = None, ""
+    if ":" in inner:
+        label, names = inner.split(":", 1)
+    elif _LABEL.match(inner):
+        label = inner
+    else:
+        names = inner
+    names = re.sub(r"[()\[\]]", " ", names)
+    out = [n.strip().lower() for n in _NAME_SPLIT.split(names) if n and n.strip()]
+    return (label.strip().lower() if label else None), out
+
+
 def read_lyrics_txt(path: str | Path, artist: str | None = None, title: str | None = None,
                     report: dict | None = None) -> list[dict]:
-    """lyrics.txt -> [{"words": [...], "stanza_start": bool, "spoken", "singer", "dropped_tokens"}],
-    one entry per non-empty line. `#` lines are comments; lines in [brackets] are annotations and
-    start a new stanza; a line starting with `>` marks a spoken line; `A:` / `B:` / `AB:` at the
-    start names the singer in a duet (`singer` None when untagged)."""
+    """lyrics.txt -> one entry per sung line: {"words", "stanza_start", "spoken", "singer" (A/B/AB
+    override or None), "dropped_tokens", "section", "section_label", "section_singers", "backing"
+    (word lists of parenthesised parts), "response_only" (the line is only a parenthesised part)}.
+
+    The common pasted form is read natively:
+    * `[...]` headers start a section; their text names the singers of the block (`[Verse 2: Ann &
+      Bob]`, `[Chorus: Both]`, `[Ann]`, see parse_header);
+    * `(...)` inside or after a line is a backing / echo / response part: its words go to
+      `backing`, not to the lead line; a line that is only `(...)` is a response line;
+    * blank lines break stanzas; `#` lines are comments; `>` marks a spoken line; `A:` / `B:` / `AB:`
+      at the start is an explicit singer override."""
     lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     out, new_stanza = [], True
     rep = report if report is not None else {}
-    for k in ("section_labels", "name_lines", "repeat_marks"):
+    for k in ("section_labels", "name_lines", "repeat_marks", "sections", "backing_parts", "response_lines"):
         rep.setdefault(k, 0)
-    names = {_plain(x) for x in (artist, title) if x}
+    # a pasted artist line (or "title by artist") is not sung; the title alone often IS sung - kept
+    names = {_plain(artist)} if artist else set()
     if artist and title:
         names |= {_plain(f"{title} {artist}"), _plain(f"{title} by {artist}"), _plain(f"{artist} {title}")}
+    names.discard("")
+    sec, sec_label, sec_singers = 0, None, []
     for ln in lines:
         s = ln.strip()
         if s.startswith("#"):
@@ -190,8 +223,16 @@ def read_lyrics_txt(path: str | Path, artist: str | None = None, title: str | No
         if not s:
             new_stanza = True
             continue
-        if re.fullmatch(r"\[.*\]", s) or _LABEL.match(s):
-            rep["section_labels"] += 0 if re.fullmatch(r"\[.*\]", s) else 1
+        if re.fullmatch(r"\[.*\]", s):
+            sec += 1
+            rep["sections"] += 1
+            sec_label, sec_singers = parse_header(s[1:-1])
+            new_stanza = True
+            continue
+        if _LABEL.match(s):
+            rep["section_labels"] += 1
+            sec += 1
+            sec_label, sec_singers = s.strip("()[]{}: ").lower(), []
             new_stanza = True                 # pasted section labels (Chorus:, (Verse 2), Bridge ...)
             continue
         if names and _plain(s) in names:
@@ -210,12 +251,20 @@ def read_lyrics_txt(path: str | Path, artist: str | None = None, title: str | No
             s = s[m.end():]
         spoken = s.startswith(">")
         s = s.lstrip(">").strip()
-        words = split_words(s)
+        backing = [split_words(x) for x in _PAREN.findall(s)]
+        backing = [b for b in backing if b]
+        lead = _PAREN.sub(" ", s)
+        rep["backing_parts"] += len(backing)
+        words = split_words(lead)
         # tokens with letters but no Latin-1 form (scripts we cannot transliterate): counted, not kept
-        dropped = sum(1 for r in re.split(r"\s+", s) if r and any(c.isalpha() for c in r) and not split_words(r))
-        if words or dropped:
+        dropped = sum(1 for r in re.split(r"\s+", lead) if r and any(c.isalpha() for c in r) and not split_words(r))
+        if words or dropped or backing:
+            if not words and backing:
+                rep["response_lines"] += 1
             out.append({"words": words, "stanza_start": new_stanza, "spoken": spoken, "dropped_tokens": dropped,
-                        "singer": singer})
+                        "singer": singer, "section": sec, "section_label": sec_label,
+                        "section_singers": list(sec_singers), "backing": backing,
+                        "response_only": bool(backing and not words)})
             new_stanza = False
     return out
 

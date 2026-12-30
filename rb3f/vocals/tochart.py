@@ -647,7 +647,64 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
         h2 = None
     if h3 is not None and not h3["notes"]:
         h3 = None
+    singers = {ph.get("singer") for ph in vj["lead"]["phrases"]} - {None}
+    if {"A", "B"} <= singers:
+        h1, h2, h3, di = duet_layout(vj, lead, meta, tempo_map)
+        info.update(di)
+        return {"vocals": lead, "harm1": h1, "harm2": h2, "harm3": h3}, info
     return {"vocals": lead, "harm2": h2, "harm3": h3}, info
+
+
+def duet_layout(vj: dict, lead: dict, meta: list[dict], tm: TempoMap) -> tuple[dict, dict | None, None, dict]:
+    """Duets (two singers, from stems, one stem, or a singer-tagged lyrics.txt):
+    * PART VOCALS = the single-player composite (always someone to sing) - as built;
+    * HARM1 = singer A's own line only (rests while B sings alone), HARM2 = singer B's own line;
+      each includes the simultaneous lines (`harmony_lines` sung with the other singer's turn);
+    * HARM1 phrase markers = PART VOCALS phrase markers, so they cover every HARM2 note (the
+      compiler rule) and vocal overdrive is the same on PART VOCALS and HARM1; a HARM1 phrase may
+      hold no HARM1 note while B sings alone (Harmonix does this too: 72 such phrases in the
+      corpus). HARM2 takes HARM1's markers from the writer. No HARM3."""
+    pv_singer = [vj["lead"]["phrases"][m["phrase"]].get("singer") or "A" for m in meta]
+    parts = {"A": [], "B": []}
+    for n, sg in zip(lead["notes"], pv_singer):
+        parts["B" if sg == "B" else "A"].append(list(n))
+    n_lines = {"A": 0, "B": 0}
+    for hl in vj.get("harmony_lines") or []:
+        if not hl.get("phrases"):
+            continue
+        sg = hl.get("singer") or ("B" if hl.get("role") == "co_singer" else "A")
+        sg = "B" if sg == "B" else "A"
+        pl, _m, _i = build_lead({"lead": {"phrases": hl["phrases"]}, "summary": vj.get("summary") or {}}, tm)
+        parts[sg].extend(list(n) for n in pl["notes"])
+        n_lines[sg] += len(pl["notes"])
+    spans = [(s, s + d) for s, d in lead["phrases"]]
+    out = {}
+    dropped = 0
+    for sg, ns in parts.items():
+        ns.sort(key=lambda n: n[0])
+        keep = []
+        for n in ns:
+            if not any(a <= n[0] and n[0] + n[1] <= b for a, b in spans):
+                dropped += 1                          # outside every HARM1 phrase: not allowed
+                continue
+            if keep and n[0] < keep[-1][0] + keep[-1][1] + GAP:
+                if n[0] - keep[-1][0] < MIN_NOTE + GAP:
+                    dropped += 1
+                    continue
+                keep[-1][1] = max(MIN_NOTE, n[0] - GAP - keep[-1][0])
+            keep.append(n)
+        fix_continuations(keep, list(lead["phrases"]))
+        # each singer's own line starts its phrases capitalised
+        for s0, e0 in spans:
+            first = next((n for n in keep if s0 <= n[0] < e0 and n[3] != "+"), None)
+            if first is not None:
+                first[3] = capitalize_first(first[3])
+        out[sg] = keep
+    mk = lambda ns, ph: {"kind": "vocals", "phrases": ph, "notes": ns, "overdrive": [], "percussion": []}
+    h1 = mk(out["A"], [list(x) for x in lead["phrases"]])
+    h2 = mk(out["B"], []) if out["B"] else None
+    return h1, h2, None, {"duet_layout": True, "harm1_notes": len(out["A"]), "harm2_notes": len(out["B"]),
+                          "line_notes_A": n_lines["A"], "line_notes_B": n_lines["B"], "duet_notes_dropped": dropped}
 
 
 def vocals_to_chart(slug: str, tempo_map: TempoMap, update_song: bool = True) -> dict:
@@ -694,14 +751,16 @@ def write_into_chart(slug: str) -> None:
     tm = TempoMap.from_chart(ch)
     parts = vocals_to_chart(slug, tm)
     old_od = ch.parts["vocals"].overdrive if "vocals" in ch.parts else []
-    for k in ("vocals", "harm2", "harm3"):
-        if parts[k] is None:
+    for k in ("vocals", "harm1", "harm2", "harm3"):
+        if parts.get(k) is None:
             ch.parts.pop(k, None)
         else:
             ch.parts[k] = part_from_json(parts[k])
     if old_od:                                     # chart/overdrive.py owns vocal OD: keep what still fits
         ph = {(s.tick, s.dur) for s in ch.parts["vocals"].phrases}
         ch.parts["vocals"].overdrive = [o for o in old_od if (o.tick, o.dur) in ph]
+    if "harm1" in ch.parts:                         # duet layout: HARM1 overdrive = PART VOCALS overdrive
+        ch.parts["harm1"].overdrive = list(ch.parts["vocals"].overdrive)
     if old_od and len(ch.parts["vocals"].overdrive) < max(1, len(old_od) // 2):
         # the phrases moved: re-place vocal OD with chart/overdrive.py's own rule (else od_missing blocks the build)
         from rb3f.chart.overdrive import place_vocal_overdrive

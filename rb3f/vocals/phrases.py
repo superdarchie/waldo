@@ -54,7 +54,9 @@ def word_features(words: list[dict], mfcc: np.ndarray | None, midi: np.ndarray) 
     return out
 
 
-# Cost model (round 5; tuned on the 115 Harmonix charts' own word timing, see VOCALS_NOTES §12):
+# Cost model (round 5; tuned on the 115 Harmonix charts' own word timing, see VOCALS_NOTES §12;
+# SENT_REWARD raised to 2.5 in round 7 against the owner's lyric line breaks on five of our songs,
+# recognition-path line-break F1 0.597 -> 0.637, see §14):
 # breaks follow rests first - a rest is worth REST_W cost units at REST_FULL s and more up to
 # REST_CAP - a break on a rest shorter than CUT_GAP cuts a sung line (CUT_COST), and the bar grid
 # is only a gentle prior on the phrase *period* (start to next start).
@@ -63,7 +65,7 @@ PARAMS = {
     "CUT_GAP": 0.1, "CUT_COST": 3.0,
     "LEN_W": 0.5, "SIGMA": 1.25,
     "LINE_REWARD": 8.0, "STANZA_REWARD": 3.0, "INLINE_COST": 6.0, "INLINE_FREE_GAP": 1.5,
-    "SEG_REWARD": 1.0, "SENT_REWARD": 1.0, "QE_REWARD": 1.0,
+    "SEG_REWARD": 1.0, "SENT_REWARD": 2.5, "QE_REWARD": 1.0,
     "TINY_COST": 2.0, "TINY_SYL": 2, "LONG_BEATS": 12.0, "LONG_W": 1.0,
     "PHRASE_COST": 1.5,
 }

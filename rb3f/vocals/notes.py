@@ -149,6 +149,7 @@ FLAT_STEP = 0.15        # st per 10 ms: contour counts as "held" below this
 FLAT_SPOKEN = 0.42      # held share below which a phrase is speech regardless of rate
 FLAT_MID = 0.56         # centre of the held-share term of the speech score
 RATE_MID = 4.3          # syllables per second, centre of the rate term
+SPOKEN_MIN_RATE = 2.5   # a phrase slower than this is never judged spoken (unless lyrics.txt marks it)
 
 
 def phrase_speech_features(ph: dict, trk: dict) -> tuple[float, float]:
@@ -186,6 +187,10 @@ def decide_spoken(phrases: list[dict], trk: dict) -> None:
         score = (FLAT_MID - flat) / 0.06 + (rate - RATE_MID) / 0.6
         spoken = (hinted or score > 1.0 or flat < FLAT_SPOKEN or (unst > 0.75 and flat < 0.5)
                   or voiced < 0.3)
+        if spoken and not hinted and rate < SPOKEN_MIN_RATE:
+            # slow, held singing with heavy vibrato / scoops reads as "unheld"; speech and rap are
+            # fast (reference talky phrases ~5.3 syl/s) - below SPOKEN_MIN_RATE it stays sung
+            spoken = False
         ph["spoken"] = bool(spoken)
         ph["speech_features"] = {"held": round(flat, 3), "syl_per_s": round(rate, 2), "unstable": round(unst, 3),
                                  "score": round(score, 2)}
