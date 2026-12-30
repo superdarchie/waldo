@@ -485,6 +485,35 @@ def _duet_asr(p: SongPaths, xb, trk_b: dict, sing_b: np.ndarray, old: dict, lang
     return asr_b, W.rebuild_refrains(words, trk_b)
 
 
+def _backing_words(p: SongPaths, xb, trk: dict, trk_b: dict, old: dict, language: str, asr_model: str,
+                   reuse_asr: bool) -> tuple[dict, list[dict]]:
+    """Recognised words where the backing sings alone (lead silent): the words of echo / answer
+    lines on HARM2/HARM3. Syllable times split the word spans; nothing here reaches PART VOCALS."""
+    from rb3f.vocals import asr
+
+    m = D.masks(trk, trk_b)
+    clips = _clips_from_mask(D._dilate(m["b_solo"], 0.3), len(xb) / 16000.0, merge=1.5, min_s=0.4)
+    od = (old.get("backing") or {}).get("asr_raw")
+    if not clips:
+        return {"clips": [], "segments": [], "model": asr_model, "language": language}, []
+    if (reuse_asr and od and od.get("model") == asr_model and od.get("language") == language
+            and od.get("clips") == clips):
+        raw = od
+    else:
+        log(f"backing words: recognition on {len(clips)} backing-only clips ({sum(b - a for a, b in clips):.0f} s)")
+        raw = asr.transcribe(p, xb, language=language, model=asr_model, clips=clips)
+        raw["language"] = language
+    ws = W.words_from_asr({"segments": raw.get("segments", [])}, language)
+    ws = W.voice_check(ws, trk_b)
+    W.fix_order(ws)
+    W.place_syllables(ws, trk_b)
+    out = [{"t0": _r3(w["t0"]), "t1": _r3(w["t1"]), "conf": _r3(w.get("conf")),
+            "syllables": [{"text": sy["text"] + sy["join"], "t0": _r3(sy["t0"]), "t1": _r3(sy["t1"])}
+                          for sy in w["syllables"]]} for w in ws]
+    log(f"backing words: {len(out)} words for harmony lines sung without the lead")
+    return raw, out
+
+
 def _frac(w: dict, m: np.ndarray) -> float:
     a, b = int(w["t0"] / HOP), max(int(w["t0"] / HOP) + 1, int(w["t1"] / HOP))
     seg = m[a:min(b, len(m))]
@@ -791,6 +820,14 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         xb = cached_mono16(p, "vocals_backing")
         back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"])
     back = sorted(back + extra_back, key=lambda b: (b["t"], b["pitch"]))
+    # 6b. words for harmony lines the backing sings on its own (echoes, answers, stacked builds):
+    #     recognition on the backing stem where it sings and the lead does not
+    back_words, back_asr = [], None
+    if harmonies and back and dm is None and trk_b is not None and mode == "asr":
+        try:
+            back_asr, back_words = _backing_words(p, xb_d, trk, trk_b, old, language, asr_model, reuse_asr)
+        except Exception as e:                      # optional: harmony lines fall back to placeholders
+            log(f"backing words skipped: {type(e).__name__}")
     if dm is not None and back:
         # the backing stem IS the second singer: her notes are her own line, not parallel harmony
         spans_b = [(s_["t0"], s_["t1"]) for ph in phr + harmony_lines for w in ph["words"] if w.get("singer") == "B"
@@ -811,7 +848,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     med = float(np.median(pitched)) if pitched else None
     res = {
         "lead": {"phrases": out_ph, "stem": f"stems/{lead_name}.wav"},
-        "backing": {"notes": back, "stem": "stems/vocals_backing.wav" if back else None},
+        "backing": {"notes": back, "stem": "stems/vocals_backing.wav" if back else None,
+                    **({"words": back_words, "asr_raw": back_asr} if back_asr is not None else {})},
         "lyrics_source": source,
         "summary": {"phrases": len(out_ph), "words": sum(len(ph["words"]) for ph in out_ph), "syllables": n_syl,
                     "melisma_syllables": n_mel, "spoken_phrases": sum(1 for ph in out_ph if ph["spoken"]),
@@ -859,6 +897,16 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         cov = COV.analyse(trk, out_ph, conf=conf_d, sil=sil_d)
     else:
         cov = COV.analyse(trk, out_ph)
+    if trk_b is not None:
+        # backing singing that is not just doubling the lead (harmony coverage: rb3f.vocals.coverage)
+        mm = D.masks(trk, trk_b)
+        n_ = mm["n"]
+        d_ = np.abs(trk["midi"][:n_] - trk_b["midi"][:n_])
+        dbl = np.nan_to_num(np.abs(((d_ + 6) % 12) - 6), nan=99.0) < 1.0
+        own = mm["back_active"] & ~dbl
+        cov["backing_runs"] = [[round(a_ * HOP, 2), round(b_ * HOP, 2)] for a_, b_ in COV.runs(own)
+                               if (b_ - a_) * HOP >= 0.1]
+        cov["backing_sung_s"] = round(float(own.sum() * HOP), 2)
     res["coverage"] = cov
     res["summary"]["routes"] = routes
     res["summary"]["coverage"] = {k: cov[k] for k in ("confident_sung_s", "uncovered_sung_s", "notes_over_silence_s",

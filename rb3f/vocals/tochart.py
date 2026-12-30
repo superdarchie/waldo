@@ -24,6 +24,7 @@ from rb3f.timing import TempoMap
 from rb3f.vocals import harmony
 from rb3f.vocals.lyrics import MAX_CORE, capitalize_first, collapse_repeats, to_latin1
 
+HARMONY_MODE = "streams"  # "streams" (round 6: the backing stem's own voices) or "paired" (lead-note pairing)
 GAP = 30                  # 1/64 note at 480 TPQ
 TALKY_GAP = 120           # 1/16 between a pitched phrase end and a talky phrase start
 MIN_NOTE = 30
@@ -371,6 +372,158 @@ def build_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict) -> tupl
     return part(h2, False), part(h3, True)
 
 
+PLACEHOLDER = "ah"
+TOP_VOICE_MIN = 2.0      # st: a backing voice this far above the promoted lead line is the top voice
+
+
+def top_voice_in_promoted(vj: dict, lead: dict, meta: list[dict]) -> tuple[list[dict], int]:
+    """Where PART VOCALS carries a promoted backing passage (lead stem silent, backing loud) and a
+    stack sounds, PART VOCALS takes the TOP voice - measured on the 78 Harmonix harmony charts: where
+    PART VOCALS sings while HARM1 rests, it sings the top harmony voice 91 % of the time. Returns
+    extra backing events (the voice PART VOCALS left, now a harmony candidate) and the count."""
+    spans = (vj.get("summary") or {}).get("backing_promoted_spans") or []
+    back = (vj.get("backing") or {}).get("notes") or []
+    if not spans or not back:
+        return [], 0
+    extra, moved = [], 0
+    for i, m in enumerate(meta):
+        n = lead["notes"][i]
+        if n[2] is None or m["pitch"] is None or m["cont"]:
+            continue
+        if not any(a <= 0.5 * (m["t0"] + m["t1"]) < b for a, b in spans):
+            continue
+        L_ = m["t1"] - m["t0"]
+        above = [bk for bk in back if bk.get("conf", 0) >= 0.3 and
+                 min(m["t1"], bk["t"] + bk["dur"]) - max(m["t0"], bk["t"]) >= 0.6 * L_ and
+                 TOP_VOICE_MIN <= bk["pitch"] - m["pitch"] <= 12]
+        if not above:
+            continue
+        top = max(above, key=lambda bk: bk["pitch"])
+        d = int(round(top["pitch"] - m["pitch"]))
+        extra.append({"t": m["t0"], "dur": L_, "pitch": int(round(m["pitch"])), "conf": 0.8})
+        n[2] = min(VMAX, n[2] + d)
+        m["pitch"] = float(top["pitch"])
+        moved += 1
+    return extra, moved
+
+
+def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, tm: TempoMap,
+                           extra_back: list[dict] | None = None) -> tuple[dict | None, dict | None, dict]:
+    """HARM2 / HARM3 from the backing stem's own voices (rb3f.vocals.streams)."""
+    from rb3f.vocals import streams as S
+
+    back = list((vj.get("backing") or {}).get("notes") or []) + list(extra_back or [])
+    info: dict = {}
+    if not back:
+        return None, None, info
+    ln = [{"t0": m["t0"], "t1": m["t1"], "pitch": None if (m["spoken"] or m["pitch"] is None) else m["pitch"]}
+          for m in meta]
+    events, i1 = S.prepare_events(back, ln)
+    streams, i2 = S.form_streams(events)
+    info.update(i1)
+    info.update(i2)
+    notes = lead["notes"]
+    # phrase octave shift by time (independent notes keep the shift of the phrase they sit in / near)
+    ph_t = [(min(m["t0"] for m in meta if m["phrase"] == k), k) for k in sorted({m["phrase"] for m in meta})]
+
+    def shift_at(t):
+        k = max((kk for t0, kk in ph_t if t0 <= t + 0.5), default=ph_t[0][1] if ph_t else None)
+        return shift.get(k, 0) if k is not None else 0
+    starts = np.array([m["t0"] for m in meta]) if meta else np.zeros(0)
+    cand: dict[int, dict] = {}
+    for st in streams:
+        for e in st:
+            j0 = int(np.searchsorted(starts, e["t0"] - 1.0))
+            blk = None
+            for j in range(j0, min(len(meta), j0 + 40)):
+                m = meta[j]
+                if m["t0"] > e["t1"]:
+                    break
+                if notes[j][2] is None or m["pitch"] is None or m["cont"]:
+                    continue
+                ov = min(e["t1"], m["t1"]) - max(e["t0"], m["t0"])
+                if (abs(m["t0"] - e["t0"]) <= S.BLOCK_ONSET and ov >= 0.5 * (m["t1"] - m["t0"])
+                        and (e["t1"] - e["t0"]) <= 1.5 * (m["t1"] - m["t0"]) + 0.1):   # not a chord held under a line
+                    blk = j
+                    break
+            if blk is not None:
+                p = notes[blk][2] + int(round(e["pitch"] - meta[blk]["pitch"]))
+                c = {"tick": notes[blk][0], "dur": notes[blk][1], "lyr": notes[blk][3], "fl": notes[blk][4], "block": True}
+            else:
+                t0, t1 = _snap(tm, e["t0"]), _snap(tm, e["t1"])
+                p = e["pitch"] + shift_at(e["t0"])
+                c = {"tick": t0, "dur": max(MIN_NOTE, t1 - t0), "lyr": None, "fl": "", "block": False}
+            while p > VMAX:
+                p -= 12
+            while p < VMIN:
+                p += 12
+            c.update(p=int(p), e=e)
+            cand[id(e)] = c
+    # HARM1 (= PART VOCALS) phrases grow over harmony sung in the lead's rests (<= 1 bar, never into
+    # a neighbour): Harmonix covers backing-only harmony with HARM1 phrases the same way
+    info["phrases_extended"] = extend_phrases(lead["phrases"], [[c["tick"], c["dur"], c["p"], "", ""]
+                                                                  for c in cand.values()])
+    spans = [(tm.tick_to_sec(s), tm.tick_to_sec(s + d)) for s, d in lead["phrases"]]
+    h2e, h3e, i3 = S.assign(streams, spans)
+    info.update(i3)
+    words = ((vj.get("backing") or {}).get("words") or [])
+    syls = sorted(((sy["t0"], sy["t1"], sy["text"]) for w in words for sy in w.get("syllables", [])), key=lambda x: x[0])
+
+    def part(evs):
+        out, last_syl, last_end = [], None, -1.0
+        for e in sorted(evs, key=lambda e: e["t0"]):
+            c = cand.get(id(e))
+            if c is None:
+                continue
+            if c["block"]:
+                lyr, fl = c["lyr"], c["fl"]
+                last_syl = None
+            else:
+                best, bo = None, 0.0
+                for a, b, tx in syls:
+                    if a > e["t1"]:
+                        break
+                    ov = min(b, e["t1"]) - max(a, e["t0"])
+                    if ov > bo:
+                        best, bo = (a, b, tx), ov
+                if best is not None and best != last_syl:
+                    lyr, fl = sanitize_token(best[2]), ""
+                elif best is not None or (out and e["t0"] - last_end < 0.1):
+                    lyr, fl = "+", "+"                 # same syllable / legato: continuation
+                else:
+                    lyr, fl = PLACEHOLDER, ""
+                last_syl = best
+            out.append([c["tick"], c["dur"], c["p"], lyr or PLACEHOLDER, fl])
+            last_end = e["t1"]
+        out.sort(key=lambda n: n[0])
+        keep = []
+        for n in out:                                  # one note at a time per part
+            if keep and n[0] < keep[-1][0] + keep[-1][1] + GAP:
+                if n[0] - keep[-1][0] < MIN_NOTE + GAP:
+                    continue
+                keep[-1][1] = max(MIN_NOTE, n[0] - GAP - keep[-1][0])
+            keep.append(n)
+        return keep
+    n2, n3 = part(h2e), part(h3e)
+    # HARM3's lyric is hidden where HARM2 sings different words at the same time ($)
+    for n in n3:
+        o = [m for m in n2 if m[0] < n[0] + n[1] and n[0] < m[0] + m[1]]
+        if n[3] != "+" and o and any(m[3].rstrip("$") != n[3] for m in o):
+            n[3] += "$"
+    pitched = sum(1 for n in notes if n[2] is not None)
+    need = max(12, 0.03 * pitched)
+    info.update(harm2_stream_notes=len(n2), harm3_stream_notes=len(n3))
+    # a part is kept when it is a real passage: enough notes, or enough held singing (a held chord is few notes)
+    secs = lambda ns: sum(tm.tick_to_sec(n[0] + n[1]) - tm.tick_to_sec(n[0]) for n in ns)
+    mk = lambda ns: ({"kind": "vocals", "phrases": [], "notes": ns, "overdrive": [], "percussion": []}
+                     if (len(ns) >= need or secs(ns) >= 4.0) else None)
+    h2, h3 = mk(n2), mk(n3)
+    if h2 is None and h3 is not None:
+        h2, h3 = h3, None
+        h2["notes"] = [[a, b, c, d.rstrip("$"), e] for a, b, c, d, e in h2["notes"]]
+    return h2, h3, info
+
+
 def _line_notes(vj: dict, tm: TempoMap) -> list[list]:
     """Harmony lines with their own words (ensemble numbers: a second voice singing other words
     at the same time as the solo line) -> notes with their own lyric tokens."""
@@ -445,7 +598,14 @@ def extend_phrases(phrases: list[list[int]], notes: list[list], max_grow: int = 
 def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     """Pure conversion (no file access): vocals.json dict -> ({vocals, harm2, harm3}, info)."""
     lead, meta, info = build_lead(vj, tempo_map)
-    h2, h3 = build_harmonies(vj, lead, meta, info["octave_shifts"])
+    duet = any(hl.get("role") == "second_singer" for hl in vj.get("harmony_lines") or [])
+    if HARMONY_MODE == "streams" and not duet:      # duets keep their round-4 harmony path unchanged
+        extra, moved = top_voice_in_promoted(vj, lead, meta)
+        info["pv_top_voice_moves"] = moved
+        h2, h3, hi = build_stream_harmonies(vj, lead, meta, info["octave_shifts"], tempo_map, extra)
+        info.update(hi)
+    else:
+        h2, h3 = build_harmonies(vj, lead, meta, info["octave_shifts"])
     lines = _line_notes(vj, tempo_map)
     if lines:
         # the other simultaneous voice's own words go to HARM2 (HARM1 phrases are extended over

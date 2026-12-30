@@ -181,6 +181,19 @@ def chart_coverage(cov: dict, phrase_spans_s, note_spans_s) -> dict | None:
     return figures(conf, sil, phrase_spans_s, note_spans_s)
 
 
+def harmony_coverage(cov: dict, harm_note_spans_s) -> dict | None:
+    """Backing singing (not doubling the lead) with no HARM2/HARM3 note over it, from the stored runs."""
+    if not cov or "backing_runs" not in cov:
+        return None
+    ends = [b for _a, b in cov["backing_runs"]] + [b for _a, b in harm_note_spans_s] + [1.0]
+    n = int(np.ceil(max(ends) / HOP)) + 10
+    sung = _mask_from_runs(n, cov["backing_runs"])
+    hn = _interval_mask(n, harm_note_spans_s, 0.05)
+    return {"backing_sung_s": round(float(sung.sum() * HOP), 1),
+            "backing_with_harmony_note_s": round(float((sung & hn).sum() * HOP), 1),
+            "backing_without_harmony_note_s": round(float((sung & ~hn).sum() * HOP), 1)}
+
+
 def check_chart(chart, tm, I, cov: dict | None) -> dict | None:
     """Validator hook (called by rb3f.validate): warnings for sung passages with no phrase and for
     lead notes over stem silence. Positions only."""
@@ -207,4 +220,10 @@ def check_chart(chart, tm, I, cov: dict | None) -> dict | None:
         if not any(s >= 0.2 for *_x, s in f["notes_over_silence"]):
             I.warn("vocal_over_silence", f"{f['notes_over_silence_s']:.2f} s of lead notes over vocal-stem silence",
                    "vocals", None)
-    return {k: f[k] for k in ("uncovered_sung_s", "notes_over_silence_s", "worst_note_over_silence_s")}
+    out = {k: f[k] for k in ("uncovered_sung_s", "notes_over_silence_s", "worst_note_over_silence_s")}
+    hs = [(tm.tick_to_sec(n.tick), tm.tick_to_sec(n.tick + n.dur)) for k in ("harm2", "harm3")
+          if chart.parts.get(k) is not None for n in chart.parts[k].notes]
+    hc = harmony_coverage(cov, hs)
+    if hc:
+        out["harmony"] = hc
+    return out

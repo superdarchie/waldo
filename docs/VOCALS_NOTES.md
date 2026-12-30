@@ -813,3 +813,125 @@ What the current path does, probed with synthetic notes through `harmony.pick_ha
   * more than one voice per side;
   * echo lines taken as lines with their own words (as duet mode does);
   * HARM3 from the second-highest voice when two sit above the lead.
+
+## 13. Round 6 — harmonies from the backing stem's own voices (`streams.py`, `tochart.build_stream_harmonies`)
+
+### 13.1 What Harmonix does (78 Harmonix charts with harmonies in corpus/mid)
+
+* **Which part a backing line goes on.** HARM2 has 13 487 notes and HARM3 7 099. Of these, 1 082
+  HARM2 and 892 HARM3 notes (8 % / 13 %) are sung while PART VOCALS has no note: backing alone.
+* **Block harmony.**
+  * 82 % of HARM2 notes and 71 % of HARM3 notes share their tick and lyric with the lead.
+  * 7 % / 11 % share the tick but have other words; 6 % / 10 % are offset from the lead.
+  * Only 8 % of HARM3 lyrics are hidden (`$`). Lyrics are hidden where the words differ, not
+    always.
+* **HARM1 is not a copy of PART VOCALS.** It differs in 76 of the 78 charts. Of the 1 712 PART
+  VOCALS notes that HARM1 lacks, 1 551 (91 %) are a HARM2/HARM3 note.
+* **When HARM1 (the lead singer) rests and the harmony parts sing** (2 928 notes), PART VOCALS:
+  * **rests** for 42 % (48 songs);
+  * **takes that same voice** for 43 % (31 songs);
+  * sings another note for 14 %.
+* **Which voice PART VOCALS takes.** Where PART VOCALS sings while HARM1 rests, the note it sings
+  matches HARM2 (1 081 notes), HARM3 (82) or both (58). It is the **top** voice 91 % of the time
+  (1 106 of 1 221).
+* **Where the lead sits.** Against two simultaneous harmony voices, the lead is on top 2 954
+  times, between them 1 989 times and below both 2 403 times. HARM2 / HARM3 are ordered only
+  between themselves (HARM2 higher).
+* **Staggered entries.** HARM2/HARM3 notes that start ≥ 1 beat apart and then overlap ≥ 1 beat
+  occur 83 times (Total Eclipse of the Heart 24, It's My Life 12): rare, but real.
+
+Authoring reference §5.3 says to author the part you would sing along to, and that when singers
+trade lines you may include both. Nothing more specific was found for gang vocals or
+call-and-response.
+
+**Choice for PART VOCALS (= HARM1 in our model):**
+* Unchanged where the lead sings.
+* It carries a backing-only passage when the existing promotion fires (lead stem silent ≥ 1.5 s
+  with loud backing), i.e. the prominent, sing-along case.
+* There it takes the **top voice** of a stack (`tochart.top_voice_in_promoted`: a backing voice
+  2-12 st above the promoted line over ≥ 60 % of the note). The voice it leaves becomes a harmony
+  candidate.
+* Short echoes stay off PART VOCALS (the "rests" half of Harmonix practice) and go to HARM2/HARM3,
+  with the HARM1 phrase extended over them.
+
+### 13.2 Harmony from streams
+
+The **modules** are `rb3f/vocals/streams.py`, `tochart.build_stream_harmonies` and
+`tochart.top_voice_in_promoted`, behind `tochart.HARMONY_MODE`. It is `"streams"` by default and
+`"paired"` gives the old lead-note pairing. Duet songs keep the round-4 path.
+
+* **Multi-pitch source.** basic-pitch's polyphonic notes on the backing stem plus the FCPE line
+  (already in `backing.notes`). Same-pitch duplicates are merged. The lead is **not** subtracted
+  from the audio: the karaoke separator already split it. Instead, the stretches of a backing note
+  that double the lead (unison within 1 st, or an octave) are cut out, so a held chord note keeps
+  its non-doubling part.
+* **Streams.** Voice-leading in time order. A note joins the free voice whose last pitch is nearest
+  (≤ 7 st, ≤ 2 s rest), with a crossing penalty, and at most 3 voices sound at once. A held note
+  keeps its voice, so a voice entering below or above a chord never relabels the others.
+* **Parts.** Per HARM1 phrase, streams are ranked by median pitch: highest → HARM2, next → HARM3,
+  the rest are dropped (`third_stream_notes_dropped`). The ranking is fixed for the phrase, so
+  parts never swap mid-phrase. HARM1 stays the writer's copy of PART VOCALS.
+* **Timing and words.**
+  * A stream note that starts within 0.15 s of a lead note, covers ≥ 50 % of it and is not much
+    longer takes the lead note's tick, length and lyric (block harmony).
+  * Other notes keep their own timing, with:
+    * words recognised on the backing stem where it sings alone (`backing.words`; recognition
+      runs only on those clips);
+    * `+` on a held / legato continuation;
+    * `ah` otherwise.
+  * HARM3's lyric is hidden (`$`) only where HARM2 sings different words at the same time.
+* **Phrases.** Harmony sung in the lead's rests grows the HARM1 = PART VOCALS phrase over it (≤ 1
+  bar, never into a neighbour; `extend_phrases`), as Harmonix covers backing-only harmony. Notes
+  still outside a phrase are dropped as before (`harm_outside_lead_phrase` cannot occur).
+* **Keeping a part.** A part is kept when it has ≥ max(12 notes, 3 % of lead notes) **or** ≥ 4 s of
+  held singing. A held chord is few notes.
+* **Coverage.** `coverage.backing_runs` (backing singing that does not double the lead) feeds
+  `coverage.harmony_coverage`: backing seconds with / without a HARM2/HARM3 note. These appear in
+  the validator metrics as `vocals.coverage.harmony`.
+* **`rb3f vocals-check`.** Also tracks the backing stem (torchcrepe) and gives per harmony part:
+  * ok: the dominant backing voice sings the note (octave allowed);
+  * other: the backing sings but another pitch, possibly a quieter voice of the chord, which this
+    monophonic check cannot see;
+  * silent;
+  * plus backing singing with no harmony note.
+
+**Synthetic tests (made-up words):**
+* a voice entering at a time into a chord;
+* echoes in the lead's rests → HARM2 inside extended phrases, with placeholders;
+* a sustained 3-note chord with the lead on top → HARM2 = upper backing voice, HARM3 = middle,
+  the third dropped, lead untouched;
+* a promoted stack → PART VOCALS moves to the top voice as it enters, and the voices it leaves fill
+  HARM2 (upper) / HARM3 (lower);
+* doubling removal.
+
+**Regression / benefit** (same vocals.json, old pairing vs streams; backing seconds = backing
+singing that does not double the lead):
+
+| song | HARM2 notes before → after | HARM3 notes before → after | backing sung s | with a harmony note before → after | PART VOCALS notes changed | phrases changed |
+|---|---|---|---|---|---|---|
+| where_you_are (ensemble) | 69 → 128 | 0 → 22 | 22.0 | 8.4 → 18.0 | 0 | 7 (extended) |
+| time | 134 → 69 | 0 → 70 | 53.2 | 36.8 → 37.7 | 15 (top voice in the promoted outro) | 6 |
+| runaway | 70 → 88 | 0 → 45 | 14.8 | 2.6 → 9.2 | 0 | 9 |
+| uprising | 24 → 46 | 0 → 55 | 36.3 | 15.3 → 29.1 | 0 | 8 |
+| we_know_the_way | 28 → 38 | 25 → 59 | 26.6 | 6.2 → 18.5 | 0 | 4 |
+| baby_its_cold_outside (duet, old path kept) | 145 → 145 | 0 → 0 | 41.9 | 17.4 → 17.4 | 0 | 0 |
+
+Validate on scratch copies with the live chart.json copied in: uprising, time and we_know_the_way
+have 0 errors.
+
+vocals-check of the harmony parts (ok / other / silent):
+
+| song | HARM2 | HARM3 | backing sung s | backing with no harmony note s |
+|---|---|---|---|---|
+| uprising | 29 / 13 / 4 of 46 | 34 / 11 / 10 of 55 | 20.5 | 5.0 |
+| we_know_the_way | 21 / 6 / 11 of 38 | 50 / 0 / 9 of 59 | 31.1 | 15.6 |
+
+**Not solved:**
+* basic-pitch misses quieter inner voices of a dense chord, and FCPE gives one voice, so a third
+  voice is often not found. Where it is found, the third stream is dropped (only HARM2 + HARM3
+  exist).
+* Words for independent backing lines come from recognition on backing-only clips. Backing lines
+  sung *over* the lead with other words get placeholders.
+* Echoes more than 1 bar away from a lead phrase cannot be covered by a phrase and are dropped.
+* The vocals-check harmony verdict is limited by a monophonic tracker ("other" ≠ wrong).
+* Twist and Shout itself is untested until the audio arrives.

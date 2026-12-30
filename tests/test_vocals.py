@@ -231,7 +231,9 @@ def test_harmony_needs_a_sustained_clean_line():
     assert h2 == [] and h3 == []
 
 
-def test_harmony_parts_share_lead_timing_and_hide_harm3_lyrics():
+def test_harmony_parts_share_lead_timing_and_show_shared_lyrics():
+    """Block harmony takes the lead's timing and words. HARM3's lyric is hidden ($) only where
+    HARM2 sings other words at the same time (Harmonix: 92 % of HARM3 notes show their lyric)."""
     lead_ph = _phrase([_word("la", [_syl("la", 2.0 + k * 0.5, 2.4 + k * 0.5, 60)]) for k in range(16)])
     back = [{"t": 2.0 + k * 0.5, "dur": 0.4, "pitch": 64, "conf": 0.8} for k in range(16)] + \
            [{"t": 2.0 + k * 0.5, "dur": 0.4, "pitch": 55, "conf": 0.8} for k in range(16)]
@@ -242,8 +244,9 @@ def test_harmony_parts_share_lead_timing_and_hide_harm3_lyrics():
     assert h2 is not None and h3 is not None
     assert [n[0] for n in h2["notes"]] == [n[0] for n in lead["notes"]]
     assert all(n[2] == 64 for n in h2["notes"]) and all(n[2] == 55 for n in h3["notes"])
-    assert all(n[3].endswith("$") for n in h3["notes"])
+    assert not any(n[3].endswith("$") for n in h3["notes"])          # same words as HARM2: shown
     assert not any(n[3].endswith("$") for n in h2["notes"])
+    assert [n[3] for n in h2["notes"]] == [n[3] for n in lead["notes"]]
 
 
 def test_read_lyrics_txt(tmp_path):
@@ -785,3 +788,104 @@ def test_single_peak_snapping_rule():
 
     assert _single_peak(np.array([0, 0.2, 1.0, 0.3, 0, 0, 0, 0, 0.1]))
     assert not _single_peak(np.array([0, 0.9, 0.2, 0, 0, 0, 0, 1.0, 0]))
+
+
+# ----------------------------------------------------------------------------- round 6: harmony streams
+def _bk(t, dur, pitch, conf=0.8):
+    return {"t": t, "dur": dur, "pitch": pitch, "conf": conf}
+
+
+def test_streams_keep_each_voice_when_voices_enter_one_at_a_time():
+    from rb3f.vocals import streams as S
+
+    ev, _ = S.prepare_events([_bk(1.0, 6.0, 60), _bk(3.0, 4.0, 64), _bk(5.0, 2.0, 55)], [])
+    st, info = S.form_streams(ev)
+    assert info["streams"] == 3 and sorted(len(s) for s in st) == [1, 1, 1]
+    # a voice moving stepwise stays one stream; a 4th simultaneous voice is dropped
+    ev, _ = S.prepare_events([_bk(1.0, 0.5, 60), _bk(1.5, 0.5, 62), _bk(2.0, 0.5, 64),
+                              _bk(1.0, 1.5, 67), _bk(1.0, 1.5, 55), _bk(1.0, 1.5, 50)], [])
+    st, info = S.form_streams(ev)
+    assert info["dropped_4th_voice"] == 1
+    assert any([e["pitch"] for e in s] == [60, 62, 64] for s in st)
+
+
+def test_doubling_of_the_lead_is_not_a_harmony():
+    from rb3f.vocals import streams as S
+
+    ev, info = S.prepare_events([_bk(1.0, 1.0, 60), _bk(1.0, 1.0, 72), _bk(1.0, 1.0, 64)],
+                                [{"t0": 1.0, "t1": 2.0, "pitch": 60.2}])
+    assert [e["pitch"] for e in ev] == [64] and info["doubling_removed"] == 2
+
+
+def test_sustained_chord_with_lead_on_top_gives_two_ordered_parts():
+    """Backing holds 55/60/64 for two bars, the lead sings a line on top (made-up words)."""
+    ws = [_word("la", [_syl("la", 2.0 + 0.5 * k, 2.45 + 0.5 * k, 67 + (k % 2))]) for k in range(14)]
+    vj = _vj([_phrase(ws)])
+    vj["backing"]["notes"] = [_bk(2.0, 7.0, p) for p in (55, 60, 64)]
+    parts, info = TC.parts_from_vocals(vj, TM120)
+    h2, h3 = parts["harm2"], parts["harm3"]
+    assert h2 is not None and h3 is not None
+    assert {n[2] for n in h2["notes"]} == {64} and {n[2] for n in h3["notes"]} == {60}
+    assert info["third_stream_notes_dropped"] >= 1
+    assert parts["vocals"]["notes"] == TC.build_lead(vj, TM120)[0]["notes"]       # lead untouched
+
+
+def test_echo_responses_in_the_leads_rests_go_to_harm2_inside_phrases():
+    phr = []
+    back = []
+    for r in range(4):
+        t = 2.0 + 4.0 * r                                  # one bar of lead, then a one-beat echo
+        phr.append(_phrase([_word("la", [_syl("la", t + 0.5 * k, t + 0.45 + 0.5 * k, 60)]) for k in range(4)]))
+        back += [_bk(t + 2.3 + 0.4 * k, 0.35, 64 + (k % 2)) for k in range(3)]
+    vj = _vj(phr)
+    vj["backing"]["notes"] = back
+    parts, info = TC.parts_from_vocals(vj, TM120)
+    h2 = parts["harm2"]
+    assert h2 is not None and len(h2["notes"]) == 12
+    spans = [(s, s + d) for s, d in parts["vocals"]["phrases"]]
+    assert all(any(a <= n[0] and n[0] + n[1] <= b for a, b in spans) for n in h2["notes"])
+    assert info["phrases_extended"] >= 4
+    assert h2["notes"][0][3] == TC.PLACEHOLDER                 # no recognised backing words: placeholder
+
+
+def test_promoted_stack_lead_takes_the_top_voice():
+    """Lead stem silent, backing promoted: voices enter one at a time (60, then 64, then 67);
+    PART VOCALS (which followed the first voice) moves to the top voice once it sounds, and the
+    voices it leaves become HARM2 / HARM3."""
+    ws = [_word("ah", [_syl("ah", 2.0 + 1.0 * k, 2.9 + 1.0 * k, 60)]) for k in range(12)]
+    vj = _vj([_phrase(ws)])
+    vj["summary"] = {"backing_promoted_spans": [[1.5, 14.5]]}
+    vj["backing"]["notes"] = [_bk(2.0, 12.0, 60), _bk(6.0, 8.0, 64), _bk(10.0, 4.0, 67)]
+    parts, info = TC.parts_from_vocals(vj, TM120)
+    lead = parts["vocals"]["notes"]
+    assert [n[2] for n in lead[:4]] == [60] * 4 and {n[2] for n in lead[4:8]} == {64} and {n[2] for n in lead[8:]} == {67}
+    assert info["pv_top_voice_moves"] == 8
+    h2 = parts["harm2"]
+    h3 = parts["harm3"]
+    assert h2 is not None and {n[2] for n in h2["notes"]} <= {60, 64}
+    # while PART VOCALS is on 67, the 64 voice is a harmony again (the doubled stretch only is cut)
+    t10 = TM120.sec_to_tick(9.85)
+    assert any(n[2] == 64 and n[0] >= t10 for n in h2["notes"])
+    assert h3 is not None and {n[2] for n in h3["notes"]} == {60}         # HARM2 above HARM3, fixed per phrase
+
+
+def test_harmony_coverage_and_harmony_check():
+    from types import SimpleNamespace as NS
+
+    from rb3f.vocals import check as K, coverage as C
+
+    hc = C.harmony_coverage({"backing_runs": [[1.0, 5.0], [8.0, 9.0]]}, [(1.0, 3.0)])
+    assert hc["backing_sung_s"] == pytest.approx(5.0, abs=0.05)
+    assert hc["backing_with_harmony_note_s"] == pytest.approx(2.0, abs=0.1)
+    assert hc["backing_without_harmony_note_s"] == pytest.approx(3.0, abs=0.1)
+    n = 800
+    midi = np.full(n, np.nan)
+    voiced = np.zeros(n, bool)
+    midi[100:300], voiced[100:300] = 64.0, True
+    tk = TM120.sec_to_tick
+    h2 = [NS(tick=tk(1.0), dur=tk(2.0) - tk(1.0), pitch=64), NS(tick=tk(2.0), dur=tk(3.0) - tk(2.0), pitch=59),
+          NS(tick=tk(5.0), dur=tk(6.0) - tk(5.0), pitch=64)]
+    chart = NS(parts={"harm2": NS(notes=h2)})
+    r = K.check_harmony(chart, TM120, {"midi": midi, "voiced": voiced})
+    assert r["harm2"] == {"ok": 1, "other": 1, "silent": 1, "notes": 3}
+    assert r["backing_without_harmony_note_s"] == pytest.approx(0.0, abs=0.05)

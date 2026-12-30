@@ -1,0 +1,139 @@
+"""Harmony lines from the backing stem's own content (round 6).
+
+Before: a backing note became harmony only when it overlapped a sung lead note, and per lead note
+only the strongest note above and the strongest below were kept. So a second voice above the
+lead was never charted, a chord built while the lead rests got nothing, and echoes were lost.
+
+Now:
+1. **Events.** Backing notes (basic-pitch polyphonic notes + the FCPE line, already in
+   vocals.json `backing.notes`) with conf >= MIN_CONF. Duplicates of one pitch are merged. The
+   stretches that double the lead (unison within 1 st, or an octave) are cut out: that is bleed of the lead
+   into the backing stem, or doubling, not a part. The lead is not subtracted from the audio - the
+   separator already did that, and the doubling rule removes what bleeds through.
+2. **Streams** (`form_streams`). Voice-leading assignment in time order. A note continues the free
+   voice whose last pitch is nearest (<= MAX_JUMP st, gap <= MAX_GAP s), preferring the voice that
+   keeps the voices' pitch order (no crossing). Otherwise it opens a new voice. At most MAX_VOICES
+   sound at once (a 4th simultaneous note is dropped). A held note keeps its voice, so a voice
+   entering below or above a held chord never relabels the others.
+3. **Parts** (`assign`). Per passage (a HARM1 phrase), the streams present are ranked by median
+   pitch: the higher one goes to HARM2, the next to HARM3, any further one is dropped. The ranking
+   is fixed for the whole phrase, so parts never swap mid-phrase.
+
+Words and timing are added by rb3f.vocals.tochart:
+* a stream note that sings with a lead note (overlap >= 50 % of the lead note, onset within
+  BLOCK_ONSET s) takes the lead note's timing and lyric (block harmony; Harmonix: 82 % of HARM2
+  notes share tick and lyric with the lead);
+* other notes keep their own timing, with recognised backing words (`backing.words`) where they
+  exist and `ah` / `+` placeholders otherwise.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+MIN_CONF = 0.25
+MAX_VOICES = 3
+MAX_JUMP = 7.0           # st a voice moves between consecutive notes
+MAX_GAP = 2.0            # s a voice may rest and still be the same stream
+BLOCK_ONSET = 0.15       # s: harmony onset this close to a lead onset sings "with" it
+MERGE_GAP = 0.05
+MIN_PIECE = 0.15         # s: shortest remainder of a held note after its doubled stretch is removed
+
+
+def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CONF) -> tuple[list[dict], dict]:
+    """Backing notes -> events {t0, t1, pitch, conf}; merged duplicates, lead doubling removed.
+    `lead`: [{t0, t1, pitch}] in seconds at the sung (analysis) pitch."""
+    ev = sorted(({"t0": float(b["t"]), "t1": float(b["t"]) + float(b["dur"]), "pitch": int(b["pitch"]),
+                  "conf": float(b.get("conf", 0.5))} for b in back if b.get("conf", 0) >= min_conf),
+                key=lambda e: (e["pitch"], e["t0"]))
+    merged: list[dict] = []
+    for e in ev:                                   # same pitch, overlapping or touching: one note
+        if merged and merged[-1]["pitch"] == e["pitch"] and e["t0"] <= merged[-1]["t1"] + MERGE_GAP:
+            m = merged[-1]
+            m["t1"] = max(m["t1"], e["t1"])
+            m["conf"] = max(m["conf"], e["conf"])
+        else:
+            merged.append(dict(e))
+    ln = sorted((x for x in lead if x.get("pitch") is not None), key=lambda x: x["t0"])
+    starts = np.array([x["t0"] for x in ln]) if ln else np.zeros(0)
+    out, n_dbl = [], 0
+    for e in merged:
+        i0 = int(np.searchsorted(starts, e["t0"] - 10.0))
+        cuts = []                                  # stretches where the event doubles a lead note
+        for x in ln[i0:]:
+            if x["t0"] >= e["t1"]:
+                break
+            if min(e["t1"], x["t1"]) <= max(e["t0"], x["t0"]):
+                continue
+            d = abs(e["pitch"] - x["pitch"])
+            if d < 1.0 or abs(d - 12) < 1.0 or abs(d - 24) < 1.0:
+                cuts.append((max(e["t0"], x["t0"]), min(e["t1"], x["t1"])))
+        if not cuts:
+            out.append(e)
+            continue
+        n_dbl += 1
+        pos = e["t0"]                              # keep the parts of a held note that do not double
+        for a, b in sorted(cuts):
+            if a - pos >= MIN_PIECE:
+                out.append(dict(e, t0=pos, t1=a))
+            pos = max(pos, b)
+        if e["t1"] - pos >= MIN_PIECE:
+            out.append(dict(e, t0=pos, t1=e["t1"]))
+    out.sort(key=lambda e: (e["t0"], -e["pitch"]))
+    return out, {"events": len(out), "merged_from": len(ev), "doubling_removed": n_dbl}
+
+
+def form_streams(events: list[dict], max_voices: int = MAX_VOICES, max_jump: float = MAX_JUMP,
+                 max_gap: float = MAX_GAP) -> tuple[list[list[dict]], dict]:
+    """Voice-leading assignment of events to streams (see module doc). Each event gets "stream"."""
+    voices: list[dict] = []                  # {"id", "pitch", "end", "notes"}
+    streams: list[list[dict]] = []
+    dropped = 0
+    for e in sorted(events, key=lambda e: (e["t0"], -e["pitch"])):
+        sounding = [v for v in voices if v["end"] > e["t0"] + MERGE_GAP]
+        free = [v for v in voices if v["end"] <= e["t0"] + MERGE_GAP and e["t0"] - v["end"] <= max_gap
+                and abs(v["pitch"] - e["pitch"]) <= max_jump]
+        if len(sounding) >= max_voices and not free:
+            dropped += 1
+            continue
+
+        def cost(v):
+            c = abs(v["pitch"] - e["pitch"]) + 0.5 * (e["t0"] - v["end"])
+            # crossing: this voice was below a sounding voice and would now be above it (or v.v.)
+            for s in sounding:
+                if (v["pitch"] < s["pitch"]) != (e["pitch"] < s["pitch"]):
+                    c += 4.0
+            return c
+        if free:
+            v = min(free, key=cost)
+        else:
+            v = {"id": len(streams), "notes": []}
+            streams.append(v["notes"])
+            voices.append(v)
+        v["pitch"], v["end"] = e["pitch"], e["t1"]
+        e = dict(e, stream=v["id"])
+        v["notes"].append(e)
+        # voices that have rested too long close (a later entry opens a new stream)
+        voices = [w for w in voices if e["t0"] - w["end"] <= max_gap or w is v]
+    return streams, {"streams": len(streams), "dropped_4th_voice": dropped}
+
+
+def assign(streams: list[list[dict]], spans: list[tuple[float, float]]) -> tuple[list[dict], list[dict], dict]:
+    """Per span (a HARM1 phrase, seconds), rank the streams sounding in it by median pitch: the
+    highest -> HARM2, the next -> HARM3. Returns (harm2 events, harm3 events, info)."""
+    h2, h3 = [], []
+    extra = 0
+    by_span: dict[int, dict[int, list[dict]]] = {}
+    for st in streams:
+        for e in st:
+            mid = 0.5 * (e["t0"] + e["t1"])
+            k = next((i for i, (a, b) in enumerate(spans) if a <= mid < b), None)
+            if k is not None:
+                by_span.setdefault(k, {}).setdefault(e["stream"], []).append(e)
+    for k, per in by_span.items():
+        ranked = sorted(per, key=lambda sid: -float(np.median([e["pitch"] for e in per[sid]])))
+        if ranked:
+            h2.extend(per[ranked[0]])
+        if len(ranked) > 1:
+            h3.extend(per[ranked[1]])
+        extra += sum(len(per[s]) for s in ranked[2:])
+    return h2, h3, {"third_stream_notes_dropped": extra, "passages": len(by_span)}

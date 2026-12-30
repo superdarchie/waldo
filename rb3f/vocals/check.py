@@ -34,9 +34,12 @@ LOW_SUNG_RATIO = 0.25    # phrase flag: sung time / marker length
 
 
 def vocals_hash(chart) -> str:
-    v = chart.parts.get("vocals")
     h = hashlib.sha1()
-    if v is not None:
+    for k in ("vocals", "harm2", "harm3"):
+        v = chart.parts.get(k)
+        if v is None:
+            continue
+        h.update(k.encode())
         for n in sorted(v.notes, key=lambda n: n.tick):
             h.update(f"{n.tick},{n.dur},{n.pitch};".encode())
         for s in sorted(v.phrases, key=lambda s: s.tick):
@@ -207,6 +210,40 @@ def draw(path: Path, trk: dict, rep: dict, w0: float, w1: float, px_s: int = 50,
     img.save(path)
 
 
+def backing_audio(song_dir: Path) -> np.ndarray | None:
+    f = Path(song_dir) / "stems" / "vocals_backing.wav"
+    return read_mono(f) if f.exists() else None
+
+
+def check_harmony(chart, tm, trk_b: dict) -> dict:
+    """Harmony parts against the backing stem. The tracker follows the DOMINANT backing voice only,
+    so a harmony note is ok (dominant voice within OK_ST, octave allowed), other (backing sings,
+    but another pitch - may be a quieter voice of the chord), or silent (no backing singing).
+    Also: seconds of dominant backing singing with no harmony note."""
+    n_fr = len(trk_b["midi"])
+    fr = lambda t: max(0, min(n_fr, int(round(t / HOP))))
+    res = {}
+    under = np.zeros(n_fr, bool)
+    for k in ("harm2", "harm3"):
+        p = chart.parts.get(k)
+        if p is None or not p.notes:
+            continue
+        cnt = {"ok": 0, "other": 0, "silent": 0}
+        for n in p.notes:
+            t0, t1 = tm.tick_to_sec(n.tick), tm.tick_to_sec(n.tick + max(1, n.dur))
+            a, b = fr(t0), max(fr(t0) + 1, fr(t1))
+            under[a:b] = True
+            v = _verdict(trk_b["midi"][a:b], trk_b["voiced"][a:b], n.pitch)
+            cnt["ok" if v in ("ok", "octave") else ("silent" if v == "silent" else "other")] += 1
+        res[k] = {**cnt, "notes": len(p.notes)}
+    from scipy.ndimage import binary_opening
+
+    sung = binary_opening(trk_b["voiced"], np.ones(20, bool))
+    res["backing_sung_s"] = round(float(sung.sum() * HOP), 1)
+    res["backing_without_harmony_note_s"] = round(float((sung & ~under).sum() * HOP), 1)
+    return res
+
+
 def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
     from rb3f.model import Chart
     from rb3f.timing import TempoMap
@@ -217,6 +254,9 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
     tm = TempoMap.from_chart(ch)
     trk = crepe_track(lead_audio(song_dir))
     rep = check(ch, tm, trk)
+    xb = backing_audio(song_dir)
+    if xb is not None and any(ch.parts.get(k) is not None for k in ("harm2", "harm3")):
+        rep["harmony"] = check_harmony(ch, tm, crepe_track(xb))
     rep["chart_vocals_hash"] = vocals_hash(ch)
     out = Path(out_dir) if out_dir else song_dir / "qa" / "vocals"
     out.mkdir(parents=True, exist_ok=True)
@@ -232,7 +272,8 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
     (out / "check.json").write_text(json.dumps(keep, indent=1), encoding="utf-8")
     log(f"vocal check: {rep['pitched_notes']} pitched notes - ok {rep['notes']['ok']}, octave {rep['notes']['octave']}, "
         f"wrong {rep['notes']['wrong']}, silent {rep['notes']['silent']}; uncovered {rep['uncovered_s']} s; "
-        f"{sum(1 for w in rep['windows'] if w['flags'])} flagged windows -> {out}")
+        f"{sum(1 for w in rep['windows'] if w['flags'])} flagged windows -> {out}"
+        + (f"; harmony {rep['harmony']}" if rep.get("harmony") else ""))
     return keep
 
 
