@@ -114,6 +114,9 @@ def mogg_crypto(mogg: Path) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--extra-root", help="also check folders under this dir (layout <FOLDER>/songs/..., "
+                                         "chart <FOLDER>/notes.mid, audio facts in <FOLDER>/summary.json "
+                                         "'ending'); writes <dir>/loadcheck.json for those folders only")
     a = ap.parse_args()
 
     inv = json.loads(INVENTORY.read_text(encoding="utf-8"))
@@ -123,19 +126,42 @@ def main():
     end = json.loads(ENDINGS.read_text(encoding="utf-8")) if ENDINGS.exists() else {"songs": {}}
     scan_by_folder = {e["folder"]: e for e in end["songs"].values()}
 
-    songs = []
-    for folder in sorted(p.name for p in RAW.iterdir() if p.is_dir()):
-        d = RAW / folder / "songs" / "songs.dta"
-        if not d.exists():
-            continue
-        raw = d.read_bytes()
-        try:
-            entries = dta.load_songs(d)
-        except Exception as e:  # noqa: BLE001
-            songs.append({"folder": folder, "parse_error": repr(e), "raw": raw})
-            continue
-        for s in entries:
-            songs.append({"folder": folder, "dta": s, "raw": raw, "n_in_dta": len(entries)})
+    def load_tree(root: Path, extra: bool) -> list[dict]:
+        out = []
+        for folder in sorted(p.name for p in root.iterdir() if p.is_dir()):
+            d = root / folder / "songs" / "songs.dta"
+            if not d.exists():
+                continue
+            raw = d.read_bytes()
+            try:
+                entries = dta.load_songs(d)
+            except Exception as e:  # noqa: BLE001
+                out.append({"folder": folder, "parse_error": repr(e), "raw": raw, "root": root, "extra": extra})
+                continue
+            for s in entries:
+                out.append({"folder": folder, "dta": s, "raw": raw, "n_in_dta": len(entries), "root": root,
+                            "extra": extra})
+        return out
+
+    songs = load_tree(RAW, False)
+    extras: list[dict] = []
+    if a.extra_root:
+        er = Path(a.extra_root)
+        extras = load_tree(er, True)
+        for s in extras:                     # local files of the extra folders, in console path form
+            for p in (er / s["folder"]).rglob("*"):
+                rel = p.relative_to(er).as_posix()
+                if not rel.startswith(f"{s['folder']}/songs"):
+                    continue
+                rp = f"{USRDIR}/{rel}"
+                if p.is_dir():
+                    dirs.add(rp)
+                else:
+                    files[rp] = p.stat().st_size
+            sj = er / s["folder"] / "summary.json"
+            if sj.exists():
+                scan_by_folder[s["folder"]] = json.loads(sj.read_text(encoding="utf-8")).get("ending") or {}
+            s["mid"] = str(er / s["folder"] / "notes.mid")
 
     # song ids across mirror + rb3f builds
     ids = collections.defaultdict(list)
@@ -154,8 +180,12 @@ def main():
     common_top = {k for k, c in top_cnt.items() if c >= 0.95 * n_ok}
     common_sub = {k for k, c in sub_cnt.items() if c >= 0.95 * n_ok and not k.startswith("_")}
 
+    for s in extras:
+        if "dta" in s:
+            ids[repr(s["dta"].get("song_id"))].append(s["folder"])
+
     results = {}
-    for s in songs:
+    for s in songs + extras:
         folder = s["folder"]
         flags: list[tuple[int, str, str]] = []
 
@@ -202,7 +232,7 @@ def main():
                          f"{what} file {p.rsplit('/', 1)[-1]} " + ("only with different case" if ci else "missing"))
                 elif sz == 0:
                     flag(1, f"{what.replace(' ', '_')}_empty", f"{what} file is zero bytes")
-            lp = RAW / folder / "songs" / sub
+            lp = s["root"] / folder / "songs" / sub
             edat = lp / f"{base}.mid.edat"
             if edat.exists():
                 h = edat.read_bytes()[:0x40]
@@ -235,6 +265,8 @@ def main():
         elif v is not None and v != 11:
             msg = f"mogg type 0x{v:02X} (every other custom on this console is 0x0B)"
             orig = SCAN / folder / "original.mogg"
+            if s.get("extra") and sub:
+                orig = s["root"] / folder / "songs" / sub / f"{base}.mogg"
             if orig.exists():
                 c = mogg_crypto(orig)
                 entry["mogg_crypto"] = c
@@ -265,7 +297,7 @@ def main():
                 flag(4, "nameless_tracks_count", "tracks_count written as an unnamed list (Starman has this and plays)")
 
         # --- chart
-        mid = ROOT / row["mid"] if row.get("mid") else None
+        mid = Path(s["mid"]) if s.get("mid") else (ROOT / row["mid"] if row.get("mid") else None)
         if not mid or not mid.exists():
             flag(1, "chart_undecryptable",
                  f"chart .mid.edat does not decrypt with this folder's key ({str(row.get('decrypt'))[:80]})")
@@ -344,14 +376,18 @@ def main():
             results[f] = {"folder": f, "title": e.get("title"), "artist": e.get("artist"),
                           "checked_at_build": True, "flags": [], "worst": None}
 
+    out_path = OUT
+    if extras:                                   # extra folders only; the library files are left alone
+        results = {s["folder"]: results[s["folder"]] for s in extras}
+        out_path = Path(a.extra_root) / "loadcheck.json"
     counts = collections.Counter((fl["level"], fl["code"]) for r in results.values() for fl in r["flags"])
     out = {"made_by": "scripts/ps3_loadcheck.py", "songs": results,
            "counts_by_reason": {f"{lv}:{c}": n for (lv, c), n in sorted(counts.items())},
            "songs_by_worst": dict(collections.Counter(SEV.get(r["worst"], "clean") for r in results.values()))}
-    OUT.write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
+    out_path.write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
 
     # merge a compact summary into endings.json so both audits report together
-    if ENDINGS.exists():
+    if ENDINGS.exists() and not extras:
         for key, e in end["songs"].items():
             r = results.get(e["folder"])
             if r is not None:
