@@ -598,3 +598,218 @@ Limitations:
   you_get_what_you_give came back with other words on one clip, so its round-3 numbers were not
   reproducible. The worker now seeds CTranslate2 (`set_random_seed(1234)`), and two runs gave
   identical results.
+
+## 12. Round 5 — phrase segmentation, word QA, singer guess, vocal check
+
+### 12.1 Phrases follow the singing (`phrases.py`)
+
+**Cause (measured).** The old cost model had three problems.
+
+* In the recognition path, two one-bar lines split by a breath of g seconds cost
+  2 × (1.5 + 1) − min(g, 1.2)/0.35 ≥ 1.57 to split and 1.0 to merge. So any breath shorter than
+  the 1.6 s hard gap never split them, and phrase length followed the bar grid. (The reviewer's
+  reading; I confirmed it analytically and on the corpus benchmark below.)
+* With a lyrics.txt the same case is a near tie, so repeats could flip.
+* Word ends are extended through voicing. Reverb and bleed keep the stem "voiced", so a breath
+  rarely shows as a gap between words: median word gap 0.03 s, and only 13.5 % of word gaps have
+  an audible rest of ≥ 0.25 s.
+
+**Changes:**
+* **Rests first.** A break earns `rest_reward(g)`: −3 below 0.1 s (it cuts a sung line), rising to
+  +5 at 0.6 s and +6 at 1.6 s. g is the larger of the word gap and `words.rest_evidence`: the
+  longest run of unvoiced or ≥ 15 dB-quieter frames at the word boundary, measured on the audio
+  rather than on the extended word spans.
+* **Bar grid only as a prior.** The period term is weighted 0.5. Phrases cost 1.5 each. Sung length
+  over 12 beats costs 1 per beat (Harmonix: 2 % of phrases are longer than 13.5 beats). A phrase of
+  ≤ 2 syllables costs 2 unless rests ≥ 1 s isolate it.
+* **Recogniser cues.** +1 at a recogniser segment change, +1 at a sentence start (`seg` / `sent` are
+  now kept on words in vocals.json).
+* **lyrics.txt lines are near-hard breaks.** +8 at a line change, at least enough to cancel any
+  cut-line cost. −6 for a break inside a line unless the pause there is ≥ 1.5 s.
+* **Repeated lines** (`repeats` + `consistent_group`):
+  * runs of ≥ 6 words with the same pitch intervals (±1 st) and rhythm are found;
+  * after a first pass, every offset where the occurrences disagree gets ±3 toward the majority of
+    the occurrences (audible rest as tie-break);
+  * a second pass applies these.
+* **Phrase-final vowels end by level.** A phrase-final vowel ends where its level drops 15 dB below
+  the syllable median (`notes._tail_by_energy`), so breaths show in the chart instead of tubes
+  running into them.
+* **Tuning.** Parameters were tuned on the 115 Harmonix charts' own word timing (boundary F1
+  against the charts' phrase starts, even half; odd half held out) and checked on our 13 songs
+  (see the tables).
+
+`rb3f.vocals.phrasestats` holds the measurement code: per-chart phrase stats, corpus aggregate, and
+the segmenter benchmark helpers. The corpus figures are in the table rows "corpus". `R:\corpus\profile.json`
+and `corpus_profile.py` were **not** changed. The vocal-phrase norms needed here are computed by
+`phrasestats.corpus_stats()`.
+
+**Before → after, our 13 songs** (dev code on scratch copies; transcripts reused; chart conversion
+of vocals.json). Columns:
+* phrase length in beats (p10 / p50 / p90);
+* syllables per phrase (p10 / p50 / p90);
+* share of boundaries on a sung rest ≥ 250 ms;
+* share of boundaries on a rest < 100 ms ("cuts line");
+* share of phrases with ≤ 2 syllables;
+* share of phrases longer than 13.5 beats;
+* repeat consistency (number of repeated-run pairs).
+
+| song | before: beats | after: beats | before / after: syl p50 | on rest ≥ 250 ms | cuts line | ≤ 2 syl | > 13.5 beats | repeat consistency |
+|---|---|---|---|---|---|---|---|---|
+| we_know_the_way | 5.36/7.91/9.43 | 3.47/8.06/12.26 | 11.00 / 9.50 | 0.46 → 0.52 | 0.46 → 0.24 | 0.17 → 0.14 | 0.00 → 0.00 | 1.00 (1) → 1.00 (1) |
+| great_balls_of_fire_live | 2.38/4.06/8.17 | 2.01/3.76/7.86 | 10.00 / 8.50 | 0.82 → 0.85 | 0.09 → 0.00 | 0.09 → 0.04 | 0.00 → 0.00 | 0.33 (3) → 1.00 (4) |
+| dont_stop_believin | 4.10/7.47/9.17 | 4.98/8.88/12.29 | 6.00 / 7.00 | 0.45 → 0.55 | 0.51 → 0.37 | 0.21 → 0.08 | 0.02 → 0.05 | 1.00 (1) → - (0) |
+| evil_woman | 3.88/6.53/12.09 | 3.62/6.12/11.99 | 8.50 / 8.00 | 0.76 → 0.76 | 0.16 → 0.13 | 0.07 → 0.02 | 0.00 → 0.02 | 0.33 (3) → 0.50 (2) |
+| take_me_out | 2.68/7.38/9.39 | 2.36/5.25/9.29 | 7.00 / 5.00 | 0.68 → 0.73 | 0.18 → 0.11 | 0.10 → 0.16 | 0.00 → 0.00 | 0.50 (36) → 0.90 (41) |
+| shout_pts_1_2 | 5.38/8.22/12.10 | 6.14/10.16/12.90 | 9.00 / 10.00 | 0.25 → 0.34 | 0.59 → 0.45 | 0.06 → 0.04 | 0.01 → 0.05 | 0.20 (5) → 0.00 (7) |
+| you_get_what_you_give | 5.80/8.06/9.45 | 5.61/9.42/12.39 | 9.00 / 10.00 | 0.18 → 0.26 | 0.80 → 0.72 | 0.14 → 0.10 | 0.02 → 0.02 | 0.20 (10) → 0.00 (11) |
+| smells_like_teen_spirit | 3.38/7.75/9.62 | 3.32/7.19/10.96 | 8.00 / 7.00 | 0.64 → 0.76 | 0.32 → 0.17 | 0.10 → 0.07 | 0.00 → 0.02 | 1.00 (1) → 1.00 (1) |
+| uprising | 5.09/7.88/11.76 | 5.25/8.06/12.36 | 5.00 / 6.00 | 0.45 → 0.56 | 0.40 → 0.27 | 0.18 → 0.03 | 0.03 → 0.06 | - (0) → - (0) |
+| time | 5.01/8.22/12.11 | 5.16/8.50/12.19 | 8.00 / 8.00 | 0.50 → 0.57 | 0.48 → 0.38 | 0.12 → 0.05 | 0.00 → 0.00 | 0.00 (1) → 0.00 (1) |
+| runaway | 3.34/6.34/8.25 | 2.17/3.78/6.84 | 13.00 / 9.00 | 0.80 → 0.79 | 0.02 → 0.01 | 0.00 → 0.00 | 0.00 → 0.00 | 0.31 (16) → 0.47 (15) |
+| baby_its_cold_outside | 3.27/5.62/9.17 | 3.35/5.22/11.72 | 6.00 / 7.00 | 0.25 → 0.45 | 0.50 → 0.31 | 0.09 → 0.05 | 0.00 → 0.00 | - (0) → - (0) |
+| where_you_are | 3.47/7.89/9.17 | 3.62/4.91/11.59 | 11.00 / 8.00 | 0.55 → 0.68 | 0.28 → 0.16 | 0.08 → 0.04 | 0.00 → 0.00 | 0.50 (2) → 1.00 (2) |
+| **median over songs** | p50 7.75 | p50 7.19 | 8.5 / 8.0 | 0.50 → 0.58 | 0.40 → 0.24 | 0.10 → 0.05 | 0.00 → 0.00 | 0.33 → 0.70 |
+| corpus (115 Harmonix, median of per-chart values) | 6.14/7.75/10.50 | | 9.0 | 0.91 | 0.00 | 0.00 | 0.02 | 1.00 (mean 0.85) |
+
+**Against references** (`rb3f vocals-eval`, phrase F1 at 500 ms; "align" = forced alignment of the
+reference's own lines):
+
+| | Starman ASR | Starman align | You're Welcome ASR | You're Welcome align |
+|---|---|---|---|---|
+| phrase F1 before → after | 0.465 → **0.495** | 0.747 → 0.747 | 0.828 → **0.846** | 0.943 → 0.943 |
+| onset F1 @100 ms | 0.770 → 0.771 | 0.816 → 0.816 | 0.873 → 0.882 | 0.876 → 0.887 |
+
+The align figure for Starman stays at 0.747 even though 44 of 43 reference lines come back as
+phrases. The line breaks are now kept; the misses are word timing (phrase edges > 500 ms off),
+not segmentation.
+
+Corpus segmenter benchmark (word timing from the charts, F1 of phrase starts against the charts'
+own):
+* recognition path 0.689 → 0.725;
+* lines given 0.956 → 0.964;
+* repeat consistency 0.70 → 0.80 (Harmonix 1.00 median, 0.85 mean).
+
+**Still off:** you_get_what_you_give (cuts line 0.72), shout_pts_1_2 (0.45) and
+baby_its_cold_outside (0.31). Their audible rests are rare: you_get_what_you_give has 12 audible
+rests ≥ 0.25 s in 398 words. Boundaries there are placed by length and recogniser cues, and the
+notes either side touch. Breaths may hide under reverb or backing that the 15 dB rule does not
+separate. Not resolved.
+
+### 12.2 Words
+
+* **Confidence statistics** (recogniser word probability; 13 songs, 4049 words):
+  * mean 0.898, 4.4 % below 0.5;
+  * inside loud backing (≥ −6 dB vs the lead): 1412 words, mean 0.881;
+  * long melismas (≥ 3 notes on a syllable): 113 words, mean 0.892;
+  * fast passages (≥ 5 syllables/s): 133 words, mean 0.827;
+  * everything else: 0.912.
+  * Weakest songs: smells_like_teen_spirit 0.79, evil_woman 0.84, shout_pts_1_2 0.84 (evil_woman
+    in loud backing 0.68).
+  * The per-song table is in the round-5 report. After this round the figures are unchanged:
+    0.897 / 4.4 %, the same words.
+* **Re-decode experiment (`--redecode`, off by default).** Low-confidence segments are decoded again
+  on the lead and on the full vocal stem, with a prompt of the song's own confident words (passed
+  over the pipe, never written to disk). On Starman, 6 segments qualified, and every alternative
+  was *less* confident: mean p 0.63-0.83 against the originals' 0.84-0.93. Nothing was replaced;
+  WER stayed 0.246 (You're Welcome 0.094). Whisper here is confidently wrong rather than unsure, so
+  confidence-driven re-decoding cannot find its errors. The supported route for exact words is
+  `lyrics.txt`: the alignment test gives WER 0.02 / 0.003.
+* **Repetition consensus** (a chorus recognised three ways): not implemented. Without a
+  reference, picking the "best-supported" reading needs a confidence signal, and the measurements
+  above show the recogniser's confidence does not track its errors.
+* **Contractions** are split as Rock Band writes them: `should- n't`, `it- 'd`, `could- n't- 've`.
+  Before, `shouldn't` was one syllable although CMUdict counts two.
+* **Syllable boundary snapping** moves to a nearby onset only when exactly one clear onset is in the
+  window (a second local peak ≥ 0.8 × the highest keeps the aligner's time).
+* **lyrics.txt:**
+  * `rb3f lyrics new <slug>` writes a template with a commented header (format, sections, `>`
+    spoken, `A:` / `B:` / `AB:` singer tags) and never overwrites; `rb3f lyrics status <slug>`
+    gives counts only;
+  * `#` lines are comments;
+  * pasted section labels (`Chorus:`, `(Verse 2)`, `Pre-chorus`, `Bridge`, `Hook`, `Outro` ...)
+    and artist/title lines are skipped and counted;
+  * repeat marks (`x2`, `(x3)`, `[repeat]`) are removed with a warning; they are not expanded;
+  * numbers are spelled out (as before);
+  * QA: `summary.lyrics_file.recognition_match` is the share of supplied words the recogniser
+    heard, in order. It needs a stored transcript; `--lyrics-check` runs recognition for it;
+  * if whole-song alignment fails, the supplied words are mapped onto the recognised word slots
+    (in-order match, unmatched words interpolated), get the recogniser's segment ids, and are
+    re-aligned segment by segment. Before, the supplied text was dropped for recognised words.
+* **Duets with a lyrics file.** With singer-tagged lines, A lines are aligned on the lead stem and
+  B lines on the backing stem, then the duet flow runs as with recognition. Untagged lyrics in a
+  duet are charted as one line, logged as before.
+
+### 12.3 Singer guess (`rb3f/vocals/gender.py`)
+Two cues, with a confidence and an `unsure` flag:
+* **Median pitch.** Decides alone below MIDI 58 or above 67.
+* **Vocal-tract length** from LPC formants F1-F3 of loud, stable, low-F0 frames of the lead stem
+  (VTL = c / 2ΔF).
+  * Measured: the 13 male leads give 16.3-18.4 cm.
+  * The one female voice available (baby_its_cold_outside's second singer, from the backing stem)
+    gives 15.3 cm.
+  * Thresholds: male ≥ 16.2, female ≤ 15.2, a blend in between. These are **provisional**: there
+    is one female example, and the corpus library's `vocal_gender` does not separate charts by
+    pitch at all, so it cannot calibrate.
+
+Results:
+
+| song | median pitch | tract cm | guess | confidence |
+|---|---|---|---|---|
+| take_me_out | 61.2 | 17.4 | male | 1.0 |
+| you_get_what_you_give | 63.8 | 16.6 | male | 1.0 |
+| shout_pts_1_2 | 65.2 | 16.4 | male | 1.0 |
+| dont_stop_believin | 66.8 | 16.3 | male | 0.73 |
+
+The other 9 songs: male, 1.0. Female test voice: female, 0.52.
+
+Wiring:
+* `vocals.json summary.gender` holds the guess and its cues;
+* `summary.gender_guess` is None when unsure;
+* tochart writes `vocal_gender_suggested`, `vocal_gender_confidence` and `vocal_gender_unsure` to
+  song.json, and sets `vocal_gender` only when it is empty and the guess is not unsure. A stated
+  value is never overwritten.
+
+### 12.4 Reference-free vocal check (`rb3f vocals-check <slug>`, `rb3f/vocals/check.py`)
+* Reads chart.json, so it also judges hand edits.
+* Tracks the lead stem (plus the promoted backing spans) with **torchcrepe full**: bundled
+  weights, independent of the FCPE that built the notes.
+* Per note: ok, octave, wrong (> 1.5 st off) or silent. Also per-phrase sung time against marker
+  length, uncovered sung time, and 20 s window flags.
+* Writes `qa/vocals/check.json` and a PNG per flagged window: sung-pitch dots over note boxes
+  coloured by verdict, phrases shaded, time ticks only, no text. The audio is read only.
+* `rb3f validate` turns flagged windows into `vocal_check` warnings, and gives `vocal_check_stale`
+  when the chart's vocals changed after the check.
+
+Scratch results (pitched notes ok / octave / wrong / silent):
+* great_balls_of_fire_live, live chart (old vocals):
+  * 218 / 10 / 23 / 13 of 264;
+  * the 60 s window is flagged: promoted crowd singing an octave above the notes, and 3.1 s sung
+    outside phrases;
+  * after: 221 / 26 / 25 / 17 of 289, uncovered 4.8 → 1.1 s.
+* The octave verdicts mostly fall on phrases that `tochart.octave_plan` deliberately moved.
+  Scoring is octave-free, so `octave` is informational.
+* you_get_what_you_give: 493 / 21 / 81 / 13 of 608.
+* we_know_the_way: 217 / 11 / 14 / 5 of 247.
+
+### 12.5 Harmonies for stacked backing voices (Twist and Shout, before the audio exists)
+What the current path does, probed with synthetic notes through `harmony.pick_harmonies`:
+* **Lead holds a line while three backing voices enter one at a time** (64, then 67, then 55
+  against a lead at 60): HARM2 gets only the first upper voice (64) from its entry on; HARM3 gets
+  the lower voice (55). The second upper voice (67) is never charted. Per lead note, only the
+  strongest candidate above and the strongest below are kept.
+* **The chord built before the lead joins:** nothing on HARM2/HARM3. Harmonies are only paired
+  with lead notes.
+  * If the lead stem is silent ≥ 1.5 s while the backing is loud, the backing is promoted into
+    PART VOCALS.
+  * Its single-pitch tracker then follows whichever voice is loudest, as `ah` placeholders or
+    recognised words.
+* **Call and response** (backing echoes after the lead): no harmony. The echoes reach PART VOCALS
+  only when promoted (≥ 1.5 s, loud). Shorter echoes are not charted, and the coverage figure does
+  not count them, since it measures the lead stem plus promoted spans.
+* **Duet mode** would not trigger: the backing voices share the lead's register and are not one
+  monophonic singer.
+* **What it needs** (not done): harmony candidates should come from a polyphonic tracker over the
+  backing stem's own phrases, not only from lead-note pairing. Then:
+  * more than one voice per side;
+  * echo lines taken as lines with their own words (as duet mode does);
+  * HARM3 from the second-highest voice when two sit above the lead.

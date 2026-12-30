@@ -28,7 +28,10 @@ def words_from_asr(asr: dict, language: str | None = None) -> list[dict]:
     overlap first-pass words are not used). Each word carries `lang` and `route`."""
     out = []
     dropped_segs = 0
-    segs = [(s, 1) for s in asr.get("segments", [])] + [(s, 2) for s in (asr.get("retry") or {}).get("segments", [])]
+    rd = asr.get("redecode") or {}
+    replaced = {sg.get("replaces") for sg in rd.get("segments", [])}
+    segs = [(s, 1) for k, s in enumerate(asr.get("segments", [])) if k not in replaced] + \
+        [(s, 1) for s in rd.get("segments", [])] + [(s, 2) for s in (asr.get("retry") or {}).get("segments", [])]
     pass1: list[tuple[float, float]] = []
     for si, (s, pas) in enumerate(segs):
         ws = s.get("words") or []
@@ -318,6 +321,18 @@ def _boundary_events(trk: dict, t0: float, t1: float) -> np.ndarray:
     return ev
 
 
+def _single_peak(seg: np.ndarray, min_sep: int = 4, rel: float = 0.8) -> bool:
+    """True when the boundary-event curve has one clear peak in the search window: snap only to an
+    unambiguous onset (a second local peak >= rel x the highest, min_sep frames away, means keep
+    the aligner's time)."""
+    top = float(seg.max())
+    k = int(np.argmax(seg))
+    for i in range(1, len(seg) - 1):
+        if abs(i - k) >= min_sep and seg[i] >= rel * top and seg[i] >= seg[i - 1] and seg[i] >= seg[i + 1]:
+            return False
+    return True
+
+
 def place_syllables(words: list[dict], trk: dict, search: float = 0.12, min_syl: float = 0.06) -> None:
     for w in words:
         pieces = word_pieces(w["text"], w.get("lang"))
@@ -364,12 +379,12 @@ def place_syllables(words: list[dict], trk: dict, search: float = 0.12, min_syl:
                     continue
                 a, b = int((lo - t0) / HOP), int((hi - t0) / HOP) + 1
                 seg = ev[a:b]
-                if len(seg) and seg.max() > 0.5:
+                if len(seg) and seg.max() > 0.5 and _single_peak(seg):
                     dist = np.abs((np.arange(a, a + len(seg)) * HOP + t0) - c) / search
                     k = int(np.argmax(seg - 0.4 * dist))
                     refined.append(t0 + (a + k) * HOP)
                 else:
-                    refined.append(c)
+                    refined.append(c)               # no event, or several similar ones: keep the CTC time
             cuts = refined
         # enforce order / min length
         bounds = [t0] + sorted(cuts) + [t1]
@@ -379,3 +394,95 @@ def place_syllables(words: list[dict], trk: dict, search: float = 0.12, min_syl:
         w["t1"] = bounds[-1]
         w["syllables"] = [{"text": p, "join": j, "t0": bounds[k], "t1": bounds[k + 1]}
                           for k, (p, j) in enumerate(pieces)]
+
+
+# ============================================================================ lyrics file vs recognition
+def _tok(t: str) -> str:
+    return re.sub(r"[^a-z0-9']", "", L.to_latin1(t or "").lower())
+
+
+def lyrics_vs_asr(lyr_words: list[dict], asr_words: list[dict]) -> dict:
+    """Share of the supplied words that the recogniser also heard, in order (a low figure means a
+    different version of the text, missing repeats, or a weak transcript). Counts only."""
+    import difflib
+
+    a = [_tok(w["text"]) for w in lyr_words]
+    b = [_tok(w["text"]) for w in asr_words]
+    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    matched = sum(bl.size for bl in sm.get_matching_blocks())
+    return {"lyrics_words": len(a), "recognised_words": len(b), "matched": matched,
+            "matched_share": round(matched / max(1, len(a)), 3)}
+
+
+def lyrics_onto_asr(lyr_words: list[dict], asr_words: list[dict]) -> int:
+    """Fallback when whole-song alignment fails: give each supplied word the time slot of the
+    recognised word it matches (in-order sequence match), interpolate the unmatched ones between
+    their matched neighbours, and inherit the recogniser's segment ids so refine_with_ctc can
+    re-align segment by segment. Returns the number of words placed by a match."""
+    import difflib
+
+    a = [_tok(w["text"]) for w in lyr_words]
+    b = [_tok(w["text"]) for w in asr_words]
+    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    slot: dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("equal", "replace"):
+            for k in range(i2 - i1):
+                j = j1 + min(k, j2 - j1 - 1) if j2 > j1 else None
+                if j is not None:
+                    slot[i1 + k] = j
+    n_match = len(slot)
+    known = sorted(slot)
+    for i, w in enumerate(lyr_words):
+        if i in slot:
+            aw = asr_words[slot[i]]
+            w["t0"], w["t1"], w["seg"] = aw["t0"], aw["t1"], aw.get("seg", 0)
+            continue
+        lo = max((k for k in known if k < i), default=None)
+        hi = min((k for k in known if k > i), default=None)
+        if lo is None and hi is None:
+            continue
+        if lo is None:
+            ref = asr_words[slot[hi]]
+            w["t0"], w["t1"], w["seg"] = ref["t0"] - 0.3 * (hi - i), ref["t0"] - 0.3 * (hi - i) + 0.25, ref.get("seg", 0)
+        elif hi is None:
+            ref = asr_words[slot[lo]]
+            w["t0"], w["t1"], w["seg"] = ref["t1"] + 0.3 * (i - lo - 1), ref["t1"] + 0.3 * (i - lo - 1) + 0.25, ref.get("seg", 0)
+        else:
+            a0, b0 = asr_words[slot[lo]]["t1"], asr_words[slot[hi]]["t0"]
+            f0, f1 = (i - lo) / (hi - lo + 1), (i - lo + 1) / (hi - lo + 1)
+            w["t0"], w["t1"] = a0 + (b0 - a0) * f0, max(a0 + (b0 - a0) * f1, a0 + (b0 - a0) * f0 + 0.05)
+            w["seg"] = asr_words[slot[lo]].get("seg", 0)
+    return n_match
+
+
+def rest_evidence(words: list[dict], trk: dict, zone: float = 0.3, drop_db: float = 15.0,
+                  trk_of: dict | None = None) -> None:
+    """For each word, `rest_after` = the longest run of frames around its boundary with the next
+    word (from `zone` s before its end to just after the next word's start) that are unvoiced or
+    `drop_db` below the louder of the two words' median levels: the breath a singer takes even when
+    reverb or a held vowel joins the word spans."""
+    def med(w, db):
+        a, b = int(w["t0"] / HOP), max(int(w["t0"] / HOP) + 1, int(w["t1"] / HOP))
+        seg = db[a:min(b, len(db))]
+        return float(np.median(seg)) if len(seg) else -120.0
+    for a_, b_ in zip(words, words[1:]):
+        t = trk_of.get(a_.get("singer"), trk) if trk_of else trk
+        f0, db = t["f0"], t["db"]
+        n = len(f0)
+        lo = max(a_["t0"], a_["t1"] - zone)
+        hi = min(b_["t1"], b_["t0"] + 0.05)
+        i0, i1 = int(lo / HOP), min(n, int(hi / HOP) + 1)
+        if i1 <= i0:
+            a_["rest_after"] = max(0.0, b_["t0"] - a_["t1"])
+            continue
+        ref = max(med(a_, db), med(b_, db))
+        quiet = (f0[i0:i1] <= 0) | (db[i0:i1] < ref - drop_db)
+        best = cur = 0
+        for q in quiet:
+            cur = cur + 1 if q else 0
+            best = max(best, cur)
+        a_["rest_after"] = round(max(best * HOP, b_["t0"] - a_["t1"]), 3)
+    if words:
+        words[-1]["rest_after"] = 10.0
+

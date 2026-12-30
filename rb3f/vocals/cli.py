@@ -12,7 +12,7 @@ def cmd_vocals(a):
             asr_model=a.asr_model, ensemble={"on": True, "off": False, "auto": None}[a.voices],
             update_song=not a.analysis_only, pitch_fill=not a.no_pitch_fill,
             language_search=not a.no_language_search, out_path=a.out,
-            duet={"on": True, "off": False, "auto": None}[a.duet])
+            duet={"on": True, "off": False, "auto": None}[a.duet], lyrics_check=a.lyrics_check, redecode=a.redecode)
     if a.out:
         print(f"vocals done in {time.time() - t0:.1f} s (written to {a.out} only)")
         return
@@ -71,6 +71,13 @@ def cmd_lyrics(a):
               f"`rb3f lyrics new {a.slug}` creates a template")
 
 
+def cmd_check(a):
+    from rb3f import config
+    from rb3f.vocals.check import run
+
+    run(config.song_dir(a.slug), a.out, png=not a.no_png)
+
+
 def cmd_eval(a):
     from rb3f.vocals.evaluate import evaluate_song
 
@@ -92,6 +99,12 @@ def register(sub):
     p.add_argument("--duet", choices=["auto", "on", "off"], default="auto",
                    help="two singers trading lines (second singer in the backing stem): PART VOCALS alternates, "
                         "the simultaneous line goes to HARM2; auto = song.json 'duet' flag, else detected from the audio")
+    p.add_argument("--lyrics-check", action="store_true",
+                   help="with a lyrics.txt: also run speech recognition and report how much of the supplied text "
+                        "it heard (a low share means another version of the text or missing repeats)")
+    p.add_argument("--redecode", action="store_true",
+                   help="re-decode low-confidence recognised segments (lead + full vocal stem, song-vocabulary "
+                        "prompt) and keep a clearly more confident reading (experimental; see VOCALS_NOTES §12)")
     p.add_argument("--no-pitch-fill", action="store_true",
                    help="do not chart confident sung passages that have no words (pitch-only placeholder route)")
     p.add_argument("--no-language-search", action="store_true",
@@ -106,6 +119,13 @@ def register(sub):
     p.add_argument("action", choices=["new", "status"])
     p.add_argument("slug")
     p.set_defaults(func=cmd_lyrics)
+
+    p = sub.add_parser("vocals-check", help="reference-free check of chart.json vocals against the lead stem "
+                                            "(independent pitch tracker): per-note verdicts, flagged windows as PNGs")
+    p.add_argument("slug")
+    p.add_argument("--out", help="output folder (default songs/<slug>/qa/vocals)")
+    p.add_argument("--no-png", action="store_true")
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("vocals-eval", help="compare vocals.json / tochart output with a reference RB3 MIDI (numbers only)")
     p.add_argument("slug")

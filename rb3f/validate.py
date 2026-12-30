@@ -815,6 +815,9 @@ def load_analysis(slug: str, tm: TempoMap) -> dict:
                         ts.append(float(s["t0"]))
         out["onsets"]["vocals"] = sorted(ts)
         out["vocal_coverage"] = vj.get("coverage")     # confident-singing / silence runs (rb3f.vocals.coverage)
+    vc = config.song_dir(slug) / "qa" / "vocals" / "check.json"   # rb3f vocals-check report
+    if vc.exists():
+        out["vocal_check"] = json.loads(vc.read_text(encoding="utf-8"))
     sj = lj("sections.json")
     if sj:
         groups = {}
@@ -875,6 +878,10 @@ def validate_chart(chart: Chart, *, mode: str = "full", midi_path=None, song: di
         from rb3f.vocals.coverage import check_chart      # sung passages with no phrase / notes over silence
 
         vcov = check_chart(chart, tm, I, analysis["vocal_coverage"])
+    if mode == "full" and (analysis or {}).get("vocal_check"):
+        from rb3f.vocals.check import warnings_from_report
+
+        warnings_from_report(analysis["vocal_check"], chart, tm, I)
     if midi_path is not None:
         check_raw_midi(midi_path, I)
     elif mode == "full" and end is not None:

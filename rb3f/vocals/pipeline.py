@@ -134,6 +134,9 @@ def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
                 od["lang"] = w["lang"]
             if w.get("singer"):
                 od["singer"] = w["singer"]
+            if w.get("seg") is not None and w.get("route") in ("asr", "asr_lang"):
+                od["seg"] = int(w["seg"])          # recogniser segment / sentence start (phrase cues)
+                od["sent"] = bool(w.get("sent_start"))
             ow.append(od)
         rts = [w["route"] for w in ow]
         d = {"t0": _r3(ph["t0"]), "t1": _r3(ph["t1"]), "words": ow, "spoken": bool(ph.get("spoken")),
@@ -333,8 +336,77 @@ def _accepted_retry(asr_raw: dict, conf, language: str) -> dict:
     return out
 
 
+REDECODE_P = 0.8         # a recognised segment with mean word probability below this (or with >= 2 words
+                         # below 0.5) is re-decoded
+REDECODE_GAIN = 0.08     # ... and replaced only by a reading this much more confident
+VOCAB_P = 0.9            # words this confident form the vocabulary prompt
+
+
+def _seg_mean_p(sg: dict) -> float:
+    ps = [float(w.get("p", 0)) for w in sg.get("words", [])]
+    return float(np.mean(ps)) if ps else 0.0
+
+
+def _redecode(p: SongPaths, x, asr_raw: dict, language: str, asr_model: str) -> dict:
+    """Low-confidence segments are decoded again, twice: on the lead signal and on the full vocal
+    stem (lead + backing: words the backing sings with the lead are clearer there), both with a
+    vocabulary prompt of the song's own confidently recognised words (passed over the pipe, never
+    written to a file). Per segment the most confident reading wins if it beats the original by
+    REDECODE_GAIN with a plausible word count (0.6-1.6x). Stored as asr_raw["redecode"].
+    Opt-in (`--redecode`): on Starman 6 segments were re-decoded and every alternative reading was
+    LESS confident (mean p 0.63-0.83 against 0.84-0.93), so nothing was replaced - see VOCALS_NOTES §12."""
+    from rb3f.vocals import asr
+
+    segs = asr_raw.get("segments", [])
+    low = [k for k, sg in enumerate(segs) if len(sg.get("words", [])) >= 2 and
+           (_seg_mean_p(sg) < REDECODE_P or sum(1 for w in sg["words"] if float(w.get("p", 0)) < 0.5) >= 2)]
+    out = {"version": 1, "low": low, "clips": [], "chosen": [], "segments": []}
+    if not low:
+        return out
+    from collections import Counter
+
+    vocab = Counter()
+    for sg in segs:
+        for w in sg.get("words", []):
+            if float(w.get("p", 0)) >= VOCAB_P:
+                t = L.clean_word(w["w"]).lower().strip("?!")
+                if t:
+                    vocab[t] += 1
+    prompt = " ".join(t for t, _c in vocab.most_common(80)) or None
+    clips = [[round(max(0.0, segs[k]["t0"] - 0.4), 2), round(segs[k]["t1"] + 0.4, 2)] for k in low]
+    out["clips"] = clips
+    log(f"re-decode: {len(low)} low-confidence segments ({sum(b - a for a, b in clips):.0f} s), lead + full vocal stem, "
+        f"vocabulary prompt of {len(vocab)} words")
+    alts = {"lead": asr.transcribe(p, x, language=language, model=asr_model, clips=clips, initial_prompt=prompt)}
+    if p.stem("vocals").exists():
+        alts["vocals"] = asr.transcribe(p, cached_mono16(p, "vocals"), language=language, model=asr_model, clips=clips,
+                                        initial_prompt=prompt)
+    for ci, k in enumerate(low):
+        orig = segs[k]
+        n0, p0 = len(orig["words"]), _seg_mean_p(orig)
+        best = None
+        st = {"orig": [n0, round(p0, 3)]}
+        for src, r in alts.items():
+            cand = [sg for sg in r["segments"] if sg.get("clip") == ci]
+            ws = [w for sg in cand for w in sg["words"]]
+            st[src] = [len(ws), round(float(np.mean([w["p"] for w in ws])), 3) if ws else None]
+            if not ws or not (0.6 * n0 <= len(ws) <= 1.6 * n0):
+                continue
+            mp = float(np.mean([w["p"] for w in ws]))
+            if mp >= p0 + REDECODE_GAIN and (best is None or mp > best[1]):
+                best = (src, mp, cand)
+        out.setdefault("stats", []).append(st)            # word counts and mean probabilities only
+        out["chosen"].append(None if best is None else best[0])
+        if best:
+            for sg in best[2]:
+                out["segments"].append({**sg, "replaces": k, "source": best[0]})
+    log(f"re-decode: {sum(1 for c in out['chosen'] if c)} of {len(low)} segments replaced "
+        f"({sum(1 for c in out['chosen'] if c == 'lead')} lead, {sum(1 for c in out['chosen'] if c == 'vocals')} full vocals)")
+    return out
+
+
 def _asr_words(p: SongPaths, x, trk: dict, conf, old: dict, promoted: list, language: str, asr_model: str,
-               reuse_asr: bool, language_search: bool) -> tuple[dict, list[dict]]:
+               reuse_asr: bool, language_search: bool, redecode: bool = False) -> tuple[dict, list[dict]]:
     from rb3f.vocals import asr
 
     asr_raw = None
@@ -346,6 +418,10 @@ def _asr_words(p: SongPaths, x, trk: dict, conf, old: dict, promoted: list, lang
         asr_raw = asr.transcribe(p, x, language=language, model=asr_model)
         asr_raw["promoted"] = promoted
         asr_raw["language"] = language
+    if redecode and not asr_raw.get("redecode"):
+        asr_raw["redecode"] = _redecode(p, x, asr_raw, language, asr_model)
+    if not redecode:
+        asr_raw = {k: v for k, v in asr_raw.items() if k != "redecode"}
     if language_search and not asr_raw.get("retry"):
         clips = _retry_clips(asr_raw, conf, len(x) / 16000.0)
         retry = {"version": 1, "clips": clips, "clip_info": [], "segments": [], "exclude": language}
@@ -435,7 +511,8 @@ def _clamp_word_overlaps(phr: list[dict]) -> None:
 def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool = True,
             write: bool = True, language: str | None = None, harmonies: bool = True,
             asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True,
-            pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None) -> dict:
+            pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None,
+            lyrics_check: bool = False, redecode: bool = False) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -492,9 +569,23 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         log(f"lyrics.txt: {len(words)} words" + (f", {n_drop} words without a Latin form dropped (pitch-only covers "
                                                    "their audio; a romanised lyrics.txt fixes this)" if n_drop else ""))
         lyr_info["no_latin_form_words"] = n_drop
+        # QA: how much of the supplied text the recogniser also heard (needs a transcript: the one
+        # stored by an earlier recognition run, or --lyrics-check runs recognition now)
+        if lyrics_check and not old.get("asr_raw"):
+            from rb3f.vocals import asr
+
+            old = dict(old, asr_raw=asr.transcribe(p, x, language=language, model=asr_model))
+        if old.get("asr_raw"):
+            asr_cmp = W.words_from_asr({"segments": old["asr_raw"].get("segments", [])}, language)
+            lyr_info["recognition_match"] = W.lyrics_vs_asr(words, asr_cmp)
+            m_ = lyr_info["recognition_match"]
+            log(f"lyrics.txt vs recognition: {m_['matched']}/{m_['lyrics_words']} supplied words heard in order "
+                f"({m_['matched_share']:.0%})" + ("  <- low: another version of the text, or repeats missing?"
+                                                  if m_["matched_share"] < 0.5 else ""))
     else:
         source, mode = "asr", "asr"
-        asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr, language_search)
+        asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr, language_search,
+                                    redecode)
     asr_b, words_b = None, []
     lyr_duet = False
     if dm is not None and mode == "lyrics":
@@ -527,11 +618,21 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             W.refine_with_ctc(words, aligner, logp, sil, mode)
         except RuntimeError as e:
             # degrade: never lose the chart because the supplied text does not fit the audio
-            log(f"{e}; falling back to speech recognition for this run")
             lyr_info["alignment_failed"] = True
-            source, mode = "asr", "asr"
-            asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr,
-                                        language_search)
+            if old.get("asr_raw"):
+                # keep the supplied words: put them on the recognised words' time slots, then align
+                # segment by segment
+                asr_cmp = W.words_from_asr({"segments": old["asr_raw"].get("segments", [])}, language)
+                n_m = W.lyrics_onto_asr(words, asr_cmp)
+                words = [w for w in words if w.get("t0") is not None]
+                lyr_info["placed_by_recognised_slots"] = n_m
+                log(f"{e}; supplied words mapped onto {n_m} recognised word slots and re-aligned per segment")
+                mode = "asr"
+            else:
+                log(f"{e}; falling back to speech recognition for this run")
+                source, mode = "asr", "asr"
+                asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr,
+                                            language_search)
     if mode == "asr":
         W.refine_with_ctc(words, aligner, logp, sil, mode)
     if dm is not None and words_b:
@@ -596,6 +697,10 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if have_grid:
         ts = (config.load_json(p.beatgrid).get("time_signatures") or [{"num": 4, "den": 4}])[0]
         bpb = int(ts["num"]) if int(ts["den"]) <= 4 else max(2, int(ts["num"]) // 3)
+    if dm is None:
+        W.rest_evidence(words, trk)
+    else:                                   # duet: each boundary measured on its singer's own track
+        W.rest_evidence(words, trk, trk_of=trk_of)
     groups, rep_info = PH.consistent_group(words, beat_times, feats, beats_per_bar=bpb)
     log(f"phrases: {len(groups)} ({rep_info['repeats']} repeated runs, {rep_info['biased_breaks']} breaks aligned)")
     phr = []

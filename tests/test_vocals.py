@@ -660,3 +660,128 @@ def test_duet_coverage_report_counts_both_singers():
     rep = D.coverage_report(m, [(1.0, 3.0)], [(1.0, 3.0)], [])
     assert rep["a_solo_charted_s"] == pytest.approx(2.0, abs=0.2) and rep["b_solo_charted_s"] < 0.3
     assert rep["b_solo_s"] == pytest.approx(8.2, abs=0.6)               # minus the 0.25 s hand-over pads
+
+
+# ----------------------------------------------------------------------------- round 5: phrases, lyrics file, gender, check
+def _pw(t0, t1, pitch=60.0, **k):
+    return {"text": "la", "t0": t0, "t1": t1, "syllables": [{"text": "la", "join": "", "t0": t0, "t1": t1, "pitch": pitch}], **k}
+
+
+def test_breath_splits_two_one_bar_lines():
+    """Two one-bar lines (120 BPM: 2 s a bar) with a clear 0.9 s breath between them: the old
+    period prior merged them below the 1.6 s hard gap; a clear breath is now a phrase boundary
+    (shorter breaths may still give one two-bar phrase, as Harmonix often charts)."""
+    beats = np.arange(0, 40, 0.5)
+    line = lambda t: [_pw(t + 0.3 * i, t + 0.3 * i + 0.25) for i in range(5)]
+    words = line(1.0) + line(1.0 + 1.45 + 0.9)          # second line starts 0.9 s after the first ends
+    assert [len(x) for x in PH.group(words, beats)] == [5, 5]
+
+
+def test_no_break_inside_legato_without_rest():
+    beats = np.arange(0, 40, 0.5)
+    words = [_pw(1.0 + 0.4 * i, 1.0 + 0.4 * i + 0.39) for i in range(10)]      # 4 s legato, 10 ms gaps
+    assert len(PH.group(words, beats)) == 1
+
+
+def test_lyrics_lines_are_near_hard_breaks():
+    beats = np.arange(0, 40, 0.5)
+    words = [_pw(1.0 + 0.4 * i, 1.0 + 0.4 * i + 0.39, line=0 if i < 3 else 1) for i in range(10)]
+    g = PH.group(words, beats)
+    assert [len(x) for x in g] == [3, 7]                 # the line break wins even without a rest
+    words = [_pw(1.0 + 0.4 * i, 1.0 + 0.4 * i + 0.3, line=0) for i in range(6)]
+    assert len(PH.group(words, beats)) == 1              # one supplied line is not split on short rests
+
+
+def test_repeated_lines_are_segmented_the_same_way():
+    beats = np.arange(0, 80, 0.5)
+    words = []
+    melody = [60, 62, 64, 62, 60, 59, 57, 59]
+    for rep, t in enumerate((1.0, 9.0, 17.0)):
+        for i, p in enumerate(melody):
+            g = 0.45 if (i == 3 and rep == 1) else 0.02    # only the second time a breath is audible mid-line
+            words.append(_pw(t + 0.5 * i, t + 0.5 * i + 0.5 - g, pitch=p))
+    reps = PH.repeats(words, beats)
+    assert reps and all(k >= PH.REPEAT_MIN for _i, _j, k in reps)
+    groups, info = PH.consistent_group(words, beats)
+    starts = {g[0] for g in groups}
+    pattern = [{o for o in range(1, 8) if r * 8 + o in starts} for r in range(3)]
+    assert pattern[0] == pattern[1] == pattern[2]
+
+
+def test_lyrics_file_skips_labels_names_and_flags_repeats(tmp_path):
+    f = tmp_path / "lyrics.txt"
+    f.write_text("# a comment\nChorus:\nla la lu x2\n(Verse 2)\nThe Testers\nB: lo li\n\nPre-chorus\nnu 3\n", encoding="utf-8")
+    rep = {}
+    ln = L.read_lyrics_txt(f, artist="The Testers", title="Lala", report=rep)
+    assert [x["words"] for x in ln] == [["la", "la", "lu"], ["lo", "li"], ["nu", "three"]]
+    assert [x["singer"] for x in ln] == [None, "B", None]
+    assert rep == {"section_labels": 3, "name_lines": 1, "repeat_marks": 1}
+    assert L.LYRICS_TEMPLATE.format(slug="x").startswith("#")
+
+
+def test_contractions_split_like_rock_band():
+    assert [p + j for p, j in S.word_pieces("shouldn't")] == ["should-", "n't"]
+    assert [p + j for p, j in S.word_pieces("it'd")] == ["it-", "'d"]
+    assert [p + j for p, j in S.word_pieces("don't")] == ["don't"]
+
+
+def test_gender_guess_is_unsure_in_the_overlap_without_timbre():
+    from rb3f.vocals import gender as G
+
+    trk = _track(400)
+    assert G.guess(np.zeros(64000, np.float32), trk, 63.0)["unsure"] is True
+    assert G.guess(np.zeros(64000, np.float32), trk, 50.0)["gender"] == "male"
+    assert G.guess(np.zeros(64000, np.float32), trk, 72.0)["gender"] == "female"
+
+
+def test_vocal_check_verdicts():
+    from types import SimpleNamespace as NS
+
+    from rb3f.vocals import check as K
+
+    n = 600
+    midi = np.full(n, np.nan)
+    voiced = np.zeros(n, bool)
+    midi[100:200], voiced[100:200] = 60.0, True          # sung at 60
+    midi[300:400], voiced[300:400] = 72.0, True          # sung an octave above the note
+    trk = {"midi": midi, "voiced": voiced}
+    tk = TM120.sec_to_tick
+    notes = [NS(tick=tk(1.0), dur=tk(2.0) - tk(1.0), pitch=60, lyric="la", flags=""),
+             NS(tick=tk(3.0), dur=tk(4.0) - tk(3.0), pitch=60, lyric="la", flags=""),
+             NS(tick=tk(4.5), dur=tk(5.5) - tk(4.5), pitch=65, lyric="la", flags="")]
+    chart = NS(parts={"vocals": NS(notes=notes, phrases=[NS(tick=tk(0.9), dur=tk(5.6) - tk(0.9))])})
+    rep = K.check(chart, TM120, trk)
+    assert [x["verdict"] for x in rep["_notes"]] == ["ok", "octave", "silent"]
+    assert rep["notes"]["ok"] == 1 and rep["bad_share"] == pytest.approx(2 / 3, abs=0.01)
+
+
+def test_rest_evidence_finds_breath_hidden_by_extended_word_ends():
+    from rb3f.vocals import words as W
+
+    trk = _track(600)
+    _sing(trk, 100, 200, 60)
+    trk["db"][200:240] = -45.0                         # reverb tail: quiet but the tracker keeps it voiced
+    trk["f0"][200:240] = 261.6
+    _sing(trk, 240, 340, 62)
+    ws = [{"t0": 1.0, "t1": 2.38}, {"t0": 2.4, "t1": 3.4}]   # first word extended through the tail
+    W.rest_evidence(ws, trk)
+    assert ws[0]["rest_after"] >= 0.3 and ws[1]["rest_after"] == 10.0
+
+
+def test_lyrics_vs_recognition_and_slot_mapping():
+    from rb3f.vocals import words as W
+
+    lyr = [{"text": t} for t in "la lu lo li na ne".split()]
+    rec = [{"text": t, "t0": 1.0 * i, "t1": 1.0 * i + 0.5, "seg": i // 3} for i, t in enumerate("la lu lo xx ne".split())]
+    m = W.lyrics_vs_asr(lyr, rec)
+    assert m["matched"] == 4 and m["matched_share"] == pytest.approx(4 / 6, abs=0.01)
+    n = W.lyrics_onto_asr(lyr, rec)
+    assert n >= 4 and all(w.get("t0") is not None for w in lyr)
+    assert [w["t0"] for w in lyr] == sorted(w["t0"] for w in lyr)
+
+
+def test_single_peak_snapping_rule():
+    from rb3f.vocals.words import _single_peak
+
+    assert _single_peak(np.array([0, 0.2, 1.0, 0.3, 0, 0, 0, 0, 0.1]))
+    assert not _single_peak(np.array([0, 0.9, 0.2, 0, 0, 0, 0, 1.0, 0]))

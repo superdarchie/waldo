@@ -59,13 +59,13 @@ def word_features(words: list[dict], mfcc: np.ndarray | None, midi: np.ndarray) 
 # REST_CAP - a break on a rest shorter than CUT_GAP cuts a sung line (CUT_COST), and the bar grid
 # is only a gentle prior on the phrase *period* (start to next start).
 PARAMS = {
-    "REST_W": 5.0, "REST_FULL": 0.8, "REST_MIN": 0.1, "REST_W2": 1.0, "REST_CAP": 1.6,
+    "REST_W": 5.0, "REST_FULL": 0.6, "REST_MIN": 0.1, "REST_W2": 1.0, "REST_CAP": 1.6,
     "CUT_GAP": 0.1, "CUT_COST": 3.0,
     "LEN_W": 0.5, "SIGMA": 1.25,
     "LINE_REWARD": 8.0, "STANZA_REWARD": 3.0, "INLINE_COST": 6.0, "INLINE_FREE_GAP": 1.5,
     "SEG_REWARD": 1.0, "SENT_REWARD": 1.0, "QE_REWARD": 1.0,
-    "TINY_COST": 2.0, "TINY_SYL": 2,
-    "PHRASE_COST": 2.0,
+    "TINY_COST": 2.0, "TINY_SYL": 2, "LONG_BEATS": 12.0, "LONG_W": 1.0,
+    "PHRASE_COST": 1.5,
 }
 
 
@@ -103,7 +103,10 @@ def group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
         if i + 1 >= n:
             return 0.0
         g = gaps[i]
-        r = rest_reward(g, P)
+        # the rest heard in the audio (unvoiced / quiet frames at the word boundary, see
+        # words.rest_evidence) - word ends are extended through voicing, which hides breaths
+        g_r = max(g, float(words[i].get("rest_after") or 0.0))
+        r = rest_reward(g_r, P)
         a, b = words[i], words[i + 1]
         if has_lines and a.get("line") is not None and b.get("line") is not None:
             if b["line"] != a["line"]:
@@ -143,6 +146,8 @@ def group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
         c = P["LEN_W"] * min(w + ((Pd - T) / P["SIGMA"]) ** 2 for T, w in PERIODS)
         if sung > MAX_BEATS:
             c += (sung - MAX_BEATS) * 1.5
+        if sung > P["LONG_BEATS"]:                # Harmonix: 2 % of phrases are longer than 13.5 beats
+            c += (sung - P["LONG_BEATS"]) * P["LONG_W"]
         if sung < MIN_BEATS:
             c += (MIN_BEATS - sung) * 2.0
         if syl[j] - syl[i] <= P["TINY_SYL"]:
@@ -295,22 +300,24 @@ def consistent_group(words: list[dict], beat_times: np.ndarray, feats: list | No
     if not reps:
         return g1, {"repeats": 0, "biased_breaks": 0}
     starts = {g[0] for g in g1 if g[0] > 0}
-    gaps = [words[i + 1]["t0"] - words[i]["t1"] for i in range(len(words) - 1)] + [10.0]
+    rests = [max(words[i + 1]["t0"] - words[i]["t1"], float(words[i].get("rest_after") or 0.0))
+             for i in range(len(words) - 1)] + [10.0]
     vote: dict = {}
+    disputed: set = set()
     for i, j, k in reps:
         for o in range(1, k):
             a, b = (i + o) in starts, (j + o) in starts
-            if a == b:
-                continue
-            # support for a break before offset o: the chosen side's rest vs the other side's
-            ga, gb = gaps[i + o - 1], gaps[j + o - 1]
-            s = (1.0 if a else -1.0) * (1 + ga) + (1.0 if b else -1.0) * (1 + gb)
+            # each occurrence votes for its own choice; the audible rest breaks near-ties
+            v = (1.0 if a else -1.0) + (1.0 if b else -1.0) + 0.5 * (rests[i + o - 1] + rests[j + o - 1] - 0.5)
             for idx in (i + o - 1, j + o - 1):
-                vote[idx] = vote.get(idx, 0.0) + s
-        for o in range(1, k):                # agreeing boundaries are reinforced a little
-            if (i + o) in starts and (j + o) in starts:
-                for idx in (i + o - 1, j + o - 1):
-                    vote[idx] = vote.get(idx, 0.0) + 0.5
-    bias = {idx: REPEAT_BIAS * float(np.sign(v)) for idx, v in vote.items() if abs(v) > 1e-9}
+                vote[idx] = vote.get(idx, 0.0) + v
+            if a != b:
+                disputed.update((i + o - 1, j + o - 1))
+    # disputed offsets of a repeated line follow the majority of its occurrences (all of them)
+    bias = {}
+    for idx in disputed:
+        v = vote.get(idx, 0.0)
+        if abs(v) > 1e-9:
+            bias[idx] = REPEAT_BIAS * float(np.sign(v))
     g2 = group(words, beat_times, feats, beats_per_bar, params, bias=bias)
     return g2, {"repeats": len(reps), "biased_breaks": len(bias)}

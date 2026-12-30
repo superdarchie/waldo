@@ -162,6 +162,18 @@ def split_word(word: str, count: int | None = None, lang: str | None = None) -> 
             if best_cost is None or cost < best_cost:
                 best, best_cost = j, cost
         pieces[best:best + 2] = [pieces[best] + pieces[best + 1]]
+    # contractions sung on their own syllable (Rock Band: "Should- n't", "It- 'd", "Could- n't- 've")
+    if len(pieces) < k and "'" in word:
+        for m in re.finditer(r"(n't|'d|'ve|'ll|'re)(?=($|n't|'d|'ve|'ll|'re))", word, re.I):
+            if len(pieces) >= k:
+                break
+            cut = m.start()
+            pos = 0
+            for pi, pc in enumerate(pieces):
+                if pos < cut < pos + len(pc):
+                    pieces[pi:pi + 1] = [pc[:cut - pos], pc[cut - pos:]]
+                    break
+                pos += len(pc)
     # too few: split the piece with most vowel groups
     guard = 0
     while len(pieces) < k and guard < 10:

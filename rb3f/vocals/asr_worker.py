@@ -108,6 +108,8 @@ def language_search(model, audio, clips, opts, search) -> tuple[list, list]:
 
 def main() -> int:
     req = json.load(open(sys.argv[1], encoding="utf-8"))
+    if req.get("prompt_stdin"):              # vocabulary prompt (lyric words) comes over the pipe, never a file
+        req["initial_prompt"] = json.loads(sys.stdin.buffer.read().decode("utf-8") or "{}").get("initial_prompt")
     _add_cuda_dlls(req.get("dll_dirs", []))
     if req.get("hf_home"):
         os.environ.setdefault("HF_HOME", req["hf_home"])

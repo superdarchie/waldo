@@ -65,7 +65,7 @@ def activity_clips(x16: np.ndarray, rel_db: float = -32.0, merge_gap: float = 2.
 
 def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model: str = DEFAULT_MODEL,
                compute_type: str = "int8_float16", clips=None, clip_languages: list | None = None,
-               language_search: dict | None = None) -> dict:
+               language_search: dict | None = None, initial_prompt: str | None = None) -> dict:
     """`language` None = Whisper's language detection per clip; `clip_languages` overrides it per
     clip. Each returned segment carries the clip index and the language it was decoded in."""
     if not ASR_PY.exists():
@@ -86,7 +86,8 @@ def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model
            "temperature": [0.0, 0.2, 0.4, 0.6], "compression_ratio_threshold": 2.2,
            "log_prob_threshold": -1.0, "no_speech_threshold": 0.6,
            "hallucination_silence_threshold": 2.0, "vad_filter": False,
-           "clip_languages": clip_languages, "language_search": language_search}
+           "clip_languages": clip_languages, "language_search": language_search,
+           "prompt_stdin": bool(initial_prompt)}
     rq = p.work / "asr_request.json"
     rq.write_text(json.dumps(req), encoding="utf-8")
     env = dict(os.environ)
@@ -94,7 +95,9 @@ def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model
     log(f"ASR: faster-whisper {model} ({compute_type}, {device}) on {len(clips)} vocal clips "
         f"covering {sum(b - a for a, b in clips):.0f} s")
     r = subprocess.run([str(ASR_PY), "-I", str(WORKER), str(rq)], stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, env=env)
+                       stderr=subprocess.PIPE, env=env,
+                       input=json.dumps({"initial_prompt": initial_prompt}, ensure_ascii=False).encode("utf-8")
+                       if initial_prompt else None)
     for line in r.stderr.decode("utf-8", "replace").splitlines():
         if line.startswith("[asr]"):
             log(line[6:])

@@ -252,6 +252,35 @@ def _silence_cut(trk: dict, t0: float, t1: float) -> tuple[float, float] | None:
     return (a + n0) * HOP, (a + n1) * HOP
 
 
+TAIL_DROP_DB = 15.0      # a phrase-final vowel ends where its level falls this far below the syllable's median
+
+
+def _tail_by_energy(w: dict, trk: dict, st: dict) -> None:
+    """The last syllable of a phrase ends where its level drops TAIL_DROP_DB below the syllable's
+    median (reverb and bleed keep the stem 'voiced' long after the singer stopped, which hid
+    breaths and drew tubes into them)."""
+    if "db" not in trk or not w.get("syllables"):
+        return
+    s = w["syllables"][-1]
+    a, b = int(round(s["t0"] / HOP)), int(round(s["t1"] / HOP))
+    db = trk["db"][a:b]
+    if len(db) < 8:
+        return
+    med = float(np.median(db))
+    loud = np.where(db >= med - TAIL_DROP_DB)[0]
+    if not len(loud):
+        return
+    end = max(s["t0"] + MIN_SYL, min(s["t1"], (a + loud[-1] + 1) * HOP + TAIL_PAD))
+    if end < s["t1"] - 0.03:
+        st["trimmed_s"] += s["t1"] - end
+        s["t1"] = end
+        ns = [x for x in s.get("notes", []) if x["t0"] < end - 0.03]
+        if ns:
+            ns[-1]["t1"] = end
+        s["notes"] = ns
+        w["t1"] = end
+
+
 def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
     """No tube without a voice (pitched phrases only; talkies keep their consonants):
     * every syllable / melisma note ends at its last voiced frame (+20 ms);
@@ -322,6 +351,7 @@ def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
             new_words.append(w)
         ph["words"] = new_words
         if new_words:
+            _tail_by_energy(new_words[-1], trk, st)
             ph["t0"], ph["t1"] = new_words[0]["t0"], new_words[-1]["t1"]
             keep_ph.append(ph)
         else:
