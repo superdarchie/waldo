@@ -1,6 +1,6 @@
 # Second recogniser: Qwen3-ASR-1.7B (evaluation notes)
 
-Status: evaluated 2026-12-30, **not wired** into the pipeline. Worker: `rb3f/vocals/asr2_worker.py`
+Status: evaluated 2026-12-30; **wired** into the recognition path (VOCALS_NOTES §17). Worker: `rb3f/vocals/asr2_worker.py`
 (new file, same request-file-in / JSON-on-stdout contract as `asr_worker.py`). No lyric or
 transcript text appears in this file; numbers only.
 

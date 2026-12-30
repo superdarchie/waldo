@@ -115,3 +115,69 @@ def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model
     nw = sum(len(s["words"]) for s in res["segments"])
     log(f"ASR: {len(res['segments'])} segments, {nw} words in {res.get('wall_s')} s")
     return res
+
+
+# ----------------------------------------------------------------------------- second recogniser
+WORKER2 = Path(__file__).with_name("asr2_worker.py")
+QWEN_MODEL = "qwen3-asr-1.7b"
+
+
+def asr2_paths():
+    from rb3f.vocals.common import ENVS
+
+    return ENVS / "asr2" / "Scripts" / "python.exe", MODELS / QWEN_MODEL
+
+
+def transcribe_qwen(p: SongPaths, x16: np.ndarray, clips: list, language: str | None = "en") -> dict | None:
+    """Qwen3-ASR-1.7B (docs/ASR2_NOTES.md) on `x16` (the FULL vocal stem) over Whisper's clips.
+    Returns the worker's result (one segment per clip, estimated word times, `repetition_fixed`)
+    or None - with a log line - when the env / model is missing or the worker fails: the pipeline
+    then runs on Whisper alone. Runs after Whisper has exited (never both on the GPU)."""
+    py, model = asr2_paths()
+    if not py.exists() or not (model / "config.json").exists():
+        log(f"second recogniser not available ({'env ' + str(py) if not py.exists() else 'model ' + str(model)} "
+            "missing): words from Whisper alone")
+        return None
+    if not clips:
+        return None
+    p.work.mkdir(parents=True, exist_ok=True)
+    npy = p.work / "vocals_16k_asr2.npy"
+    np.save(npy, x16.astype(np.float32))
+    device = "cuda" if wait_for_gpu(5800, timeout_s=1800) else "cpu"
+    req = {"audio_npy": str(npy), "model": str(model), "device": device, "language": language,
+           "clips": clips, "batch_size": 1, "max_new_tokens": 256, "cpu_fallback": True}
+    rq = p.work / "asr2_request.json"
+    rq.write_text(json.dumps(req), encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    log(f"ASR2: Qwen3-ASR ({device}) on the full vocal stem, {len(clips)} clips")
+    try:
+        r = subprocess.run([str(py), "-I", str(WORKER2), str(rq)], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=env, timeout=3600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"ASR2 worker could not run ({type(e).__name__}): words from Whisper alone")
+        return None
+    finally:
+        try:
+            npy.unlink()
+        except OSError:
+            pass
+    for line in r.stderr.decode("utf-8", "replace").splitlines():
+        if line.startswith("[asr2]") and ("loaded" in line or "done" in line or "OOM" in line or "fallback" in line):
+            log(line[7:])
+    if r.returncode != 0:
+        tail = [l for l in r.stderr.decode("utf-8", "replace").splitlines() if "Error" in l or "error" in l][-3:]
+        log("ASR2 worker failed (" + " | ".join(tail)[:300] + "): words from Whisper alone")
+        return None
+    try:
+        res = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        log("ASR2 worker returned no readable result: words from Whisper alone")
+        return None
+    res["clips"] = clips
+    res["model"] = QWEN_MODEL
+    res["input"] = "vocals"
+    nw = sum(len(s.get("words") or []) for s in res.get("segments", []))
+    log(f"ASR2: {len(res.get('segments', []))} clips, {nw} words, "
+        f"{sum(1 for s in res.get('segments', []) if s.get('repetition_fixed'))} repetition collapses")
+    return res

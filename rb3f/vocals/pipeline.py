@@ -133,6 +133,8 @@ def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
                 od["placeholder"] = True
             if w.get("lang"):
                 od["lang"] = w["lang"]
+            if w.get("agree") is not None:
+                od["agree"] = bool(w["agree"])     # both recognisers read this word (False = doubtful)
             if w.get("singer"):
                 od["singer"] = w["singer"]
             if w.get("route") == "lyrics" and w.get("line") is not None:
@@ -409,8 +411,10 @@ def _redecode(p: SongPaths, x, asr_raw: dict, language: str, asr_model: str) -> 
 
 
 def _asr_words(p: SongPaths, x, trk: dict, conf, old: dict, promoted: list, language: str, asr_model: str,
-               reuse_asr: bool, language_search: bool, redecode: bool = False) -> tuple[dict, list[dict]]:
+               reuse_asr: bool, language_search: bool, redecode: bool = False,
+               asr2: bool = True, asr2_on_lead: bool = False) -> tuple[dict, list[dict]]:
     from rb3f.vocals import asr
+    from rb3f.vocals import asrmerge as AM
 
     asr_raw = None
     if (reuse_asr and old.get("asr_raw") and old["asr_raw"].get("model") == asr_model
@@ -439,7 +443,34 @@ def _asr_words(p: SongPaths, x, trk: dict, conf, old: dict, promoted: list, lang
                 retry["segments"].extend(segs)
                 retry["clip_info"].append(info)
         asr_raw["retry"] = retry
-    use = {k: v for k, v in asr_raw.items() if k != "retry"}
+    if not asr2:
+        asr_raw.pop("qwen", None)
+    elif not (asr_raw.get("qwen") and asr_raw["qwen"].get("clips") == asr_raw.get("clips")
+              and asr_raw["qwen"].get("input") == ("lead" if asr2_on_lead else "vocals")):
+        # second recogniser (docs/ASR2_NOTES.md): Qwen3-ASR on the FULL vocal stem, same clips,
+        # after Whisper's process has exited (never both on the GPU)
+        release_gpu()
+        # a two-stem duet: the second singer has its own recognition pass on the backing stem, so
+        # Qwen reads the lead input there (the full stem would put B's words on A's line)
+        xv = cached_mono16(p, "vocals") if (p.stem("vocals").exists() and not asr2_on_lead) else x
+        q = asr.transcribe_qwen(p, xv[:len(x)] if len(xv) >= len(x) else xv, asr_raw.get("clips") or [], language)
+        if q is not None:
+            q["input"] = "lead" if xv is x else "vocals"
+            asr_raw["qwen"] = q
+        else:
+            asr_raw.pop("qwen", None)
+    use = {k: v for k, v in asr_raw.items() if k not in ("retry", "qwen")}
+    if asr_raw.get("qwen"):
+        if use.get("redecode"):
+            log("re-decode is ignored when the second recogniser's words are used")
+            use.pop("redecode", None)
+        use, mst = AM.merge(use, asr_raw["qwen"], lambda t0, t1: len(W.sung_notes(trk, t0, t1)))
+        asr_raw["merge_stats"] = mst
+        log(f"two recognisers: {mst['agree']} words agreed, {mst['flagged']} flagged ({mst['flagged_share']:.0%}); "
+            f"{mst['from_whisper']} words from Whisper ({mst['deletion_runs']} collapsed refrains, "
+            f"{mst['repetition_fixed_clips']} repetition-collapse clips), {mst['loop_words']} Whisper loop words ignored")
+    else:
+        asr_raw.pop("merge_stats", None)
     if language_search and asr_raw.get("retry"):
         use["retry"] = _accepted_retry(asr_raw, conf, language)
     words = W.words_from_asr(use, language)
@@ -783,7 +814,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             write: bool = True, language: str | None = None, harmonies: bool = True,
             asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True,
             pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None,
-            lyrics_check: bool = False, redecode: bool = False) -> dict:
+            lyrics_check: bool = False, redecode: bool = False, asr2: bool = True,
+            ignore_lyrics: bool = False) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -827,7 +859,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if lyrics_lines is not None:
         source, mode = "eval-text", "lyrics"
         words = W.words_from_lyrics(lyrics_lines, language)
-    elif p.lyrics_txt.exists():
+    elif p.lyrics_txt.exists() and not ignore_lyrics:
         source, mode = "file", "lyrics"
         lrep: dict = {}
         lines = L.read_lyrics_txt(p.lyrics_txt, song.get("artist"), song.get("title"), lrep)
@@ -856,7 +888,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     else:
         source, mode = "asr", "asr"
         asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr, language_search,
-                                    redecode)
+                                    redecode, asr2=asr2, asr2_on_lead=dm is not None)
     asr_b, words_b = None, []
     lyr_duet = False
     lyr_assign = None
@@ -914,7 +946,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                 log(f"{e}; falling back to speech recognition for this run")
                 source, mode = "asr", "asr"
                 asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr,
-                                            language_search)
+                                            language_search, asr2=asr2, asr2_on_lead=dm is not None)
     if mode == "asr":
         W.refine_with_ctc(words, aligner, logp, sil, mode)
     back_lyr_words, back_lyr_stats = [], None
@@ -1185,6 +1217,17 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                    "syllables": "CMUdict 0.7b counts + pyphen 0.19 en_US", "backing": "basic-pitch 0.4.0 ONNX"},
     }
     res["summary"]["tail_trim"] = trim
+    if asr_raw is not None and asr_raw.get("merge_stats"):
+        # two recognisers: share of charted words they read differently, and where it is high
+        from rb3f.vocals.asrmerge import flagged_windows
+
+        aw = [w for ph in out_ph for w in ph["words"] if "agree" in w]
+        res["summary"]["asr_agreement"] = {
+            **asr_raw["merge_stats"], "charted_words_compared": len(aw),
+            "charted_flagged": sum(1 for w in aw if not w["agree"]),
+            "charted_flagged_share": round(sum(1 for w in aw if not w["agree"]) / max(1, len(aw)), 3),
+            "doubtful_windows": flagged_windows(aw)}
+        res["method"]["asr2"] = "Qwen3-ASR-1.7B fp16 on the full vocal stem (primary text; Whisper for collapsed refrains)"
     # lead singer gender: pitch + vocal-tract length, with a confidence; "unsure" in the overlap
     from rb3f.vocals import gender as G
 

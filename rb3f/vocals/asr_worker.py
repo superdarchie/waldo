@@ -39,7 +39,20 @@ def _seg_ok(s) -> bool:
     return not ((s.compression_ratio > 2.4 and lp < -0.5) or (s.no_speech_prob > 0.6 and lp < -1.0) or lp < -1.4)
 
 
+def _reseed(seed: int) -> None:
+    """Temperature-fallback decoding samples: the sampler is re-seeded before every clip so a
+    clip's transcript depends only on its audio and options, not on what was decoded before it
+    (one global seed still let a re-run differ once a clip upstream changed)."""
+    try:
+        import ctranslate2
+
+        ctranslate2.set_random_seed(int(seed))
+    except Exception:
+        pass
+
+
 def _decode(model, a, c0, o):
+    _reseed(o.pop("_seed", 1234))
     segs, info = model.transcribe(a, **o)
     out, score, nw, lps = [], 0.0, 0, []
     for s in segs:
@@ -82,7 +95,7 @@ def language_search(model, audio, clips, opts, search) -> tuple[list, list]:
             cands = [pref] + [k for k in cands if k != pref]
         tried, best, pref_res = [], None, None
         for k in cands:
-            segs, _inf, st = _decode(model, a, c0, dict(opts, language=k))
+            segs, _inf, st = _decode(model, a, c0, dict(opts, language=k, _seed=1234 + ci))
             tried.append({"lang": k, **st})
             if k == pref:
                 pref_res = (k, segs, st)
@@ -117,12 +130,8 @@ def main() -> int:
     import numpy as np
     from faster_whisper import WhisperModel
 
-    try:                                     # temperature fallback samples: make re-runs reproducible
-        import ctranslate2
-
-        ctranslate2.set_random_seed(int(req.get("seed", 1234)))
-    except Exception:
-        pass
+    seed = int(req.get("seed", 1234))
+    _reseed(seed)
 
     t0 = time.time()
     audio = np.load(req["audio_npy"]).astype(np.float32)        # 16 kHz mono
@@ -163,6 +172,7 @@ def main() -> int:
             clip_info.append(None)
             continue
         o = dict(opts, language=clip_langs[ci] if ci < len(clip_langs) else opts["language"])
+        _reseed(seed + ci)
         segs, info = model.transcribe(a, **o)
         top = sorted((info.all_language_probs or []), key=lambda x: -x[1])[:5] if o["language"] is None else []
         lang = info.language
@@ -181,7 +191,7 @@ def main() -> int:
         print(f"[asr] clip {ci + 1}/{len(clips)} {c0:.1f}-{c1:.1f} s done ({lang}), {n_words} words so far",
               file=sys.stderr, flush=True)
     res = {"segments": out_clips, "model": req.get("model", "large-v3"), "clip_info": clip_info,
-           "compute_type": req.get("compute_type"), "wall_s": round(time.time() - t0, 1)}
+           "compute_type": req.get("compute_type"), "wall_s": round(time.time() - t0, 1), "seed": seed}
     # bytes, UTF-8: `-I` ignores PYTHONIOENCODING, and the console code page cannot encode most
     # non-English letters (a transcript with e.g. a macron vowel used to crash the worker here)
     sys.stdout.buffer.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))

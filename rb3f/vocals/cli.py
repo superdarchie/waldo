@@ -12,7 +12,8 @@ def cmd_vocals(a):
             asr_model=a.asr_model, ensemble={"on": True, "off": False, "auto": None}[a.voices],
             update_song=not a.analysis_only, pitch_fill=not a.no_pitch_fill,
             language_search=not a.no_language_search, out_path=a.out,
-            duet={"on": True, "off": False, "auto": None}[a.duet], lyrics_check=a.lyrics_check, redecode=a.redecode)
+            duet={"on": True, "off": False, "auto": None}[a.duet], lyrics_check=a.lyrics_check, redecode=a.redecode,
+            asr2=not a.no_asr2, ignore_lyrics=a.ignore_lyrics)
     if a.out:
         print(f"vocals done in {time.time() - t0:.1f} s (written to {a.out} only)")
         return
@@ -109,6 +110,10 @@ def register(sub):
                    help="do not chart confident sung passages that have no words (pitch-only placeholder route)")
     p.add_argument("--no-language-search", action="store_true",
                    help="do not re-run ASR in detected languages on sung passages the first pass left without words")
+    p.add_argument("--no-asr2", action="store_true",
+                   help="speech recognition with Whisper alone (no second recogniser, Qwen3-ASR on the full vocal stem)")
+    p.add_argument("--ignore-lyrics", action="store_true",
+                   help="use speech recognition even when lyrics.txt exists (measuring the recognition path)")
     p.add_argument("--out", help="write the analysis to this file only (nothing in the song folder but caches)")
     p.add_argument("--chart", action="store_true",
                    help="also write vocals/harm2/harm3 into chart/chart.json (if it exists) and song.json hints")

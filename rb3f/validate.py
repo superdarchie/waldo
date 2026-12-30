@@ -815,6 +815,7 @@ def load_analysis(slug: str, tm: TempoMap) -> dict:
                         ts.append(float(s["t0"]))
         out["onsets"]["vocals"] = sorted(ts)
         out["vocal_coverage"] = vj.get("coverage")     # confident-singing / silence runs (rb3f.vocals.coverage)
+        out["vocal_asr_agreement"] = (vj.get("summary") or {}).get("asr_agreement")   # two recognisers
     vc = config.song_dir(slug) / "qa" / "vocals" / "check.json"   # rb3f vocals-check report
     if vc.exists():
         out["vocal_check"] = json.loads(vc.read_text(encoding="utf-8"))
@@ -882,6 +883,13 @@ def validate_chart(chart: Chart, *, mode: str = "full", midi_path=None, song: di
         from rb3f.vocals.check import warnings_from_report
 
         warnings_from_report(analysis["vocal_check"], chart, tm, I)
+    if mode == "full" and ((analysis or {}).get("vocal_asr_agreement") or {}).get("doubtful_windows"):
+        # words the two recognisers read differently, where they cluster (no lyrics.txt)
+        for t0, t1, sh, n in analysis["vocal_asr_agreement"]["doubtful_windows"]:
+            a_, b_ = tm.sec_to_tick(t0), tm.sec_to_tick(t1)
+            I.warn("vocal_words_doubtful", f"{sh:.0%} of {n} recognised words in bars {tm.bar_of(a_) + 1}-"
+                   f"{tm.bar_of(b_) + 1} were read differently by the two recognisers: check the words there "
+                   "(or supply lyrics.txt)", "vocals", None, a_)
     if mode == "full":
         from rb3f.vocals.rbn_rules import check as rbn_vocal_rules   # RBN vocal / harmony authoring rules
 

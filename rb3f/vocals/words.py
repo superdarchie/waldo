@@ -44,8 +44,9 @@ def words_from_asr(asr: dict, language: str | None = None) -> list[dict]:
         # repetition / no-speech *with* low decoder confidence is. Hallucinations over
         # instrumentals are removed later by the voiced-audio check on every word.
         lp = s.get("avg_logprob", 0)
-        bad = ((s.get("compression_ratio", 0) > 2.4 and lp < -0.5) or
-               (s.get("no_speech_prob", 0) > 0.6 and lp < -1.0) or lp < -1.4)
+        lp = lp if lp is not None else 0.0
+        bad = not s.get("filter_pass") and (((s.get("compression_ratio") or 0) > 2.4 and lp < -0.5) or
+                                            ((s.get("no_speech_prob") or 0) > 0.6 and lp < -1.0) or lp < -1.4)
         if bad:
             dropped_segs += 1
             continue
@@ -71,7 +72,10 @@ def words_from_asr(asr: dict, language: str | None = None) -> list[dict]:
                             "sent_start": first or bool(out and re.search(r"[.?!]$", out[-1].get("_raw", ""))),
                             "seg": si, "line": None, "stanza": False, "spoken_hint": False, "_raw": raw.strip(),
                             "refrain": refrain, "seg_t": (float(s["t0"]), float(s["t1"])), "lang": lang,
-                            "route": "asr" if pas == 1 else "asr_lang"})
+                            "route": "asr" if pas == 1 else "asr_lang",
+                            # two recognisers (rb3f.vocals.asrmerge): did they read the same word here
+                            **({"agree": w["agree"]} if w.get("agree") is not None else {}),
+                            **({"t_est": True} if w.get("t_est") else {})})
                 first = False
     if dropped_segs:
         log(f"ASR: dropped {dropped_segs} segments as likely hallucinations")
@@ -219,7 +223,9 @@ def refine_with_ctc(words: list[dict], aligner: CTCAligner, logp: np.ndarray, si
             if not r:
                 continue
             # trust CTC unless it moved the word implausibly far from Whisper's estimate
-            if abs(r["t0"] - w["t0"]) > 1.2:
+            # (a word whose time is only an estimate - the second recogniser has no timestamps -
+            # takes the aligner's time)
+            if abs(r["t0"] - w["t0"]) > 1.2 and not w.get("t_est"):
                 continue
             w["t0"], w["t1"], w["chars"] = r["t0"], r["t1"], r["chars"]
             w["ctc_score"] = r["score"]
