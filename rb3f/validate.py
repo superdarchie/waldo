@@ -70,6 +70,7 @@ class Issues:
         self.mode = mode
         self.errors: list[dict] = []
         self.warnings: list[dict] = []
+        self.infos: list[dict] = []          # notes for a human (never block, not counted as warnings)
         self.counts: Counter = Counter()
         self._per_key: Counter = Counter()
 
@@ -92,7 +93,10 @@ class Issues:
             return
         it = {"rule": rule, "part": part, "diff": diff, "at": self.pos(tick),
               "tick": None if tick is None else int(tick), "msg": msg}
-        (self.errors if level == "error" else self.warnings).append(it)
+        {"error": self.errors, "info": self.infos}.get(level, self.warnings).append(it)
+
+    def info(self, rule, msg, part=None, diff=None, tick=None):
+        self.add("info", rule, msg, part, diff, tick)
 
     def err(self, rule, msg, part=None, diff=None, tick=None):
         self.add("error", rule, msg, part, diff, tick)
@@ -377,8 +381,31 @@ def check_overdrive(name: str, p, tm: TempoMap, I: Issues, end: int | None) -> N
             gems = p.diffs.get(d, [])
             ts = [g.tick for g in gems]
             i = bisect.bisect_left(ts, s.tick)
-            if not (i < len(ts) and ts[i] < s.tick + max(1, s.dur)):
-                I.warn("od_no_gem", f"overdrive phrase has no gem on {d}", name, d, s.tick)
+            if not (i < len(ts) and ts[i] < s.tick + max(1, s.dur)) and ts:
+                # an unplayable phrase on that difficulty; no corpus chart (184) has one, and
+                # `marks apply` already rejects it
+                I.err("od_no_gem", f"overdrive phrase has no gem on {d}", name, d, s.tick)
+
+
+def check_unison_spans(chart: Chart, tm: TempoMap, I: Issues) -> None:
+    """Overdrive phrases of two instrument parts that overlap without being identical: the
+    game treats them as two separate phrases, so the unison bonus is lost and the
+    players' phrases end at different times. A warning, not an error: 43 of the 115
+    Harmonix charts (64 of 184 corpus charts) have at least one such pair."""
+    parts = [(n, chart.parts[n]) for n in INSTR if isinstance(chart.parts.get(n), (FivePart, DrumPart))]
+    seen = set()
+    for i, (a, pa) in enumerate(parts):
+        for b, pb in parts[i + 1:]:
+            for s in pa.overdrive:
+                for o in pb.overdrive:
+                    if s.tick < o.tick + o.dur and o.tick < s.tick + s.dur and (s.tick, s.dur) != (o.tick, o.dur):
+                        key = (a, b, s.tick, o.tick)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        I.warn("od_partial_unison", f"{a} phrase {I.pos(s.tick)}-{I.pos(s.tick + s.dur)} overlaps {b} "
+                               f"phrase {I.pos(o.tick)}-{I.pos(o.tick + o.dur)} with a different span (a unison needs "
+                               "identical spans; `rb3f marks unison`)", a, None, s.tick)
 
 
 # ============================================================================ drums
@@ -431,9 +458,15 @@ def check_drums(p: DrumPart, tm: TempoMap, I: Issues, end: int | None, mode: str
         for d in DIFFS:
             dt = dts[d]
             i = bisect.bisect_left(dt, e - 10)
-            if i >= len(dt):
-                # Magma: "MIDI Compiler: (PART DRUMS): No gems after drum fill at [..] for easy difficulty"
-                I.err("fill_no_gem_after", f"no gem after the fill on {d} (Magma rejects this)", name, d, f.tick)
+            j = bisect.bisect_right(dt, e + 10)
+            if j >= len(dt):
+                # Magma: "MIDI Compiler: (PART DRUMS): No gems after drum fill at [..]". The gem
+                # on the lane's end tick (the activation note) does not count: the compiler
+                # needs a gem strictly after it (you_get_what_you_give: a lane ending on the
+                # part's last gem was rejected on all four difficulties). Corpus: all 3773
+                # fills of 180 charts have >= 1 gem after their end tick on every difficulty.
+                I.err("fill_no_gem_after", f"no gem after the fill's end gem on {d} (Magma rejects this)",
+                      name, d, f.tick)
             elif dt[i] > e + 10:
                 I.style("fill_no_end_gem", f"no gem where the fill ends on {d} (activation note)", name, d, f.tick)
 
@@ -645,6 +678,22 @@ def _norms_from_profile(pj: dict) -> dict:
     return out
 
 
+ARC_MIN_CONF = 0.6     # sections.json confidence needed for the chorus/verse comparison (SECTIONS_NOTES §2.7)
+
+
+def _confident_section(tick: int, analysis: dict | None) -> bool:
+    """A practice section counts for the chorus/verse arc when the sections.json entry it starts
+    in has confidence >= ARC_MIN_CONF and is not neutral. Files without confidence (older
+    analyses) and charts without analysis count every section, as before."""
+    conf = (analysis or {}).get("section_confidence")
+    if not conf:
+        return True
+    for a, b, c, neutral in conf:
+        if a <= tick < b:
+            return not neutral and (c is None or float(c) >= ARC_MIN_CONF)
+    return True
+
+
 def fun_metrics(chart: Chart, tm: TempoMap, I: Issues, analysis: dict | None, norms: dict,
                 emit: bool = True) -> dict:
     spans = section_spans(chart, tm)
@@ -686,20 +735,40 @@ def fun_metrics(chart: Chart, tm: TempoMap, I: Issues, analysis: dict | None, no
                     I.warn("fun_sparse", f"{s['nps']} notes/s below corpus p5 {nm['nps_p05']}", name, d, s["tick"])
             if d == "X":
                 rec["motif_consistency"] = motif_consistency(gems, chart, tm, groups)
-                ch = [s["nps"] for s in dens if "chorus" in s["section"] and "pre" not in s["section"] and s["notes"]]
-                vs = [s["nps"] for s in dens if "verse" in s["section"] and s["notes"]]
+                sure = [s for s in dens if _confident_section(s["tick"], analysis)]
+                ch = [s["nps"] for s in sure if "chorus" in s["section"] and "pre" not in s["section"] and s["notes"]]
+                vs = [s["nps"] for s in sure if "verse" in s["section"] and s["notes"]]
+                fell_back = bool((analysis or {}).get("sections_fallback"))
                 if ch and vs and st.mean(vs) > 0:
                     rec["chorus_verse_ratio"] = round(st.mean(ch) / st.mean(vs), 3)
                     if emit and rec["chorus_verse_ratio"] < 0.9:
-                        I.warn("fun_flat_arc", f"chorus density {rec['chorus_verse_ratio']}x the verse", name, d)
+                        if fell_back:
+                            I.info("fun_flat_arc", f"chorus density {rec['chorus_verse_ratio']}x the verse (section "
+                                   "labels are a neutral fallback grid: not judged)", name, d)
+                        else:
+                            I.warn("fun_flat_arc", f"chorus density {rec['chorus_verse_ratio']}x the verse "
+                                   f"(sections with confidence >= {ARC_MIN_CONF})", name, d)
+                elif emit and name == INSTR[0] and any("chorus" in s["section"] and "pre" not in s["section"]
+                                                       for s in dens) and any("verse" in s["section"] for s in dens):
+                    I.info("fun_flat_arc_skipped", "chorus/verse density not compared: "
+                           + ("sections fell back to a neutral grid" if fell_back else
+                              f"no chorus or no verse with section confidence >= {ARC_MIN_CONF}"), None, d)
                 ons = (analysis or {}).get("onsets", {}).get(name)
                 if ons:
-                    se = sync_error(gems, tm, ons)
+                    if name in FIVE:        # late-onset allowance, silent-stem gems left out (five_qa)
+                        from rb3f.chart import five_qa
+
+                        lv = ((analysis or {}).get("stem_levels") or {}).get(name)
+                        se = five_qa.sync_error(gems, tm, ons, five_qa.silent_mask(gems, tm, lv))
+                        win = f"from {five_qa.SYNC_EARLY_MS:.0f} ms before to {five_qa.SYNC_LATE_MS:.0f} ms after"
+                    else:
+                        se = sync_error(gems, tm, ons)
+                        win = f"within {SYNC_TOL_MS:.0f} ms"
                     if se:
                         rec["sync"] = se
                         if emit and se["no_onset_share"] > 0.25:
                             I.warn("fun_sync", f"{se['no_onset_share'] * 100:.0f}% of gems have no stem onset "
-                                   f"within {SYNC_TOL_MS:.0f} ms (median error {se['median_ms']} ms)", name, d)
+                                   f"{win} (median error {se['median_ms']} ms)", name, d)
             pm[d] = rec
         m[name] = pm
     v = chart.parts.get("vocals")
@@ -730,9 +799,12 @@ def load_analysis(slug: str, tm: TempoMap) -> dict:
         if nj:
             ts = [o["t"] for o in nj.get("onsets", [])] + [n["t"] for n in nj.get("notes", [])]
             out["onsets"][part] = sorted(set(round(t, 4) for t in ts))
+            # stem attacks only (no transcribed note starts): five_qa's music-end rule
+            out.setdefault("attacks", {})[part] = sorted(float(o["t"]) for o in nj.get("onsets", []))
     dj = lj("drums.json")
     if dj:
         out["onsets"]["drums"] = sorted(h["t"] for h in dj.get("hits", []))
+        out.setdefault("attacks", {})["drums"] = out["onsets"]["drums"]
     vj = lj("vocals.json")
     if vj:
         ts = []
@@ -742,15 +814,33 @@ def load_analysis(slug: str, tm: TempoMap) -> dict:
                     if s.get("t0") is not None:
                         ts.append(float(s["t0"]))
         out["onsets"]["vocals"] = sorted(ts)
+        out["vocal_coverage"] = vj.get("coverage")     # confident-singing / silence runs (rb3f.vocals.coverage)
     sj = lj("sections.json")
     if sj:
         groups = {}
+        conf = []
         for s in sj.get("sections", []):
-            groups[tm.bar_start_tick(tm.bar_of(tm.sec_to_tick(float(s["t0"])) + 240))] = f"g{s.get('group')}"
+            t0 = tm.bar_start_tick(tm.bar_of(tm.sec_to_tick(float(s["t0"])) + 240))
+            groups[t0] = f"g{s.get('group')}"
+            if s.get("bar0") is not None and s.get("bars"):
+                a, b = tm.bar_start_tick(int(s["bar0"])), tm.bar_start_tick(int(s["bar0"]) + int(s["bars"]))
+            else:
+                a, b = t0, tm.bar_start_tick(tm.bar_of(tm.sec_to_tick(float(s["t1"])) + 240))
+            conf.append((a, b, s.get("confidence"), bool(s.get("neutral")) or s.get("label") == "section"))
         out["section_groups"] = groups
+        out["section_confidence"] = conf           # (tick0, tick1, confidence | None, neutral)
+        out["sections_fallback"] = bool(sj.get("fallback"))
     bg = lj("beatgrid.json")
     if bg:
         out["duration"] = bg.get("duration")
+    try:    # music end, stem levels, orchestrated bars for the five-lane audio rules (five_qa)
+        from rb3f.chart import five_qa
+
+        info = five_qa.load_audio_info(config.song_dir(slug))
+        out.update({k: info[k] for k in ("music_end", "orchestrated") if k in info})
+        out["stem_levels"] = five_qa.stem_levels(info.get("stem_files"))
+    except Exception as e:  # pragma: no cover - audio libs missing
+        out["five_qa_error"] = f"{type(e).__name__}: {e}"
     return out
 
 
@@ -771,6 +861,20 @@ def validate_chart(chart: Chart, *, mode: str = "full", midi_path=None, song: di
     if isinstance(d, DrumPart):
         check_drums(d, tm, I, end, mode)
     check_vocals(chart, tm, I, mode)
+    check_unison_spans(chart, tm, I)
+    from rb3f.chart import five_qa      # music end, silent stems, rests, presence, thin OD (five_qa)
+
+    for name in FIVE:
+        p = chart.parts.get(name)
+        if isinstance(p, FivePart):
+            five_qa.check_od_thin(name, p, tm, I)
+    five_m = five_qa.check_audio(chart, tm, I, analysis) if mode == "full" and analysis else {}
+    presence = five_qa.check_presence(chart, tm, I)
+    vcov = None
+    if mode == "full" and (analysis or {}).get("vocal_coverage"):
+        from rb3f.vocals.coverage import check_chart      # sung passages with no phrase / notes over silence
+
+        vcov = check_chart(chart, tm, I, analysis["vocal_coverage"])
     if midi_path is not None:
         check_raw_midi(midi_path, I)
     elif mode == "full" and end is not None:
@@ -793,12 +897,44 @@ def validate_chart(chart: Chart, *, mode: str = "full", midi_path=None, song: di
         elif end is not None:
             I.warn("audio_tail", "audio length unknown (no mix.wav/beatgrid); tail not checked")
         check_song_id(song or {}, library, I)
+        check_vocal_gender(song or {}, chart, I)
     m = fun_metrics(chart, tm, I, analysis, norms if norms is not None else load_norms(), emit=(mode == "full")) \
         if metrics else {}
+    if vcov is not None and isinstance(m.get("vocals"), dict):
+        m["vocals"]["coverage"] = vcov
+    for name, r in presence.items():
+        if isinstance(m.get(name), dict):
+            m[name]["presence"] = r
+    for name, r in five_m.items():
+        if isinstance(m.get(name), dict):
+            m[name].update(r)
     if end is not None:
         m["song"] = {"end_sec": round(tm.tick_to_sec(end), 3), "bars": tm.bar_of(max(0, end - 1)),
                      "sections": len(chart.sections)}
-    return {"ok": not I.errors, "errors": I.errors, "warnings": I.warnings, "metrics": m, "summary": I.summary()}
+    return {"ok": not I.errors, "errors": I.errors, "warnings": I.warnings, "info": I.infos, "metrics": m,
+            "summary": I.summary()}
+
+
+def check_vocal_gender(song: dict, chart: Chart, I: Issues) -> None:
+    """The singer model's gender should be stated by the user (`rb3f new --vocal-gender`,
+    queue `vocal_gender`): `rb3f vocals` guesses it from the lead's median pitch when unset, and
+    that guess has been wrong (male leads built as female). Warns when the value in use is the
+    guess, so a human checks it."""
+    if not song or not isinstance(chart.parts.get("vocals"), VocalPart) or not chart.parts["vocals"].notes:
+        return
+    g, sug, src = song.get("vocal_gender"), song.get("vocal_gender_suggested"), song.get("vocal_gender_source")
+    if src == "user" and g in ("male", "female"):
+        if sug and sug != g:
+            I.info("vocal_gender_stated", f"vocal_gender '{g}' as stated; the pitch-based guess was '{sug}'")
+        return
+    if g in ("male", "female"):
+        how = "the pitch-based guess of `rb3f vocals`" if (not sug or sug == g) else "set by hand in song.json"
+        I.warn("vocal_gender_guessed", f"vocal_gender '{g}' is {how}, not stated by the user: check it, then state "
+               "it (song.json vocal_gender + vocal_gender_source \"user\"; for a new song `rb3f new "
+               "--vocal-gender`, or vocal_gender in the queue)")
+    else:
+        I.warn("vocal_gender_guessed", "vocal_gender is not set" + (f" (pitch suggests '{sug}')" if sug else "")
+               + "; the build leaves the game's default singer")
 
 
 def check_song_id(song: dict, library, I: Issues) -> None:
@@ -984,6 +1120,8 @@ def _print_report(rep: dict, limit: int = 30) -> None:
     wc = Counter(it["rule"] for it in rep["warnings"])
     if wc:
         print("  warnings: " + ", ".join(f"{r} x{n}" for r, n in wc.most_common()))
+    for it in rep.get("info", [])[:limit]:
+        print(f"  info  {it['rule']:22s} {it.get('part') or '-':7s} {it.get('at') or '-':>9s}  {it['msg']}")
 
 
 def _cmd(args) -> int:

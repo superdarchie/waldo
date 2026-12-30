@@ -44,8 +44,30 @@ MIN_GEM_SEC = 3.0            # Magma rejects < 2.5 s; < 3 s is a warning (refere
 REG_MATCH = 0.7              # bar F1 vs the section groove to be replaced by the groove
 REG_NOISY = 0.35             # mid-phrase bars above this are treated as detector noise
 REG_SURE = 0.8               # bars this close to the groove are always the groove (even with toms)
-TWO_BAR_GAIN = 0.06          # 2-bar groove must beat the 1-bar one by this mean F1
+TWO_BAR_GAIN = 0.01          # 2-bar groove must beat the 1-bar one by this mean F1 (was 0.06: lost
+                             # evil_woman's crash-bar / groove-bar kick figure; 2-bar riffs are the norm)
 GROUP_FIT_SLACK = 0.06       # a group-wide groove may fit this much worse than per-section ones
+# timekeeping pulse from the hh / ride piece stems (docs/DRUMS_QA_NOTES.md section 5)
+PULSE_CONTRAST = 1.4         # median attack on the pulse slots vs the slots in between
+PULSE_COVERAGE = 0.6         # share of the section's pulse slots that carry an attack
+PULSE_BAR_MIN = 0.5          # a bar is stamped when this share of its own pulse slots has an attack
+PULSE_BAR_STRONG = 0.75      # ... or, in a section without a section-wide pulse, this share
+PULSE_LEVEL_DB = 25.0        # cymbal stem (p90 RMS) at most this far under the kick/snare stems
+PULSE_ATTACK_REL = 0.08      # an attack is >= this share of the stem's loud attacks ...
+PULSE_ATTACK_OVER = 1.5      # ... and this much above the section's in-between median
+PULSE_OVER_DRUMS = 0.25      # median cymbal / (kick|snare|tom) attack ratio on the pulse slots
+PULSE_KIT_MIN_DB = -70.0     # sections where the kick and snare stems are this quiet have no kit
+SWING_RATIO = 0.57           # median off-beat position (fraction of the beat) that counts as swung
+SWING_MIN_HITS = 8
+CRASH_STEM_REL = 0.35        # a crash charted from the crash stem: attack >= this share of its loud attacks
+CRASH_STEM_OVER = 1.5        # ... this much above the ride/hh attack, and above the crash 8ths around it
+CRASH_OVER_DRUMS = 0.1       # ... and not snare/kick bleed: >= this share of the drum attack there
+# pulse candidates: (name, pulse fractions of the beat, in-between fractions, stamped fractions)
+PULSE_KINDS = {
+    "8": ((0.5,), (0.25, 0.75), (0.0, 0.5)),
+    "8s": ((2 / 3,), (1 / 3, 0.5), (0.0, 2 / 3)),
+    "16": ((0.25, 0.75), (0.125, 0.375, 0.625, 0.875), (0.0, 0.25, 0.5, 0.75)),
+}
 
 
 # ============================================================================ small helpers
@@ -156,8 +178,53 @@ def choose_grid(tm: TempoMap, bar: int, ticks: list[float]) -> int:
     return 3 if errs[3] < 0.6 * errs[4] and off8 >= 2 else 4
 
 
-def quantise_hits(hits: list[dict], tm: TempoMap, end_tick: int) -> tuple[dict, dict]:
-    """-> ({bar: {offset: {cls: vel}}}, {bar: per_beat})."""
+def swing_by_section(hits: list[dict], tm: TempoMap, secs: list[dict]) -> dict[int, float]:
+    """{section bar0: median off-beat position} from the hits themselves.
+
+    Off-beat hits are those between 0.40 and 0.75 of the beat (the straight 8th sits at
+    0.50, the triplet 8th at 0.67; 16th 'a's at 0.75 and later are left out). Sections with
+    fewer than SWING_MIN_HITS such hits take the song-wide value."""
+    import statistics as st
+
+    fr_by_bar: dict[int, list[float]] = defaultdict(list)
+    for h in hits:
+        if float(h.get("vel", 0.5)) < VEL_FLOOR.get(h["cls"], 0.1):
+            continue
+        t = tm.sec_to_tick_float(float(h["t"]))
+        if t < 0:
+            continue
+        bar = tm.bar_of(int(t))
+        frac = (t - tm.beat_start(int(t))) / tm.beat_len_at(int(t))
+        if 0.40 <= frac < 0.82:
+            fr_by_bar[bar].append(frac)
+
+    def ratio(fs):
+        # the swung 8th (0.58-0.70) must clearly outnumber both the straight 8th (0.42-0.56)
+        # and the 16th 'a' (0.70-0.82): a syncopated straight-16th groove (smells_like_teen_
+        # spirit) has its early-played 'a's around 0.70
+        trip = [f for f in fs if 0.56 <= f < 0.705]
+        half = [f for f in fs if 0.42 <= f < 0.56]
+        quart = [f for f in fs if 0.705 <= f < 0.82]
+        if len(trip) >= SWING_MIN_HITS and len(trip) >= 1.5 * max(len(half), len(quart)):
+            return st.median(trip)
+        if len(half) + len(trip) + len(quart) < SWING_MIN_HITS:
+            return None
+        return st.median(half) if half else 0.5
+
+    allf = [f for v in fr_by_bar.values() for f in v]
+    song = ratio(allf) or 0.5
+    out = {}
+    for s in secs:
+        fs = [f for b in range(s["bar0"], s["bar1"]) for f in fr_by_bar.get(b, [])]
+        r = ratio(fs)
+        out[s["bar0"]] = round(r if r is not None else song, 3)
+    out["song"] = round(song, 3)
+    return out
+
+
+def quantise_hits(hits: list[dict], tm: TempoMap, end_tick: int, forced_grid: dict | None = None) -> tuple[dict, dict]:
+    """-> ({bar: {offset: {cls: vel}}}, {bar: per_beat}). `forced_grid` {bar: per_beat}
+    overrides the per-bar choice (swung sections: 3)."""
     starts, infos = _bar_index(tm, end_tick)
     by_bar: dict[int, list[tuple[float, str, float]]] = defaultdict(list)
     for h in hits:
@@ -172,7 +239,7 @@ def quantise_hits(hits: list[dict], tm: TempoMap, end_tick: int) -> tuple[dict, 
         by_bar[infos[i][0]].append((t, cls, v))
     grid, out = {}, {}
     for bar, lst in by_bar.items():
-        pb = choose_grid(tm, bar, [x[0] for x in lst])
+        pb = (forced_grid or {}).get(bar) or choose_grid(tm, bar, [x[0] for x in lst])
         grid[bar] = pb
         start = tm.bar_start_tick(bar)
         end = tm.bar_end_tick(bar)
@@ -317,6 +384,222 @@ def _tom_split_from_audio(slug: str, hits: list[dict], tm: TempoMap) -> dict:
         return {}
 
 
+# ============================================================================ piece-stem evidence
+def _slot_ticks(tm: TempoMap, bar: int, fracs) -> list[int]:
+    """Bar offsets of the given beat fractions in every beat of `bar` (same rounding as snap)."""
+    start = tm.bar_start_tick(bar)
+    out = []
+    for b0, b1 in tm.beat_spans_in_bar(bar):
+        for f in fracs:
+            out.append(b0 + int(round(f * (b1 - b0))) - start)
+    return out
+
+
+def _kit_bars(raw_lanes: dict, bars) -> list[int]:
+    return [b for b in bars if any(("K" in d or "R" in d) for d in raw_lanes.get(b, {}).values())]
+
+
+def pulse_plan(ev, tm: TempoMap, secs: list[dict], raw_lanes: dict, swing: dict,
+               offsets: dict | None = None) -> dict[int, dict]:
+    """Per section (bar0): the timekeeping pulse the hh/ride stems carry, or a reason why not.
+
+    A pulse is accepted when, over the section's kit bars, (a) the cymbal stem is loud
+    enough to be a played instrument (p90 RMS within PULSE_LEVEL_DB of the kick/snare
+    stems: bleed into a silent stem sits 30+ dB under), (b) its attacks on the pulse slots
+    are PULSE_CONTRAST times the attacks on the slots in between, and (c) PULSE_COVERAGE of
+    the pulse slots carry an attack. Lane: Y from the hi-hat stem, B from the ride stem."""
+    out: dict[int, dict] = {}
+    if ev is None or not ev.ok:
+        return out
+    offsets = offsets or {}
+    for s in secs:
+        bars = list(range(s["bar0"], s["bar1"]))
+        kb = _kit_bars(raw_lanes, bars)
+        info: dict = {"pulse": None, "kit_bars": len(kb)}
+        out[s["bar0"]] = info
+        if len(kb) < 2:
+            info["why"] = "no kit bars"
+            continue
+        t0 = tm.tick_to_sec(tm.bar_start_tick(s["bar0"]))
+        t1 = tm.tick_to_sec(tm.bar_start_tick(s["bar1"]))
+        kit_db = max(ev.level_db("kick", t0, t1), ev.level_db("snare", t0, t1))
+        if kit_db < PULSE_KIT_MIN_DB:
+            info["why"] = "kit stems silent"
+            continue
+        swung = swing.get(s["bar0"], 0.5) >= SWING_RATIO
+        kinds = ["8s"] if swung else ["8", "16"]
+        for stem, lane in (("hh", "Y"), ("ride", "B")):
+            if not ev.has(stem):
+                continue
+            lvl = ev.level_db(stem, t0, t1)
+            info[f"{stem}_db_under_kit"] = round(kit_db - lvl, 1)
+            if lvl < kit_db - PULSE_LEVEL_DB:
+                continue
+            scale = ev.scale.get(stem, 0.0) or 1.0
+            for kind in kinds:
+                pf, bf, _sf = PULSE_KINDS[kind]
+                P, Bt, per_bar, bleed, bar_bt = [], [], {}, [], {}
+                for b in kb:
+                    st0 = tm.bar_start_tick(b)
+                    lag = offsets.get(b, 0.0)
+                    pv = []
+                    for o in _slot_ticks(tm, b, pf):
+                        t = tm.tick_to_sec(st0 + o) + lag
+                        v = ev.at(stem, t, 0.025, 0.025)
+                        pv.append(v)
+                        dr = max(ev.at(n, t, 0.025, 0.025) for n in ("kick", "snare", "toms"))
+                        bleed.append(v / dr if dr > 0 else 99.0)
+                    bv = [ev.at(stem, tm.tick_to_sec(st0 + o) + lag, 0.025, 0.025) for o in _slot_ticks(tm, b, bf)]
+                    P += pv
+                    Bt += bv
+                    per_bar[b] = pv
+                    bar_bt[b] = bv
+                if not P:
+                    continue
+                mp, mb = _median(P), _median(Bt)
+                thr = max(PULSE_ATTACK_REL * scale, PULSE_ATTACK_OVER * mb)
+                cov = sum(1 for v in P if v >= thr) / len(P)
+                contrast = mp / max(mb, 1e-3 * scale)
+                own = _median(bleed)
+                cand = {"kind": kind, "stem": stem, "lane": lane, "contrast": round(contrast, 2),
+                        "coverage": round(cov, 2), "over_drums": round(min(own, 99.0), 2), "thr": thr,
+                        "bars": [b for b, pv in per_bar.items() if pv and
+                                 sum(1 for v in pv if v >= thr) / len(pv) >= PULSE_BAR_MIN]}
+                info.setdefault("tried", []).append({k: v for k, v in cand.items() if k not in ("bars", "thr")})
+                # (d) the attacks are the cymbal's own, not drum bleed: on the pulse slots the
+                # cymbal stem is not dwarfed by a kick/snare/tom attack (uprising: 0.04)
+                if own < PULSE_OVER_DRUMS:
+                    continue
+                if contrast < PULSE_CONTRAST or cov < PULSE_COVERAGE:
+                    # a section that mixes groove bars with stops/stabs: the bars that on
+                    # their own carry the pulse clearly may still get it (see below)
+                    strong = [b for b, pv in per_bar.items() if pv and kind != "16"
+                              and sum(1 for v in pv if v >= thr) / len(pv) >= PULSE_BAR_STRONG
+                              and _median(pv) >= PULSE_CONTRAST * max(_median(bar_bt[b]), 1e-3 * scale)]
+                    if strong:
+                        info.setdefault("_bars_only", []).append({**cand, "bars": strong, "score": 0.0})
+                    continue
+                cand["score"] = cov * mp
+                info.setdefault("_ok", []).append(cand)
+        if not info.get("_ok"):
+            info["why"] = "no steady pulse in the cymbal stems"
+    # one timekeeping cymbal per song unless a section only has the other: the hh and ride
+    # stems bleed into each other, so a section-by-section best score flips lanes on noise
+    votes: Counter = Counter()
+    for info in out.values():
+        ok8 = [c for c in info.get("_ok", []) if c["kind"] != "16"]
+        if ok8:
+            top = max(ok8, key=lambda c: c["score"])
+            votes[top["lane"]] += len(top["bars"])
+    pref = votes.most_common(1)[0][0] if votes else None
+    for info in out.values():
+        ok = info.pop("_ok", [])
+        bars_only = info.pop("_bars_only", [])
+        base = [c for c in ok if c["kind"] != "16"]
+        if not base:
+            if ok:
+                info["why"] = "16ths without an 8th pulse"
+            single = [c for c in bars_only if c["lane"] == pref]
+            if single and pref:
+                c = max(single, key=lambda c: len(c["bars"]))
+                info["pulse"] = {k: v for k, v in c.items() if k not in ("score", "thr")}
+                info["pulse"]["bars_only"] = True
+                info["why"] = "section-wide pulse unclear; stamped only in bars that carry it clearly"
+            continue
+        pick = [c for c in base if c["lane"] == pref] or base
+        best = max(pick, key=lambda c: c["score"])
+        up = [c for c in ok if c["kind"] == "16" and c["stem"] == best["stem"]]
+        if up:
+            best = up[0]          # 16ths only on top of an accepted 8th pulse of the same stem
+        info["pulse"] = {k: v for k, v in best.items() if k not in ("score", "thr")}
+        info["preferred_lane"] = pref
+    return out
+
+
+def _median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else 0.0
+
+
+def stamp_pulse(pats: dict[int, dict], plan: dict[int, dict], tm: TempoMap, secs: list[dict]) -> dict:
+    """Write the accepted pulse into the bars of each section (in place). The detector's own
+    Y/B hits in a stamped bar are replaced; slots holding a tom or crash keep them."""
+    stamped, sections = 0, 0
+    for s in secs:
+        p = (plan.get(s["bar0"]) or {}).get("pulse")
+        if not p:
+            continue
+        sections += 1
+        lane = p["lane"]
+        sf = PULSE_KINDS[p["kind"]][2]
+        for b in p["bars"]:
+            pat = pats.get(b)
+            if not pat:
+                continue
+            slots = _slot_ticks(tm, b, sf)
+            tom_offs = {o for (o, ln) in pat if ln in "ybg"}
+            # the hand on the toms in a fill half: no timekeeping there
+            half = (tm.bar_end_tick(b) - tm.bar_start_tick(b)) // 2
+            toms_first = sum(1 for o in tom_offs if o < half)
+            toms_second = sum(1 for o in tom_offs if o >= half)
+            new = {k: v for k, v in pat.items() if k[1] not in "YB"}
+            for o in slots:
+                if o in tom_offs or (toms_first >= 2 and o < half) or (toms_second >= 2 and o >= half):
+                    continue
+                v = max((pat.get((o, c), 0.0) for c in "YB"), default=0.0)
+                new[(o, lane)] = max(0.5, v)
+            pats[b] = new
+            stamped += 1
+    return {"sections": sections, "bars": stamped}
+
+
+def crashes_from_stem(pats: dict[int, dict], ev, tm: TempoMap, bars, grid: dict, offsets: dict | None = None) -> int:
+    """Crash gems where the crash stem has its own attack (8th or triplet slots): clearly
+    above the ride/hh attack there and above the crash attack on the neighbouring slots (a
+    ringing crash re-triggers weakly). Detected G without such an attack is removed."""
+    if ev is None or not ev.has("crash"):
+        return 0
+    scale = ev.scale.get("crash", 0.0) or 1.0
+    n = 0
+    for b in bars:
+        pat = pats.get(b)
+        if pat is None:
+            continue
+        st0 = tm.bar_start_tick(b)
+        lag = (offsets or {}).get(b, 0.0)
+        fr = (0.0, 2 / 3) if grid.get(b) == 3 else (0.0, 0.5)
+        offs = sorted(set(_slot_ticks(tm, b, fr)))
+        val = {o: ev.at("crash", tm.tick_to_sec(st0 + o) + lag, 0.03, 0.03) for o in offs}
+
+        def own_attack(o):
+            t = tm.tick_to_sec(st0 + o) + lag
+            c = ev.at("crash", t, 0.03, 0.03)
+            other = max(ev.at("ride", t, 0.03, 0.03), ev.at("hh", t, 0.03, 0.03))
+            drums = max(ev.at(n, t, 0.03, 0.03) for n in ("kick", "snare", "toms"))
+            return c >= CRASH_STEM_REL * scale and c >= CRASH_STEM_OVER * other and c >= CRASH_OVER_DRUMS * drums
+
+        keep = set()
+        for i, o in enumerate(offs):
+            c = val[o]
+            if c < CRASH_STEM_REL * scale:
+                continue
+            # a new crash also has to stand out from the crash slot before it (a crash
+            # played as a ride, or a re-triggered ring, is left to the detector)
+            prev = val[offs[i - 1]] if i else ev.at("crash", tm.tick_to_sec(st0 - tm.beat_len_at(st0) // 2) + lag,
+                                                    0.03, 0.03)
+            if c >= CRASH_STEM_OVER * prev and own_attack(o):
+                keep.add(o)
+        for k in [k for k in pat if k[1] == "G" and k[0] not in keep]:
+            # a detected crash stays only with its own crash-stem attack
+            if not own_attack(k[0]) and not any(abs(k[0] - o) <= 40 for o in keep):
+                del pat[k]
+        for o in keep:
+            if (o, "G") not in pat:
+                pat[(o, "G")] = 0.7
+                n += 1
+    return n
+
+
 # ============================================================================ grooves
 def f1(a: set, b: set) -> float:
     if not a and not b:
@@ -324,8 +607,9 @@ def f1(a: set, b: set) -> float:
     return 2 * len(a & b) / (len(a) + len(b))
 
 
-def consensus(patterns: list[dict]) -> dict:
-    """Majority (off, lane) items over bars; vel = median."""
+def consensus(patterns: list[dict], strict: bool = False) -> dict:
+    """Majority (off, lane) items over bars; vel = median. `strict`: more than half the bars
+    (two bars: both), otherwise at least half (two bars: either, i.e. their union)."""
     cnt, vels = Counter(), defaultdict(list)
     for p in patterns:
         for k, v in p.items():
@@ -334,7 +618,7 @@ def consensus(patterns: list[dict]) -> dict:
     n = len(patterns)
     out = {}
     for k, c in cnt.items():
-        if c * 2 >= n and c >= 1:
+        if (c * 2 > n or n == 1 if strict else c * 2 >= n) and c >= 1:
             vs = sorted(vels[k])
             out[k] = vs[len(vs) // 2]
     return out
@@ -351,13 +635,22 @@ def _unflatten(p: dict) -> dict[int, dict[str, float]]:
     return out
 
 
+REG_STEM = {"strict": True, "two_bar_gain": TWO_BAR_GAIN, "min_per_phase": 3, "protect_figures": True}
+# hand percussion / kit songs without piece stems keep the earlier settings (their charts
+# were arranged from them; we_know_the_way regressed with the stricter ones)
+REG_LEGACY = {"strict": False, "two_bar_gain": 0.06, "min_per_phase": 2, "protect_figures": False}
+
+
 def regularise_section(bars, pats: dict[int, dict], bar_len: dict[int, int],
-                       section_last: int | None = None) -> tuple[dict[int, dict], dict]:
+                       section_last: int | None = None, params: dict | None = None) -> tuple[dict[int, dict], dict]:
     """Replace bars matching the dominant 1- or 2-bar groove by it. Returns (new pats, info).
 
     `bars`: bar numbers of one section, or `(bar, index_in_section, is_last)` items of all
     sections of one group (so repeats of the same material get the same groove).
+    `params`: REG_STEM (kit songs with piece-stem evidence, default) or REG_LEGACY.
     """
+    prm = params or REG_STEM
+    strict = prm["strict"]
     info = {"unit": 0, "fit": None, "regular": [], "half": [], "kept": [], "noisy": []}
     if bars and not isinstance(bars[0], tuple):
         b0 = bars[0]
@@ -373,19 +666,30 @@ def regularise_section(bars, pats: dict[int, dict], bar_len: dict[int, int],
     L = Counter(bar_len[b] for b in active).most_common(1)[0][0]
     use = [b for b in active if bar_len[b] == L]
     keys = {b: set(pats[b]) for b in use}
-    c1 = consensus([pats[b] for b in use])
+    c1 = consensus([pats[b] for b in use], strict)
     fit1 = sum(f1(keys[b], set(c1)) for b in use) / len(use)
     c2 = None
     fit2 = -1.0
     if len(use) >= 4:
         ev = [b for b in use if rel[b] % 2 == 0]
         od = [b for b in use if rel[b] % 2 == 1]
-        if len(ev) >= 2 and len(od) >= 2:
-            c2 = (consensus([pats[b] for b in ev]), consensus([pats[b] for b in od]))
+        if len(ev) >= prm["min_per_phase"] and len(od) >= prm["min_per_phase"]:
+            c2 = (consensus([pats[b] for b in ev], strict), consensus([pats[b] for b in od], strict))
             fit2 = sum(f1(keys[b], set(c2[rel[b] % 2])) for b in use) / len(use)
-    two = c2 is not None and fit2 >= fit1 + TWO_BAR_GAIN
+    two = c2 is not None and fit2 >= fit1 + prm["two_bar_gain"]
     info["unit"] = 2 if two else 1
     info["fit"] = round(fit2 if two else fit1, 3)
+    info["groove"] = c1
+    if two:
+        # a 2-bar figure whose one bar is a fill (groove bar, fill bar, ...): the bars of that
+        # phase are fills even though they match their own consensus
+        for ph in (0, 1):
+            # toms required: a 2-bar snare figure is a groove; a tom bar every other bar
+            # (evil_woman's outro) is a fill
+            if fill_deviation(c2[ph], c2[1 - ph], toms_only=True) and not fill_deviation(c2[1 - ph], c2[ph]):
+                info["fill_phase"] = ph
+                info["groove"] = c2[1 - ph]
+        info["phase"] = {b: rel[b] % 2 for b in use}
     out = {}
     for b in active:
         if b not in keys:
@@ -400,7 +704,10 @@ def regularise_section(bars, pats: dict[int, dict], bar_len: dict[int, int],
         s = f1(keys[b], set(g))
         phrase_end = lastf[b] or (rel[b] % 4 == 3)
         toms = _has_toms(pats[b]) and not _has_toms(g)
-        if s >= REG_SURE or (not toms and (s >= REG_MATCH or (s >= REG_NOISY and not phrase_end))):
+        # a bar that adds its own tom or snare figure to the groove is played, not noise
+        # (uprising: a descending-tom fill over a floor-tom groove scores F1 0.8 against it)
+        deviates = prm["protect_figures"] and fill_deviation(pats[b], g)
+        if not deviates and (s >= REG_SURE or (not toms and (s >= REG_MATCH or (s >= REG_NOISY and not phrase_end)))):
             out[b] = dict(g)
             info["regular" if s >= REG_MATCH else "noisy"].append(b)
             continue
@@ -423,10 +730,40 @@ def _has_toms(p: dict) -> bool:
 
 
 def is_fill_pattern(p: dict, groove: dict | None) -> bool:
+    """A bar kept as played is a fill when it plays its own tom or snare figure.
+
+    With a groove: >= 2 tom items or >= 3 snare items that the groove does not have (a
+    tom groove such as a floor-tom shuffle is not a fill by itself). Without one: >= 2 toms
+    or 3 snares more than the (empty) groove."""
+    if groove:
+        return fill_deviation(p, groove)
+    toms = sum(1 for (_o, ln) in p if ln in "ybg")
+    snares = sum(1 for (_o, ln) in p if ln == "R")
+    return toms >= 2 or snares >= 3
+
+
+def _is_fill_legacy(p: dict, groove: dict | None) -> bool:
+    """The earlier absolute rule (percussion / no piece stems): >= 2 toms or 3 more snares."""
     toms = sum(1 for (_o, ln) in p if ln in "ybg")
     snares = sum(1 for (_o, ln) in p if ln == "R")
     gsn = sum(1 for (_o, ln) in (groove or {}) if ln == "R")
     return toms >= 2 or snares >= gsn + 3
+
+
+def fill_deviation(p: dict, groove: dict | None, from_off: int = 0, toms_only: bool = False) -> bool:
+    """>= 2 tom items or >= 3 snare items (at or after `from_off`) not in the groove."""
+    if not groove:
+        return False
+    g = set(groove)
+    g_offs = {o for (o, ln) in g if ln in "KR"}
+    new = [(o, ln) for (o, ln) in p if o >= from_off and (o, ln) not in g]
+    # a tom on a slot where the groove already has its kick/snare counts half: a low tom
+    # that comes with the kick is more often bleed than a fill
+    toms = sum(0.5 if o in g_offs else 1.0 for o, ln in new if ln in "ybg")
+    snares = sum(1 for _o, ln in new if ln == "R")
+    if toms_only:
+        return toms >= 3 or (toms >= 2 and snares >= 2)
+    return toms >= 2 or snares >= 3
 
 
 # ============================================================================ playability
@@ -460,9 +797,14 @@ def resolve_crossovers(gems: dict[int, str], tm: TempoMap) -> int:
 
 # ============================================================================ main
 def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=None, sections_json=None,
-                 beatgrid=None) -> dict:
-    """Drums Expert for a song. Analysis dicts may be passed directly (tests)."""
+                 beatgrid=None, stem_onsets=None, song_dir=None) -> dict:
+    """Drums Expert for a song. Analysis dicts may be passed directly (tests).
+
+    `stem_onsets` (rb3f.audio.drums.stem_onsets output) or `song_dir` (whose
+    `stems/extra/drum_*.wav` are measured) supply the piece-stem evidence for kit songs;
+    by default it comes from drums.json or the song folder of `slug`."""
     from rb3f import config
+    from rb3f.audio import drums as audio_drums
 
     ad = Path(analysis_dir) if analysis_dir else config.song_dir(slug) / "analysis"
     dj = drums_json if drums_json is not None else load_json(ad / "drums.json", {})
@@ -473,13 +815,45 @@ def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=N
     report = {"kit": dj.get("kit", "kit"), "hits_in": len(hits)}
     if not hits:
         return {"X": [], "report": {**report, "error": "no drum hits"}}
+    percussion = dj.get("kit") == "percussion" or any(h["cls"].startswith("perc_") for h in hits[:200])
+
+    # ---- piece-stem evidence (kit songs): refined hits + attack lookup
+    ev = None
+    if not percussion:
+        if stem_onsets is not None:
+            dj2 = {k: v for k, v in dj.items() if k not in ("stem_onsets", "refine")}
+            so = stem_onsets
+            new, rinfo = audio_drums.refine_kit_hits(hits, so) if so else (hits, {})
+        else:
+            sd = song_dir if song_dir is not None else (config.song_dir(slug) if slug else None)
+            so, new, rinfo = audio_drums.evidence_for_song(sd, dj)
+        if so:
+            ev = audio_drums.StemEvidence(so)
+            hits = sorted(new, key=lambda h: h["t"])
+            report["refine"] = rinfo
+    report["stem_evidence"] = bool(ev and ev.ok)
+
     last_sec = max(h["t"] for h in hits) + 2.0
     end_tick = tm.bar_start_tick(tm.bar_of(tm.sec_to_tick(last_sec)) + 2)
-    qbars, grid = quantise_hits(hits, tm, end_tick)
+    secs = section_bars(sj.get("sections", []) if isinstance(sj, dict) else sj, tm)
+
+    # ---- swing, measured per section from the hits (off-beats at 0.60-0.67 -> triplet slot)
+    forced: dict[int, int] = {}
+    if not percussion:
+        swing = swing_by_section(hits, tm, secs)
+        for s in secs:
+            if swing.get(s["bar0"], 0.5) >= SWING_RATIO:
+                for b in range(s["bar0"], s["bar1"]):
+                    forced[b] = 3
+        report["swing"] = {"song": swing.get("song"),
+                           "swung_sections": [s["bar0"] for s in secs if swing.get(s["bar0"], 0.5) >= SWING_RATIO],
+                           "by_section": {str(s["bar0"]): swing.get(s["bar0"]) for s in secs}}
+    else:
+        swing = {}
+    qbars, grid = quantise_hits(hits, tm, end_tick, forced)
     report["triplet_bars"] = sorted(b for b, g in grid.items() if g == 3)
 
     # ---- class -> lane
-    percussion = dj.get("kit") == "percussion" or any(h["cls"].startswith("perc_") for h in hits[:200])
     plan = None
     if percussion:
         plan = percussion_plan(qbars, tm, _tom_split_from_audio(slug, hits, tm) if slug else {})
@@ -497,8 +871,27 @@ def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=N
         raw_lanes[bar] = lane_slots
         pats[bar] = _flatten(lane_slots)
 
+    # ---- crashes from the crash stem, timekeeping pulse from the hh/ride stems
+    crash_bars: dict[int, dict] = {}
+    if ev is not None:
+        # (centring the lookups on a per-bar grid lag measured from the kick/snare attacks was
+        # tried and lost on evil_woman / smells_like_teen_spirit: the +-25-35 ms windows suffice)
+        report["stem_crashes_added"] = crashes_from_stem(pats, ev, tm, sorted(pats), grid)
+        pplan = pulse_plan(ev, tm, secs, raw_lanes, swing)
+        report["pulse"] = {str(b): ({"lane": i["pulse"]["lane"], "kind": i["pulse"]["kind"],
+                                     "contrast": i["pulse"]["contrast"], "coverage": i["pulse"]["coverage"],
+                                     "bars": len(i["pulse"]["bars"]), "kit_bars": i["kit_bars"]}
+                                    if i.get("pulse") else {"none": i.get("why"), "kit_bars": i["kit_bars"]})
+                           for b, i in pplan.items()}
+        report["pulse_stamped"] = stamp_pulse(pats, pplan, tm, secs)
+        # crashes follow the crash stem bar by bar: the groove consensus may use them to find
+        # a 2-bar figure (crash bar / groove bar), but each bar keeps its own crashes
+        for b, p in pats.items():
+            crash_bars[b] = {k: v for k, v in p.items() if k[1] == "G"}
+
     # ---- sections and regularisation
-    secs = section_bars(sj.get("sections", []) if isinstance(sj, dict) else sj, tm)
+    reg_params = REG_STEM if ev is not None else REG_LEGACY
+    report["regularise"] = "stem" if ev is not None else "legacy"
     bar_len = {b: tm.bar_end_tick(b) - tm.bar_start_tick(b) for b in pats}
     sec_info, fill_bars, variation_bars = [], [], []
     new_pats = dict(pats)
@@ -515,8 +908,9 @@ def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=N
         if len(members) < 2:
             continue
         items = [(b, b - m["bar0"], b == m["bar1"] - 1) for m in members for b in range(m["bar0"], m["bar1"])]
-        reg_g, info_g = regularise_section(items, pats, bar_len)
-        fits = [regularise_section(list(range(m["bar0"], m["bar1"])), pats, bar_len)[1]["fit"] for m in members]
+        reg_g, info_g = regularise_section(items, pats, bar_len, params=reg_params)
+        fits = [regularise_section(list(range(m["bar0"], m["bar1"])), pats, bar_len, params=reg_params)[1]["fit"]
+                for m in members]
         fits = [f for f in fits if f is not None]
         if info_g["fit"] is not None and fits and info_g["fit"] >= sum(fits) / len(fits) - GROUP_FIT_SLACK:
             for m in members:
@@ -529,25 +923,51 @@ def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=N
             info = {k: ([b for b in v if s["bar0"] <= b < s["bar1"]] if isinstance(v, list) else v)
                     for k, v in info_g.items()}
             info["group"] = gk
+            reg_bars = info_g["regular"]
         else:
-            reg, info = regularise_section(bars, pats, bar_len, bars[-1])
+            reg, info = regularise_section(bars, pats, bar_len, bars[-1], params=reg_params)
+            reg_bars = info["regular"]
         for b in bars:
             if b in reg:
                 new_pats[b] = reg[b]
         groove = None
         if info["unit"]:
-            groove = consensus([pats[b] for b in info["regular"]]) if info["regular"] else None
+            groove = info.get("groove") or (consensus([pats[b] for b in reg_bars], reg_params["strict"]) if reg_bars else None)
         for b in info["kept"] + info["half"]:
             p = new_pats.get(b, {})
-            if b in info["half"] or is_fill_pattern(p, groove):
-                fill_bars.append(b)
+            half = bar_len.get(b, 1920) // 2
+            if reg_params is REG_LEGACY:
+                is_fill = b in info["half"] or _is_fill_legacy(p, groove)
+            elif b in info["half"]:
+                is_fill = fill_deviation(p, groove, half) if groove else is_fill_pattern(
+                    {k: v for k, v in p.items() if k[0] >= half}, None)
             else:
-                variation_bars.append(b)
+                is_fill = is_fill_pattern(p, groove)
+            (fill_bars if is_fill else variation_bars).append(b)
+        if info.get("fill_phase") is not None and reg_params is not REG_LEGACY:
+            ph = info["fill_phase"]
+            fill_bars += [b for b in info["regular"] + info["noisy"]
+                          if s["bar0"] <= b < s["bar1"] and info["phase"].get(b) == ph]
         sec_info.append({"bar0": s["bar0"], "bars": len(bars), "label": s["label"], "unit": info["unit"],
                          "shared_groove": info.get("group"),
                          "fit": info["fit"], "regular": len(info["regular"]), "noisy": len(info["noisy"]),
                          "half": len(info["half"]), "kept": len(info["kept"])})
     report["sections"] = sec_info
+    # crashes back in, each bar its own (the crash replaces the timekeeping cymbal on its slot)
+    for b, cp in crash_bars.items():
+        if b not in new_pats:
+            continue
+        p = {k: v for k, v in new_pats[b].items() if k[1] != "G"}
+        pulse_lane = next((ln for (_o, ln) in p if ln in "YB"), None)
+        for (o, ln), v in new_pats[b].items():
+            # the groove's crash slot without a crash in this bar: the timekeeping cymbal
+            if ln == "G" and (o, "G") not in cp and pulse_lane and o in {oo for (oo, _l) in p}:
+                p[(o, pulse_lane)] = 0.5
+        for (o, _ln), v in cp.items():
+            p.pop((o, "Y"), None)
+            p.pop((o, "B"), None)
+            p[(o, "G")] = v
+        new_pats[b] = p
 
     # ---- assemble gems
     gems: dict[int, str] = {}
@@ -558,15 +978,19 @@ def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=N
             if ln:
                 gems[start + off] = ln
 
-    # ---- crash + kick on section downbeats (when the audio has an accent there)
+    # ---- crash + kick on section downbeats (when the audio has an accent there; with the
+    # piece stems: only where the crash stem has its own attack, which put a G there above)
     crashes = 0
     for s in secs:
         b = s["bar0"]
         t = tm.bar_start_tick(b)
         raw = raw_lanes.get(b, {})
         acc = raw.get(0, {})
-        near = [v for off, d in raw.items() if off <= 60 for v in d.values()]
-        supported = bool(acc) and (("G" in acc) or ("K" in acc) or max(near or [0]) >= 0.5)
+        if ev is not None:
+            supported = "G" in gems.get(t, "") and bool(acc)
+        else:
+            near = [v for off, d in raw.items() if off <= 60 for v in d.values()]
+            supported = bool(acc) and (("G" in acc) or ("K" in acc) or max(near or [0]) >= 0.5)
         if supported and tm.tick_to_sec(t) >= MIN_GEM_SEC:
             cur = gems.get(t, "")
             keep = "R" if "R" in cur else ""

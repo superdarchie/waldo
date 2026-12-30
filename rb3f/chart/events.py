@@ -57,18 +57,71 @@ def section_name(base: str, idx: int, total: int, chunk: int | None = None) -> s
     return "prc_verse" if "prc_verse" in names else cands[-1]
 
 
+def neutral_names(groups: list) -> list[str]:
+    """Lettered practice names for neutral sections: same material (group) = same letter,
+    numbered per occurrence (`prc_a1`, `prc_b1`, `prc_a2`, ...). Used for `section` labels in
+    sections.json files that carry no `prc` name."""
+    names = _valid()
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    letter_of: dict = {}
+    seen: Counter = Counter()
+    out = []
+    for g in groups:
+        if g not in letter_of:
+            letter_of[g] = letters[min(len(letter_of), len(letters) - 1)]
+        lt = letter_of[g]
+        seen[lt] += 1
+        n = min(seen[lt], 9)
+        cand = f"prc_{lt}{n}"
+        out.append(cand if (not names or cand in names) else "prc_verse")
+    return out
+
+
 def make_sections(sections: list[dict], tm: TempoMap) -> list[list]:
-    """sections.json entries -> chart.json [[tick, "prc_..."]] (bar-aligned, valid names)."""
+    """sections.json entries -> chart.json [[tick, "prc_..."]] (bar-aligned, valid names).
+
+    Entries written by the current `audio/sections.py` carry `prc`, a practice name that is
+    already numbered, lettered for continuations and cut to Harmonix lengths: it is used as it
+    is (no re-numbering, no splitting). Older files without `prc` keep the label-based naming
+    below; their neutral `section` labels get lettered names (`prc_a1` ...)."""
     from rb3f.chart.drums import section_bars
 
     rows = section_bars(sections, tm)
     if not rows:
         return []
-    bases = [LABEL_BASE.get(str(r["label"]).lower(), "verse") for r in rows]
+    src = sections.get("sections", []) if isinstance(sections, dict) else sections
+    if src and isinstance(src[0], dict) and len(src) == len(rows) and any(s.get("prc") for s in src):
+        names = _valid()
+        neutral_iter = iter(neutral_names([s.get("group") for s in src
+                                           if str(s.get("label", "")).lower() == "section" and not s.get("prc")]))
+        out = []
+        for r, s in zip(rows, src):
+            nm = str(s.get("prc") or "").lower()
+            if not nm or (names and nm not in names):
+                lab = str(s.get("label", "")).lower()
+                nm = next(neutral_iter) if lab == "section" else section_name(LABEL_BASE.get(lab, "verse"), 1, 1)
+            out.append([tm.bar_start_tick(r["bar0"]), nm])
+        ded = []
+        for t, n in sorted(out, key=lambda x: x[0]):
+            if ded and ded[-1][0] == t:
+                continue
+            ded.append([int(t), n])
+        return ded
+    labels = [str(r["label"]).lower() for r in rows]
+    if "section" in labels:                 # neutral labels in a file without `prc` names
+        groups = [r.get("group") for r, lab in zip(rows, labels) if lab == "section"]
+        it = iter(neutral_names(groups))
+        neutral = {i: next(it) for i, lab in enumerate(labels) if lab == "section"}
+    else:
+        neutral = {}
+    bases = [LABEL_BASE.get(lab, "verse") for lab in labels]
     totals = Counter(bases)
     seen: Counter = Counter()
     out = []
-    for r, base in zip(rows, bases):
+    for i, (r, base) in enumerate(zip(rows, bases)):
+        if i in neutral:
+            out.append([tm.bar_start_tick(r["bar0"]), neutral[i]])
+            continue
         seen[base] += 1
         nbars = r["bar1"] - r["bar0"]
         if base in ("verse", "chorus") and nbars >= SPLIT_BARS:

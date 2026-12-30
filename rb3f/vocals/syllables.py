@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 
 from rb3f.vocals.common import CMUDICT
 
@@ -40,14 +41,29 @@ def cmudict() -> dict[str, int]:
     return out
 
 
-@functools.lru_cache(maxsize=1)
-def _pyphen():
+@functools.lru_cache(maxsize=16)
+def _pyphen(lang: str = "en_US"):
     try:
         import pyphen
 
-        return pyphen.Pyphen(lang="en_US", left=1, right=1)
+        if lang not in pyphen.LANGUAGES:
+            return None
+        return pyphen.Pyphen(lang=lang, left=1, right=1)
     except Exception:
         return None
+
+
+def is_english(lang: str | None) -> bool:
+    return not lang or lang.lower().startswith("en")
+
+
+def _fold(s: str) -> str:
+    """Same-length accent fold (é -> e) so vowel positions stay valid indices into the word."""
+    out = []
+    for c in s:
+        d = unicodedata.normalize("NFKD", c)[:1]
+        out.append(d if d and d.isascii() else c)
+    return "".join(out)
 
 
 def heuristic_count(w: str) -> int:
@@ -63,7 +79,11 @@ def heuristic_count(w: str) -> int:
     return max(1, n)
 
 
-def syllable_count(word: str) -> int:
+def syllable_count(word: str, lang: str | None = None) -> int:
+    if not is_english(lang):
+        # other languages: one syllable per vowel group (CMUdict / English silent-e rules would be
+        # wrong). Approximate, like the recognised text it is applied to.
+        return max(1, len(re.findall(r"[aeiouy]+", _fold(word).lower()))) if re.search(r"[A-Za-z]", _fold(word)) else 0
     key = re.sub(r"[^A-Za-z']", "", word).upper()
     if not key:
         return 0
@@ -79,7 +99,7 @@ def syllable_count(word: str) -> int:
 
 
 def _vowel_groups(s: str) -> list[tuple[int, int]]:
-    return [(m.start(), m.end()) for m in re.finditer(r"[aeiouy]+", s.lower())]
+    return [(m.start(), m.end()) for m in re.finditer(r"[aeiouy]+", _fold(s).lower())]
 
 
 def _split_by_rule(piece: str, k: int) -> list[str]:
@@ -109,19 +129,19 @@ def _split_by_rule(piece: str, k: int) -> list[str]:
 
 
 def _has_vowel(s: str) -> bool:
-    return bool(re.search(r"[aeiouyAEIOUY]", s))
+    return bool(re.search(r"[aeiouyAEIOUY]", _fold(s)))
 
 
-def split_word(word: str, count: int | None = None) -> list[str]:
+def split_word(word: str, count: int | None = None, lang: str | None = None) -> list[str]:
     """Spelling pieces of one word (no hyphen marks added). Literal hyphens are split points
     handled by the caller; here they stay inside the piece they follow."""
     if not word:
         return []
-    k = count if count is not None else syllable_count(word)
-    if k <= 1 or len(re.sub(r"[^A-Za-z]", "", word)) <= 2:
+    k = count if count is not None else syllable_count(word, lang)
+    if k <= 1 or len(re.sub(r"[^A-Za-z]", "", _fold(word))) <= 2:
         return [word]
     pieces = [word]
-    py = _pyphen()
+    py = _pyphen("en_US" if is_english(lang) else lang.split("_")[0].lower())
     if py is not None:
         pieces = [p for p in py.inserted(word, hyphen="\x00").split("\x00") if p]
     # merge pieces without a vowel into a neighbour ("rhythm" -> rhy thm)
@@ -156,12 +176,12 @@ def split_word(word: str, count: int | None = None) -> list[str]:
     return pieces
 
 
-def word_pieces(word: str) -> list[tuple[str, str]]:
+def word_pieces(word: str, lang: str | None = None) -> list[tuple[str, str]]:
     """[(piece, joiner)]: joiner is '-' (sung syllable join), '=' (literal hyphen) or '' (end)."""
     parts = [x for x in word.split("-") if x]
     out: list[tuple[str, str]] = []
     for pi, part in enumerate(parts):
-        sub = split_word(part)
+        sub = split_word(part, lang=lang)
         for si, s in enumerate(sub):
             last_sub = si == len(sub) - 1
             last_part = pi == len(parts) - 1

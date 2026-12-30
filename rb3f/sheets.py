@@ -44,8 +44,16 @@ PENDING = {"", "Queued", "Needs audio"}
 LIBRARY_HEADERS = ["Song Title", "Artist", "Album", "Year", "Shortname", "Song ID", "Guitar", "Bass",
                    "Drums", "Keys", "Vocals", "Diff Tiers (G/B/D/K/V)", "Origin", "Author", "Folder", "Added"]
 QUEUE_HEADERS = ["Song Title", "Artist", "Audio File (optional)", "Target Vocals", "Notes", "Status",
-                 "QA Summary", "Shortname", "Updated"]
+                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)"]
+# "Vocal Gender" is the last column so that `sheets setup` can add it to an existing queue tab
+# without moving the data of older rows (the header row is rewritten in place).
 TARGET_VOCALS = ["Auto", "1", "2", "3"]
+VOCAL_GENDERS = ["", "male", "female"]
+
+
+def _parse_gender(s) -> str | None:
+    v = _s(s).strip().lower()
+    return {"m": "male", "male": "male", "f": "female", "female": "female"}.get(v)
 
 _GREEN, _RED, _AMBER, _BLUE, _GREY = "#d9ead3", "#f4cccc", "#fce5cd", "#cfe2f3", "#efefef"
 
@@ -62,7 +70,7 @@ def queue_spec(name="Request Queue") -> TabSpec:
              ("Status", "Needs audio", _AMBER, None), ("Status", "Error", _RED, None),
              ("Status", "QA Failed", _RED, None), ("Status", "Queued", _GREY, None)]
     rules += [("Status", s, _BLUE, None) for s in ("Separating", "Analyzing", "Charting", "Building", "Deploying")]
-    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140],
+    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120],
                    dropdown_col="Status", dropdown_values=STATUSES, cf_rules=rules)
 
 
@@ -210,11 +218,16 @@ class SheetClient:
             ("title", "Song Title"), ("artist", "Artist"), ("audio_file", "Audio File"),
             ("target_vocals", "Target Vocals"), ("notes", "Notes"), ("status", "Status"),
             ("qa_summary", "QA Summary"), ("shortname", "Shortname"), ("updated", "Updated"))}
+        try:                                   # optional column (older queue tabs lack it)
+            idx["vocal_gender"] = self._col(headers, "Vocal Gender")
+        except SheetsError:
+            pass
         out = []
         for n, r in enumerate(table, start=2):
             rec = {k: (r[i].strip() if i < len(r) else "") for k, i in idx.items()}
             if not rec["title"]:
                 continue
+            rec.setdefault("vocal_gender", "")
             rec["row_id"] = n
             out.append(rec)
         return out
@@ -234,11 +247,13 @@ class SheetClient:
             ups.append((row_id, self._col(headers, "Shortname") + 1, shortname))
         self.backend.update_cells(self.q_spec.name, ups)
 
-    def add_request(self, title: str, artist: str, audio_file: str = "", target_vocals: str = "Auto") -> int:
+    def add_request(self, title: str, artist: str, audio_file: str = "", target_vocals: str = "Auto",
+                    vocal_gender: str = "") -> int:
         rows = self.backend.read_all(self.q_spec.name)
         n = len(rows) + 1
         row = {"Song Title": title, "Artist": artist, "Audio File (optional)": audio_file,
-               "Target Vocals": target_vocals, "Status": "Queued", "Updated": _now()}
+               "Target Vocals": target_vocals, "Status": "Queued", "Updated": _now(),
+               "Vocal Gender (optional)": _parse_gender(vocal_gender) or ""}
         self.backend.write_rows(self.q_spec.name, n, [[row.get(h, "") for h in self.q_spec.headers]])
         return n
 
@@ -610,7 +625,8 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
             client.set_status(_rid, status, qa_summary=note or None)
 
         req = {"row_id": rid, "title": row["title"], "artist": row["artist"], "audio_path": str(m.path),
-               "target_vocals": _parse_vocals(row["target_vocals"]), "notes": row["notes"], "progress": progress}
+               "target_vocals": _parse_vocals(row["target_vocals"]), "notes": row["notes"], "progress": progress,
+               "vocal_gender": _parse_gender(row.get("vocal_gender"))}
         try:
             res = process_request(req)
         except RunnerUnavailable as e:
@@ -673,7 +689,8 @@ def _cmd_queue(args):
 def _cmd_add(args):
     c = _client(args)
     c.ensure_layout()
-    print("[sheets] added row", c.add_request(args.title, args.artist, args.audio or "", args.vocals))
+    print("[sheets] added row", c.add_request(args.title, args.artist, args.audio or "", args.vocals,
+                                              args.vocal_gender or ""))
 
 
 def _cmd_poll(args):
@@ -710,6 +727,8 @@ def register(subparsers) -> None:
             sp.add_argument("artist")
             sp.add_argument("--audio")
             sp.add_argument("--vocals", default="Auto", choices=TARGET_VOCALS)
+            sp.add_argument("--vocal-gender", choices=["male", "female"],
+                            help="lead singer (otherwise guessed from pitch by `rb3f vocals`)")
         if name == "poll":
             sp.add_argument("--once", action="store_true")
             sp.add_argument("--interval", type=int, default=60)

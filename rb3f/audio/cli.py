@@ -8,7 +8,7 @@ def cmd_new(a):
     from rb3f.audio.ingest import new_song
 
     new_song(a.media, a.title, a.artist, album=a.album, year=a.year, genre=a.genre, cover=a.cover,
-             lyrics=a.lyrics, slug=a.slug, force=a.force)
+             lyrics=a.lyrics, slug=a.slug, force=a.force, vocal_gender=a.vocal_gender)
 
 
 def cmd_separate(a):
@@ -27,6 +27,52 @@ def cmd_beats(a):
 
     beats(a.slug, checkpoint=a.checkpoint, reuse=a.reuse, trim_head=amount(a.trim_head, a.keep_intro),
           trim_tail=amount(a.trim_tail, a.keep_outro), force_arranged=a.force_arranged)
+
+
+def run_sections(p, bg: dict, act: dict) -> dict:
+    """analysis/sections.json from rb3f.audio.sections (with the lyrics of analysis/vocals.json
+    when it exists: re-run after `rb3f vocals`, see `rb3f sections`)."""
+    from rb3f import config
+    from rb3f.audio import stage
+    from rb3f.audio.sections import segment
+
+    with stage(p, "analyze.sections") as rec:
+        res = segment(p, bg["beats"], bg["music_start"], bg["music_end"],
+                      act.get("vocals", {}).get("active_spans", []), return_all=True)
+        rec.update({"sections": len(res["sections"]), "confidence": res.get("confidence"),
+                    "fallback": res.get("fallback")})
+    secs = res["sections"]
+    with_lyrics = (p.analysis / "vocals.json").exists()
+    config.save_json(p.analysis / "sections.json",
+                     {"sections": secs, "confidence": res.get("confidence"), "fallback": bool(res.get("fallback")),
+                      "phrases": res.get("phrases", []), "lyrics_used": with_lyrics,
+                      "method": "bar features -> boundary evidence -> phrase DP -> roles (rb3f.audio.sections)"})
+    print(f"  sections ({'with' if with_lyrics else 'without'} lyrics, confidence {res.get('confidence')}"
+          + (", FALLBACK grid" if res.get("fallback") else "") + "): "
+          + " ".join(f"{s.get('prc') or s['label']}({s['bars']})" for s in secs))
+    return res
+
+
+def sections_only(slug: str) -> None:
+    """`rb3f sections <slug>`: re-run section detection alone (after `rb3f vocals`, so verse and
+    chorus over the same chords are told apart by lyric repetition)."""
+    from rb3f import config
+    from rb3f.audio import Paths, require
+
+    p = Paths(slug)
+    require(p.beatgrid, "beats")
+    sj = p.analysis / "stems.json"
+    require(sj, "analyze")
+    res = run_sections(p, config.load_json(p.beatgrid), config.load_json(sj).get("stems", {}))
+    config.mark_stage(slug, "sections", f"{len(res['sections'])} sections, confidence {res.get('confidence')}"
+                      + (" (fallback grid)" if res.get("fallback") else "")
+                      + ("" if (p.analysis / "vocals.json").exists() else " (no vocals.json: without lyrics)"))
+
+
+def cmd_sections(a):
+    t0 = time.time()
+    sections_only(a.slug)
+    print(f"sections done in {time.time() - t0:.1f} s")
 
 
 def analyze(slug: str, only: list[str] | None = None, drum_mode: str = "auto") -> None:
@@ -87,13 +133,7 @@ def analyze(slug: str, only: list[str] | None = None, drum_mode: str = "auto") -
         print(f"  drums: {dj['kit']}, {len(dj['hits'])} hits {counts}")
 
     if want("sections"):
-        from rb3f.audio.sections import segment
-
-        with stage(p, "analyze.sections"):
-            secs = segment(p, bg["beats"], bg["music_start"], bg["music_end"],
-                           act.get("vocals", {}).get("active_spans", []))
-        config.save_json(p.analysis / "sections.json", {"sections": secs, "method": "bar SSM novelty + lag-aligned grouping"})
-        print("  sections: " + " ".join(f"{s['label']}{s['group']}({s['bars']})" for s in secs))
+        run_sections(p, bg, act)
 
     if want("chords"):
         from rb3f.audio.chords import chords
@@ -123,6 +163,9 @@ def register(sub):
     p.add_argument("--lyrics")
     p.add_argument("--slug", help="override the slug derived from title/artist")
     p.add_argument("--force", action="store_true", help="re-ingest into an existing folder")
+    p.add_argument("--vocal-gender", choices=["male", "female"],
+                   help="lead singer for the game's singer model; a stated value is never replaced by the "
+                        "pitch-based guess of `rb3f vocals`")
     p.set_defaults(func=cmd_new)
 
     p = sub.add_parser("separate", help="stem separation (6 stems + lead/backing vocals + drum pieces)")
@@ -154,3 +197,8 @@ def register(sub):
     p.add_argument("--only", help="comma list of: stems,guitar,bass,keys,notes,drums,sections,chords")
     p.add_argument("--drum-mode", choices=["auto", "kit", "percussion"], default="auto")
     p.set_defaults(func=cmd_analyze)
+
+    p = sub.add_parser("sections", help="re-run section detection alone (pipeline step after `vocals`: uses the "
+                                        "lyrics of analysis/vocals.json); same as `analyze --only sections`")
+    p.add_argument("slug")
+    p.set_defaults(func=cmd_sections)

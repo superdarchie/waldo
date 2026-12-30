@@ -8,9 +8,10 @@ def cmd_chart(a) -> int:
     from rb3f.chart.pipeline import ChartError, build_chart
 
     print(f"[chart] {a.slug}" + (f" --only {a.only}" if a.only else "") +
-          (f" --only-reduce {a.only_reduce}" if a.only_reduce else ""))
+          (f" --only-reduce {a.only_reduce}" if a.only_reduce else "") +
+          (f" --only-overdrive {a.only_overdrive}" if a.only_overdrive else "") + (" --force" if a.force else ""))
     try:
-        build_chart(a.slug, only=a.only, only_reduce=a.only_reduce)
+        build_chart(a.slug, only=a.only, only_reduce=a.only_reduce, only_overdrive=a.only_overdrive, force=a.force)
     except ChartError as e:
         print(f"[chart] ERROR: {e}", file=sys.stderr)
         return 1
@@ -89,10 +90,18 @@ def register(sub) -> None:
     p = sub.add_parser("chart", help="baseline charter: chart/chart.json for every part (+ reductions, OD, events)")
     p.add_argument("slug")
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--only", choices=["guitar", "bass", "drums", "keys", "vocals"],
-                   help="rebuild just this part (others untouched)")
+    g.add_argument("--only", choices=["guitar", "bass", "drums", "keys", "vocals", "events"],
+                   help="rebuild just this part (others untouched; refuses when the part has hand-written "
+                        "difficulties unless --force); 'events' = practice sections from analysis/sections.json, "
+                        "no part touched")
     g.add_argument("--only-reduce", choices=["guitar", "bass", "drums", "keys"],
-                   help="re-run H/M/E reductions of this part from its current Expert")
+                   help="re-run H/M/E reductions of this part from its current Expert; difficulties written by "
+                        "`tab apply` or by hand are kept unless --force")
+    g.add_argument("--only-overdrive", choices=["guitar", "bass", "drums", "keys", "vocals"],
+                   help="re-place this part's overdrive phrases (drums: also the fill lanes) from its current "
+                        "chart, joining the other parts' unisons; gems untouched")
+    p.add_argument("--force", action="store_true",
+                   help="with --only / --only-reduce: overwrite hand-written difficulties too")
     p.set_defaults(func=cmd_chart)
 
     p = sub.add_parser("stats", help="per-section fun metrics (density, runs, entropy, sync) as a table")

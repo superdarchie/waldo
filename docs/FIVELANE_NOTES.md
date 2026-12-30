@@ -1,10 +1,84 @@
 # Five-lane charting (guitar, bass, keys) — notes
 
 Owner files: `rb3f/chart/fivelane.py` (Expert baseline), `five_events.py` (analysis -> quantised events),
-`motifs.py`, `lanes.py`, `five_onsets.py` (sparse-onset workaround), `reduce_five.py` (X -> H -> M -> E),
-`five_gbm.py` (tree evaluator), `five_train.py` (fits the reducer models), `five_reduce_model.py`
-(GENERATED parameters), `five_common.py` (rules, lane helpers), `five_eval.py` (evaluation), tests in
-`tests/test_five_reduce.py`, `tests/test_five_expert.py` (27 tests, ~5 s).
+`motifs.py`, `lanes.py`, `five_onsets.py` (sparse-onset workaround), `five_orch.py` (orchestrated figures
+for silent-stem stretches), `five_qa.py` (validator rules that need audio / the whole song),
+`reduce_five.py` (X -> H -> M -> E), `five_gbm.py` (tree evaluator), `five_train.py` (fits the reducer
+models), `five_reduce_model.py` (GENERATED parameters), `five_common.py` (rules, lane helpers),
+`five_eval.py` (evaluation), tests in `tests/test_five_reduce.py`, `tests/test_five_expert.py`,
+`tests/test_validate.py`.
+
+## 0. Changes of 2026-12-30 (arranger / player feedback) - read first
+
+The tables in §1-§2 describe the original design; these rules now override them where they differ.
+
+* **Silence gate** (`fivelane.AudioGate`, `audio/transcribe.py` level helpers). Every event is dropped when
+  its attack sits where the routed stem is *silent* (more than 45 dB below the stem's own p95 frame level,
+  or below -75 dBFS), when it is *quiet* (more than 30 dB below) with no stem onset and strength < 0.5, or
+  when the whole *mix has faded* (more than 40 dB below its loud level). Nothing is charted after
+  `beatgrid.music_end` (it was +0.5 s) and no sustain runs past it. Motif slots filled from another
+  instance are dropped when they land on silence. Thresholds: on the arranged evil_woman / uprising parts
+  every hand-placed gem is at most 34 dB below its stem's p95, the noise gems the arrangers removed are
+  60-80 dB below. New analyses also gate notes in `transcribe_part` (`silence_gated` in the JSON).
+* **Every role plays** (`five_orch.py`, ARRANGER_NOTES). After gating, a run of >= 5 bars in which the band
+  plays (mix p75 within 20 dB of its loud level) but the part has no events gets one deliberate figure per
+  section: (1) the rhythm of an unrouted active stem (other / piano / guitar) on the chords, (2) another
+  part's transcribed line moved by octaves into the register (doubling), (3) comping: the chord
+  (`chords.json`) on the kick+snare slots hit in >= 40 % of the bars (beats 1 and 3 without drums). At most
+  0.75 x the part's own median events per bar and 1-4 slots per bar by section label (verse lighter than
+  chorus). A part with no notes at all is orchestrated the same way. `report["sources"]` lists the bar
+  ranges per source (`stem:<name>`, `stem:<other stem>`, `double:<part>`, `comp:chords+drums`, with
+  `orchestrated` and tick ranges); `report["orchestration"]["gaps"]` the runs filled. The validator reads
+  `chart_report.json` and does not flag orchestrated bars as silent-stem gems.
+* **Stable lanes** (`lanes.assign_stable`). A part gets one monotone pitch -> lane map for the whole song
+  when one fits five lanes flattening <= 4 % of the nearby melodic moves (`fit_monotone`: exact dynamic
+  programme over runs of merged neighbouring pitches; costs = flattened consecutive / one-apart moves,
+  1 per merge, 0.25 per lane of deviation from the interval spacing); else one map per section group (all
+  repeats share it; the section's 4-lane width only when it costs <= 4 %, else 5 lanes and <= 10 %;
+  chords may narrow to one lane above the root to keep the roots apart); else sticky windows (each window
+  reuses the lanes its pitches had before when that is still a strictly increasing map, and moves only when
+  the range demands it; direction kept at window steps). Chord anchors are the voicing's own root
+  (`chord_root_pc`: fifth 2, third 1.5, lowest 0.5, chords.json agreement 0.75) in one fixed octave window
+  per part - the label-plus-voice-leading root put one chord on several lanes. Transposed motif instances
+  keep their own lanes. `break_long_runs` no longer moves repeated pitches; one-pitch runs longer than
+  24 / 28 / 14 gems (guitar / bass / keys, below the corpus p90 of the longest run) become root / octave
+  (off-beat gems two lanes up, three on bass). Report: `pitch_lane_stability`, `lane_maps`.
+* **Density** (`_thin`). The section target rises to 0.9 x the density of well-evidenced events (stem
+  onset >= 0.2, strength >= 0.35, not a re-strike), capped at 1.1 x the corpus song p90 (guitar 4.55, bass
+  4.14, keys 3.28 notes/s) - evil_woman keys were thinned from 3.5-4.5 supplied to 1.7 notes/s (the
+  arranger kept 2.6), uprising bass from 4.2 to 2.9 (arranger 4.3).
+* **Swing / lag** (`five_events.quantise`). The part's median near-beat position is subtracted first
+  (pYIN / flux detections of slow attacks run late: uprising bass +0.11 beat). Then per section group the
+  off-beat ratio of this part's events (`offbeat_stats`) decides the grid: triplet when the median
+  off-beat sits at >= 0.60 of the beat with most off-beats nearer 2/3, straight at <= 0.56; a bar overrides
+  only when its own fit is strongly the other way (cost ratio outside 0.4-1.6); groups with < 6 off-beats
+  use the part's ratio; otherwise the old per-bar fit. Report: `swing` (lag, ratio per group, decision).
+  Measured: uprising bass 0.61 -> triplet, keys 0.65 -> triplet, guitar 0.59 (undecided; per group);
+  evil_woman 0.52-0.53 straight.
+* **Sustains**. The hold is the transcribed duration cut where the stem envelope falls 12 dB below the
+  attack (`AudioGate.hold_end`; arranged bass notes that are not sustained are 31 dB down after 3/4 beat,
+  sustained ones 2.4 dB); minimum length 0.625 beat (corpus p10), share cap the corpus p50 (was p75);
+  a motif copies the canonical sustain only up to each instance's own cap (`_sustain_caps`).
+* **Reducer** (`reduce_five`): Medium / Easy lanes come from one monotone Expert-lane -> lane map per
+  region (`_region_lanes`, regions = rests >= 2 beats or 4 bars), chosen by the lane-shift model's
+  log-probabilities minus 1.5 per flattened move, 3.0 for a direction break into the region, 1.0 per
+  collapsed Medium chord, keeping the previous region's map within 1.0 (hysteresis); identical bars are
+  still stamped. A bar whose accents (chords among singles, or held notes among short ones) all fall out
+  swaps a light survivor for its best accent (`_keep_accents`). Colour coverage may now place a lane two
+  away at a local extreme and recolours that Expert lane through its region. Runs of > 12 (M) / 10 (E)
+  identical gems that the reduction created get the Expert motion back (`_break_child_runs`).
+  `fill_phrases()` (for the pipeline, after overdrive placement) puts parent gems back into phrases with
+  fewer than 3 / 3 / 2 gems on H / M / E.
+* **Onsets** (`transcribe.onsets`): timed at 30 % of the flux rise instead of the flux peak (peaks ran
+  17-28 ms behind the arranged attacks, the rise point 6-16 ms). Applies to new analyses only.
+* **Validator** (`five_qa.py`): `five_after_music_end` (error), `five_silent_stem` (warning, orchestrated
+  bars exempt), `fun_long_rest` (> 12 bars after the part's entry, all-rest bars ignored) and
+  `fun_low_presence` (< 60 % of the song's bars) for guitar / bass / keys / drums, `od_thin` (phrase with
+  < 3 / 3 / 2 gems on H / M / E and none held), five-lane sync counted with onsets from 40 ms before to
+  90 ms after the gem and silent-stem gems left out (`sync.median_signed_ms`, `silent_skipped`).
+  Harmonix corpus pass rates (Expert): rest <= 12 bars guitar 92 %, bass 93 %, drums 96 %, keys 76 %;
+  presence >= 0.6 guitar 95 %, bass 97 %, drums 96 %, keys 74 % (Harmonix keys parts are often
+  section-only); at 8 bars 89 / 87 / 93 / 69 %.
 
 Interfaces (unchanged from the brief):
 

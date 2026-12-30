@@ -3,13 +3,17 @@
 Steps (all times are seconds of the padded audio):
  1. F0 + energy of the lead stem (FCPE) and voice timbre features (MFCC).
  2. Words: forced alignment of songs/<slug>/lyrics.txt if present, otherwise faster-whisper ASR
-    on the lead stem; both refined / placed with wav2vec2 character CTC alignment under a
-    stem-silence prior; words without voiced audio are dropped.
+    on the lead stem (song language, then a per-passage language search where that left sung
+    passages wordless); both refined / placed with wav2vec2 character CTC alignment under a
+    stem-silence prior; words without voiced audio are dropped. Confident singing that no word
+    covers gets placeholder syllables from the pitch contour (rb3f.vocals.pitchonly).
  3. Syllables (CMUdict counts + pyphen spelling breaks), boundaries from aligned characters
     refined to pitch changes / energy dips.
  4. Notes per syllable (stable pitch, melisma, octave fixes), spoken/talky decision.
  5. Phrases (breath-length DP), singer hints.
  6. Backing-vocal notes (basic-pitch on the backing stem).
+ 7. Coverage figures (rb3f.vocals.coverage): seconds per word route, uncovered confident singing,
+    notes over stem silence; the runs are stored for `rb3f validate`.
 """
 from __future__ import annotations
 
@@ -18,9 +22,18 @@ import time
 import numpy as np
 
 from rb3f import config
-from rb3f.vocals import harmony, notes, phrases as PH, pitch, words as W
+from rb3f.vocals import coverage as COV
+from rb3f.vocals import duet as D
+from rb3f.vocals import harmony, notes, phrases as PH, pitch, pitchonly as PO, words as W
 from rb3f.vocals import lyrics as L
 from rb3f.vocals.common import HOP, SongPaths, cached_mono16, log, release_gpu
+
+RETRY_MIN_S = 2.0        # uncovered confident singing in a passage that triggers the language search
+RETRY_MERGE = 2.5
+SEARCH = {"max_candidates": 3, "top": 6, "min_prob": 0.01, "prefer_ratio": 0.9, "min_words": 3}
+EN_SHARE = 0.85          # share of CMUdict words above which a transcript is English text
+FIRM_LANG_P = 0.9        # detection this sure of the song's language rejects a non-English-looking retry
+FOREIGN_SONG_SHARE = 0.25  # other-language text only in songs whose first pass left this share of singing wordless
 
 
 def _beat_times(p: SongPaths, dur: float) -> tuple[np.ndarray, bool]:
@@ -113,12 +126,21 @@ def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
                 d["stable"] = round(float(s.get("stable_frac", 0.0)), 2)
                 sy.append(d)
                 cnt["syl"] += 1
-            ow.append({"text": w["text"], "t0": _r3(w["t0"]), "t1": _r3(w["t1"]), "conf": _r3(w.get("conf")),
-                       "syllables": sy})
+            od = {"text": w["text"], "t0": _r3(w["t0"]), "t1": _r3(w["t1"]), "conf": _r3(w.get("conf")),
+                  "syllables": sy, "route": w.get("route", "asr")}
+            if w.get("placeholder"):
+                od["placeholder"] = True
+            if w.get("lang"):
+                od["lang"] = w["lang"]
+            if w.get("singer"):
+                od["singer"] = w["singer"]
+            ow.append(od)
+        rts = [w["route"] for w in ow]
         d = {"t0": _r3(ph["t0"]), "t1": _r3(ph["t1"]), "words": ow, "spoken": bool(ph.get("spoken")),
+             "route": max(sorted(set(rts)), key=rts.count) if rts else None,      # deterministic on ties
              "singer_hint": ph.get("singer_hint"), "median_pitch": _r3(ph.get("median_pitch")),
              "speech_features": ph.get("speech_features"), "singer_mix": ph.get("singer_mix")}
-        for k in ("voice_role", "follow_stream", "overlap_share", "blanked_s", "words_moved", "words_dropped"):
+        for k in ("voice_role", "follow_stream", "overlap_share", "blanked_s", "words_moved", "words_dropped", "singer"):
             if k in ph:
                 d[k] = ph[k]
         out_ph.append(d)
@@ -235,9 +257,185 @@ def _ensemble(p: SongPaths, phr: list[dict], trk: dict, dur: float, promoted: li
     return ens, lines, extra
 
 
+def _retry_clips(asr_raw: dict, conf: np.ndarray, dur: float) -> list[list[float]]:
+    """Passages of confident singing that the first ASR pass left without words."""
+    ws = W.words_from_asr({"segments": asr_raw.get("segments", [])})
+    unc = conf & ~COV._interval_mask(len(conf), [(w["t0"], w["t1"]) for w in ws], 0.5)
+    out: list[list[float]] = []
+    for a, b in COV.runs(unc):
+        a, b = a * HOP, b * HOP
+        if out and a - out[-1][1] <= RETRY_MERGE:
+            out[-1][1] = b
+            out[-1][2] += b - a
+        else:
+            out.append([a, b, b - a])
+    clips = []
+    for a, b, n in out:
+        if n < RETRY_MIN_S:
+            continue
+        a, b = max(0.0, a - 0.5), min(dur, b + 0.5)
+        k = int(np.ceil((b - a) / 28.0))
+        for i in range(k):
+            clips.append([round(a + (b - a) * i / k, 2), round(a + (b - a) * (i + 1) / k, 2)])
+    return clips
+
+
+def _english_share(segs: list[dict]) -> float:
+    from rb3f.vocals.syllables import cmudict
+
+    d = cmudict()
+    toks = [t for sg in segs for w in sg.get("words", []) for t in L.split_words(w["w"])]
+    keys = ["".join(c for c in t.upper() if c.isalpha() or c == "'") for t in toks]
+    return sum(k in d for k in keys) / len(keys) if keys else 0.0
+
+
+def _uncovered_share(asr_raw: dict, conf) -> float:
+    """Share of the confident singing that the first ASR pass (song language) left without words."""
+    ws = W.words_from_asr({"segments": asr_raw.get("segments", [])})
+    unc = conf & ~COV._interval_mask(len(conf), [(w["t0"], w["t1"]) for w in ws], 0.5)
+    return float(unc.sum()) / max(1.0, float(conf.sum()))
+
+
+def _accepted_retry(asr_raw: dict, conf, language: str) -> dict:
+    """Which language-search transcripts are used (decided at use time from the stored search, so it
+    can change without re-running ASR):
+    * the song's own language, or text that is >= EN_SHARE English words (Whisper often writes
+      English whatever it is told) -> used;
+    * text in another language -> used only when the song-language pass left >= FOREIGN_SONG_SHARE
+      of the confident singing without words (the song is substantially in another language) and
+      the detector was not >= FIRM_LANG_P sure of the song language for that passage. In a song in
+      its own language, the uncovered bits are ad-libs / vocables, and a forced foreign decode of
+      them is invented text: they go to the pitch-only route instead."""
+    rt = asr_raw["retry"]
+    share = _uncovered_share(asr_raw, conf)
+    out = {**rt, "segments": [], "decisions": [], "uncovered_share": round(share, 3)}
+    for ci, info in enumerate(rt.get("clip_info") or []):
+        segs = [dict(sg) for sg in rt.get("segments", []) if sg.get("clip") == ci]
+        if not info or not segs:
+            out["decisions"].append(None)
+            continue
+        en = (info.get("english_share") if info.get("english_share") is not None else _english_share(segs)) >= EN_SHARE
+        chosen = info.get("chosen")
+        if chosen == language or (en and language == "en"):
+            dec = "song_language"
+            for sg in segs:
+                sg["lang"] = language
+        elif share < FOREIGN_SONG_SHARE:
+            dec = "rejected: song is in its own language (uncovered bits are ad-libs / vocables)"
+            segs = []
+        elif info.get("detected") == language and info.get("detected_p", 0) >= FIRM_LANG_P:
+            dec = "rejected: detection sure of the song language"
+            segs = []
+        else:
+            dec = "other_language"
+        out["decisions"].append(dec)
+        out["segments"].extend(segs)
+    return out
+
+
+def _asr_words(p: SongPaths, x, trk: dict, conf, old: dict, promoted: list, language: str, asr_model: str,
+               reuse_asr: bool, language_search: bool) -> tuple[dict, list[dict]]:
+    from rb3f.vocals import asr
+
+    asr_raw = None
+    if (reuse_asr and old.get("asr_raw") and old["asr_raw"].get("model") == asr_model
+            and old["asr_raw"].get("promoted") == promoted and old["asr_raw"].get("language", "en") == language):
+        asr_raw = old["asr_raw"]
+        log("reusing the ASR transcript stored in vocals.json (--fresh-asr to redo)")
+    else:
+        asr_raw = asr.transcribe(p, x, language=language, model=asr_model)
+        asr_raw["promoted"] = promoted
+        asr_raw["language"] = language
+    if language_search and not asr_raw.get("retry"):
+        clips = _retry_clips(asr_raw, conf, len(x) / 16000.0)
+        retry = {"version": 1, "clips": clips, "clip_info": [], "segments": [], "exclude": language}
+        if clips:
+            log(f"language search: {len(clips)} sung passages without words ({sum(b - a for a, b in clips):.1f} s)")
+            r = asr.transcribe(p, x, language=None, model=asr_model, clips=clips,
+                               language_search={**SEARCH, "exclude": language, "prefer": language})
+            for ci, info in enumerate(r.get("clip_info") or []):
+                segs = [sg for sg in r["segments"] if sg.get("clip") == ci]
+                if info and segs:
+                    info["english_share"] = round(_english_share(segs), 2)
+                retry["segments"].extend(segs)
+                retry["clip_info"].append(info)
+        asr_raw["retry"] = retry
+    use = {k: v for k, v in asr_raw.items() if k != "retry"}
+    if language_search and asr_raw.get("retry"):
+        use["retry"] = _accepted_retry(asr_raw, conf, language)
+    words = W.words_from_asr(use, language)
+    log(f"ASR words after segment filtering: {len(words)} ("
+        + ", ".join(f"{k} {sum(1 for w in words if w['route'] == k)}" for k in ("asr", "asr_lang")) + ")")
+    return asr_raw, W.rebuild_refrains(words, trk)
+
+
+def _clips_from_mask(m: np.ndarray, dur: float, merge: float = 2.5, pad: float = 0.6, min_s: float = 0.5,
+                     max_len: float = 28.0) -> list[list[float]]:
+    out: list[list[float]] = []
+    for a, b in COV.runs(m):
+        a, b = a * HOP, b * HOP
+        if out and a - out[-1][1] <= merge:
+            out[-1][1] = b
+            out[-1][2] += b - a
+        else:
+            out.append([a, b, b - a])
+    clips = []
+    for a, b, n in out:
+        if n < min_s:
+            continue
+        a, b = max(0.0, a - pad), min(dur, b + pad)
+        k = int(np.ceil((b - a) / max_len))
+        for i in range(k):
+            clips.append([round(a + (b - a) * i / k, 2), round(a + (b - a) * (i + 1) / k, 2)])
+    return clips
+
+
+def _duet_asr(p: SongPaths, xb, trk_b: dict, sing_b: np.ndarray, old: dict, language: str, asr_model: str,
+              reuse_asr: bool) -> tuple[dict, list[dict]]:
+    """Second word pass: ASR on the backing stem where the second singer sings."""
+    from rb3f.vocals import asr
+
+    clips = _clips_from_mask(D._dilate(sing_b, 0.3), len(xb) / 16000.0)
+    od = (old.get("duet") or {}).get("asr_raw")
+    if (reuse_asr and od and od.get("model") == asr_model and od.get("language") == language
+            and od.get("clips") == clips):
+        asr_b = od
+        log("duet: reusing the second singer's ASR transcript stored in vocals.json")
+    else:
+        log(f"duet: ASR on the backing stem, {len(clips)} clips ({sum(b - a for a, b in clips):.0f} s)")
+        asr_b = asr.transcribe(p, xb, language=language, model=asr_model, clips=clips)
+        asr_b["language"] = language
+    words = W.words_from_asr({"segments": asr_b.get("segments", [])}, language)
+    return asr_b, W.rebuild_refrains(words, trk_b)
+
+
+def _frac(w: dict, m: np.ndarray) -> float:
+    a, b = int(w["t0"] / HOP), max(int(w["t0"] / HOP) + 1, int(w["t1"] / HOP))
+    seg = m[a:min(b, len(m))]
+    return float(seg.mean()) if len(seg) else 0.0
+
+
+def _clamp_word_overlaps(phr: list[dict]) -> None:
+    """Consecutive words of different singers must not overlap (words were extended per singer)."""
+    ws = sorted((w for ph in phr for w in ph["words"]), key=lambda w: w["t0"])
+    for a, b in zip(ws, ws[1:]):
+        lim = b["t0"] - 0.03
+        if a["t1"] > lim:
+            s = a["syllables"][-1]
+            s["t1"] = max(s["t0"] + 0.05, lim)
+            for x in s.get("notes", []):
+                x["t1"] = min(x["t1"], s["t1"])
+            s["notes"] = [x for x in s.get("notes", []) if x["t1"] - x["t0"] >= 0.03]
+            a["t1"] = s["t1"]
+    for ph in phr:
+        if ph["words"]:
+            ph["t0"], ph["t1"] = ph["words"][0]["t0"], ph["words"][-1]["t1"]
+
+
 def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool = True,
             write: bool = True, language: str | None = None, harmonies: bool = True,
-            asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True) -> dict:
+            asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True,
+            pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -257,37 +455,93 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     trk["midi_s"] = pitch.smooth_midi(trk["midi"], 5)
     mf = _mfcc(x)
 
-    # 2. words
+    # 1b. duet detection: a second singer in the backing stem, trading lines with the lead
+    trk_b, dm, duet_info, xb_d = None, None, None, None
+    if p.stem("vocals_backing").exists():
+        xb_d = cached_mono16(p, "vocals_backing")
+        trk_b = pitch.track(xb_d)
+        trk_b["midi_s"] = pitch.smooth_midi(trk_b["midi"], 5)
+        dst = D.stats(trk, trk_b)
+        override = duet if duet is not None else (song.get("duet") if isinstance(song.get("duet"), bool) else None)
+        is_duet, why = D.detect(dst, override)
+        duet_info = {"detected": is_duet, "why": why, "stats": dst}
+        log(f"duet: {why} (solo A {dst['a_solo_s']} s, solo B {dst['b_solo_s']} s, overlap {dst['overlap_s']} s, "
+            f"{dst['turns']} turns)")
+        if is_duet:
+            dm = D.masks(trk, trk_b)
+
+    # 2. words: lyrics.txt (route "lyrics") > ASR in the song's language ("asr") > ASR in a detected
+    #    language where the first pass left sung passages without words ("asr_lang") > pitch only
     old = config.load_json(p.vocals_json, default={}) if p.vocals_json.exists() else {}
+    conf = COV.confident_mask(trk)
     asr_raw = None
+    lyr_info: dict = {}
     if lyrics_lines is not None:
         source, mode = "eval-text", "lyrics"
-        words = W.words_from_lyrics(lyrics_lines)
+        words = W.words_from_lyrics(lyrics_lines, language)
     elif p.lyrics_txt.exists():
         source, mode = "file", "lyrics"
-        words = W.words_from_lyrics(L.read_lyrics_txt(p.lyrics_txt))
-        log(f"lyrics.txt: {len(words)} words")
+        lrep: dict = {}
+        lines = L.read_lyrics_txt(p.lyrics_txt, song.get("artist"), song.get("title"), lrep)
+        lyr_info.update(lrep)
+        if any(lrep.values()):
+            log(f"lyrics.txt: skipped {lrep['section_labels']} section labels, {lrep['name_lines']} artist/title lines; "
+                f"{lrep['repeat_marks']} repeat marks (x2 ...) removed but NOT expanded - write repeats out in full")
+        words = W.words_from_lyrics(lines, language)
+        n_drop = sum(ln.get("dropped_tokens", 0) for ln in lines)
+        log(f"lyrics.txt: {len(words)} words" + (f", {n_drop} words without a Latin form dropped (pitch-only covers "
+                                                   "their audio; a romanised lyrics.txt fixes this)" if n_drop else ""))
+        lyr_info["no_latin_form_words"] = n_drop
     else:
         source, mode = "asr", "asr"
-        if (reuse_asr and old.get("asr_raw") and old["asr_raw"].get("model") == asr_model
-                and old["asr_raw"].get("promoted") == promoted):
-            asr_raw = old["asr_raw"]
-            log("reusing the ASR transcript stored in vocals.json (--fresh-asr to redo)")
+        asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr, language_search)
+    asr_b, words_b = None, []
+    lyr_duet = False
+    if dm is not None and mode == "lyrics":
+        if any(w.get("lyr_singer") in ("B", "AB") for w in words):
+            # singer-tagged lyrics.txt: A lines are aligned on the lead stem, B lines on the backing stem
+            words_b = [dict(w) for w in words if w.get("lyr_singer") in ("B", "AB")]
+            words = [w for w in words if w.get("lyr_singer") in (None, "A", "AB")]
+            lyr_duet = True
+            duet_info["lyrics_singer_tags"] = {"A": len(words), "B": len(words_b)}
+            log(f"duet: lyrics.txt with singer tags - {len(words)} words for A, {len(words_b)} for B")
         else:
-            from rb3f.vocals import asr
-
-            asr_raw = asr.transcribe(p, x, language=language, model=asr_model)
-            asr_raw["promoted"] = promoted
-        words = W.words_from_asr(asr_raw)
-        log(f"ASR words after segment filtering: {len(words)}")
-        words = W.rebuild_refrains(words, trk)
+            log("duet: lyrics.txt has no singer tags (A: / B:) - charted as one line; tag the lines to get the duet")
+            duet_info["why"] += "; second pass skipped (lyrics.txt without singer tags)"
+            dm = None
+    if dm is not None and not lyr_duet:
+        asr_b, words_b = _duet_asr(p, xb_d, trk_b, dm["back_active"], old, language, asr_model, reuse_asr)
 
     from rb3f.vocals.align import CTCAligner, silent_mask
 
     aligner = CTCAligner()
     logp = aligner.emissions(x)
     sil = silent_mask(trk["db"], trk["ref_db"], len(logp))
-    W.refine_with_ctc(words, aligner, logp, sil, mode)
+    if mode == "lyrics":
+        unal = sum(1 for w in words if not L.ctc_text(w["text"]))
+        if unal:
+            log(f"lyrics.txt: {unal}/{len(words)} words have no letters the aligner knows (non-Latin script?); "
+                "their audio is charted by the pitch-only route - a romanised lyrics.txt fixes this")
+        lyr_info.update({"words": len(words), "unalignable_words": unal})
+        try:
+            W.refine_with_ctc(words, aligner, logp, sil, mode)
+        except RuntimeError as e:
+            # degrade: never lose the chart because the supplied text does not fit the audio
+            log(f"{e}; falling back to speech recognition for this run")
+            lyr_info["alignment_failed"] = True
+            source, mode = "asr", "asr"
+            asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr,
+                                        language_search)
+    if mode == "asr":
+        W.refine_with_ctc(words, aligner, logp, sil, mode)
+    if dm is not None and words_b:
+        logp_b = aligner.emissions(xb_d)
+        try:
+            W.refine_with_ctc(words_b, aligner, logp_b, silent_mask(trk_b["db"], trk_b["ref_db"], len(logp_b)),
+                              "lyrics" if lyr_duet else "asr")
+        except RuntimeError as e:
+            log(f"duet: second singer's lyrics do not fit the backing stem ({e}); no second line this run")
+            words_b = []
     aligner.close()
     del aligner
     release_gpu()
@@ -296,41 +550,134 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     W.fix_order(words)
     for w in words:
         w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
-    _syllables_and_notes(words, trk)
+    # 2b. pitch only: confident singing that no word covers
+    pf_stats = None
+    if pitch_fill:
+        extra, pf_stats = PO.fill(words, trk, conf)
+        for w in extra:
+            w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
+        words = sorted(words + extra, key=lambda w: w["t0"])
+    trk_of = {"A": trk, "B": trk_b}
+    other_phr: list[dict] = []
+    if dm is not None:
+        # second singer's words: voice check / placeholders on her own track
+        words_b = W.voice_check(words_b, trk_b)
+        W.fix_order(words_b)
+        for w in words_b:
+            w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
+        if pitch_fill:
+            extra_b, _st = PO.fill(words_b, trk_b, dm["back_active"])
+            for w in extra_b:
+                w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
+            words_b = sorted(words_b + extra_b, key=lambda w: w["t0"])
+        # a word recognised on one stem over the other singer's solo line is that singer's bleed
+        n_a, n_b = len(words), len(words_b)
+        words = [w for w in words if not (_frac(w, dm["b_solo"]) >= 0.5 and _frac(w, dm["lead_active"]) < 0.2)]
+        words_b = [w for w in words_b if not (_frac(w, dm["a_solo"]) >= 0.5 and _frac(w, dm["back_active"]) < 0.2)]
+        duet_info["bleed_words_dropped"] = {"A": n_a - len(words), "B": n_b - len(words_b)}
+        for w in words:
+            w["singer"] = "A"
+        for w in words_b:
+            w["singer"] = "B"
+        # each singer's notes stop where the other sings alone (no tube carried on by bleed)
+        trk_of = {"A": D.without(trk, dm["b_solo"]), "B": D.without(trk_b, dm["a_solo"])}
+        _syllables_and_notes(words, trk_of["A"])
+        _syllables_and_notes(words_b, trk_of["B"])
+        per = [q for sg, ws in (("A", words), ("B", words_b)) for q in D.segments(ws, sg)]
+        words, other_phr = D.solo_line([q for q in per if q["singer"] == "A"], [q for q in per if q["singer"] == "B"])
+        log(f"duet: solo line {len(words)} words ({sum(1 for w in words if w['singer'] == 'B')} of the second singer), "
+            f"{len(other_phr)} simultaneous lines ({sum(len(q['words']) for q in other_phr)} words)")
+    else:
+        _syllables_and_notes(words, trk)
 
     # 5. phrases (needed before the spoken decision, which is phrase-level)
-    feats = PH.word_features(words, mf, trk["midi"])
+    feats = PH.word_features(words, mf, trk["midi"]) if dm is None else None
     bpb = 4
     if have_grid:
         ts = (config.load_json(p.beatgrid).get("time_signatures") or [{"num": 4, "den": 4}])[0]
         bpb = int(ts["num"]) if int(ts["den"]) <= 4 else max(2, int(ts["num"]) // 3)
-    groups = PH.group(words, beat_times, feats, beats_per_bar=bpb)
+    groups, rep_info = PH.consistent_group(words, beat_times, feats, beats_per_bar=bpb)
+    log(f"phrases: {len(groups)} ({rep_info['repeats']} repeated runs, {rep_info['biased_breaks']} breaks aligned)")
     phr = []
     for g in groups:
         ws = [words[i] for i in g]
         phr.append({"t0": ws[0]["t0"], "t1": ws[-1]["t1"], "words": ws, "_g": g})
-    notes.decide_spoken(phr, trk)
+    if dm is None:
+        notes.decide_spoken(phr, trk)
+    else:
+        for ph in phr:
+            ph["singer"] = ph["words"][0]["singer"]
+            notes.decide_spoken([ph], trk_of[ph["singer"]])
+    for ph in phr:                       # a placeholder is never a talky: keep it out of spoken phrases
+        if ph.get("spoken") and any(w.get("placeholder") for w in ph["words"]):
+            keep = [i for i, w in zip(ph["_g"], ph["words"]) if not w.get("placeholder")]
+            ph["words"] = [words[i] for i in keep]
+            ph["_g"] = keep
+            ph["t0"], ph["t1"] = ph["words"][0]["t0"], ph["words"][-1]["t1"]
     n_oct = notes.fix_octaves(phr)
     pfeats, wfeats = [], []
     for ph in phr:
         g = ph.pop("_g")
         ps = [s["pitch"] for w in ph["words"] for s in w["syllables"] if s.get("pitch") is not None]
         ph["median_pitch"] = float(np.median(ps)) if ps else None
+        if feats is None:
+            continue
         fs = [feats[i] for i in g if feats[i] is not None]
         wfeats.append([feats[i] for i in g])
         pfeats.append(np.mean(fs, axis=0) if fs else None)
-    voices = PH.singer_hints(phr, pfeats, wfeats)
+    if dm is None:
+        voices = PH.singer_hints(phr, pfeats, wfeats)
+    else:
+        for ph in phr:
+            ph["singer_hint"] = f"{ph['singer']}-{PH.register(ph.get('median_pitch'))}"
+        voices = {"k": 2, "silhouette": None}
     log(f"voices: {voices.get('k')} clusters (silhouette {voices.get('silhouette')})")
 
     # 5b. ensemble numbers: one coherent solo line, other simultaneous voices to harmony
     ens = None
     harmony_lines: list[dict] = []
     extra_back: list[dict] = []
-    if ensemble is True or (ensemble is None and song.get("ensemble")):
+    if dm is None and (ensemble is True or (ensemble is None and song.get("ensemble"))):
         ens, harmony_lines, extra_back = _ensemble(p, phr, trk, dur, promoted)
+    elif dm is not None and ensemble:
+        log("duet detected: ensemble mode not used (the second singer is in the backing stem)")
 
     # 5c. no tube without a voice
-    trim = notes.trim_to_voicing(phr, trk) if ens is None else ens.pop("_trim")
+    if dm is not None:
+        trim = {}
+        for sg in ("A", "B"):
+            part = [ph for ph in phr if ph["singer"] == sg]
+            for k, v in notes.trim_to_voicing(part, trk_of[sg]).items():
+                trim[k] = round(trim.get(k, 0) + v, 2)
+            phr = [ph for ph in phr if ph["singer"] != sg] + part
+        phr.sort(key=lambda q: q["t0"])
+        _clamp_word_overlaps(phr)
+        # the other singer at the same time: her / his own words on HARM2 (rb3f.vocals.tochart);
+        # unison (bleed of the solo voice) and same-word octave doubling are not a second part
+        solo_ws = [w for ph in phr for w in ph["words"]]
+        n_dbl = 0
+        for q in other_phr:
+            kept = []
+            for w in q["words"]:
+                if D.doubling(w, solo_ws):
+                    n_dbl += 1
+                else:
+                    kept.append(w)
+            q["words"] = kept
+            if kept:
+                q["t0"], q["t1"] = kept[0]["t0"], kept[-1]["t1"]
+        other_phr = [q for q in other_phr if q["words"]]
+        duet_info["doubling_words_dropped"] = n_dbl
+        for q in other_phr:
+            hl = {"t0": q["t0"], "t1": q["t1"], "words": q["words"], "role": "second_singer", "stream": q["singer"],
+                  "spoken": False, "singer": q["singer"]}
+            one = [hl]
+            notes.trim_to_voicing(one, trk_of[q["singer"]])
+            if one and sum(len(w["syllables"]) for w in hl["words"]) >= 2:
+                harmony_lines.append(hl)
+        duet_info["harmony_lines"] = len(harmony_lines)
+    else:
+        trim = notes.trim_to_voicing(phr, trk) if ens is None else ens.pop("_trim")
     log("tail trim: " + ", ".join(f"{k} {v}" for k, v in trim.items()))
 
     # 6. backing
@@ -339,6 +686,16 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         xb = cached_mono16(p, "vocals_backing")
         back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"])
     back = sorted(back + extra_back, key=lambda b: (b["t"], b["pitch"]))
+    if dm is not None and back:
+        # the backing stem IS the second singer: her notes are her own line, not parallel harmony
+        spans_b = [(s_["t0"], s_["t1"]) for ph in phr + harmony_lines for w in ph["words"] if w.get("singer") == "B"
+                   for s_ in w["syllables"]]
+        def _hers(b_):
+            ov = sum(max(0.0, min(b_["t"] + b_["dur"], t1) - max(b_["t"], t0)) for t0, t1 in spans_b)
+            return ov >= 0.5 * b_["dur"]
+        n0 = len(back)
+        back = [b_ for b_ in back if not _hers(b_)]
+        duet_info["backing_notes_on_second_singer_removed"] = n0 - len(back)
 
     # ---------------------------------------------------------------- assemble vocals.json
     cnt = {"syl": 0, "mel": 0}
@@ -354,7 +711,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         "summary": {"phrases": len(out_ph), "words": sum(len(ph["words"]) for ph in out_ph), "syllables": n_syl,
                     "melisma_syllables": n_mel, "spoken_phrases": sum(1 for ph in out_ph if ph["spoken"]),
                     "octave_fixes": n_oct, "median_pitch": med,
-                    "gender_guess": None if med is None else ("male" if med < 61.5 else "female"),
+                    "gender_guess": None,             # filled below (rb3f.vocals.gender)
                     "singer_hints": sorted({ph["singer_hint"] for ph in out_ph if ph["singer_hint"]}),
                     "backing_promoted_spans": promoted,
                     "key": (config.load_json(p.analysis / "chords.json", default={}) or {}).get("key")
@@ -365,17 +722,83 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                    "syllables": "CMUdict 0.7b counts + pyphen 0.19 en_US", "backing": "basic-pitch 0.4.0 ONNX"},
     }
     res["summary"]["tail_trim"] = trim
-    if ens is not None:
+    # lead singer gender: pitch + vocal-tract length, with a confidence; "unsure" in the overlap
+    from rb3f.vocals import gender as G
+
+    pa = [s_["pitch"] for ph in out_ph if ph.get("singer", "A") == "A" for w in ph["words"] for s_ in w["syllables"]
+          if s_["pitch"] is not None]
+    gg = G.guess(x, trk_of["A"], float(np.median(pa)) if pa else med)
+    log(f"gender guess: {gg['gender']} (confidence {gg['confidence']}{', unsure' if gg['unsure'] else ''}; "
+        f"median pitch {gg['cues']['median_pitch']}, tract {(gg['cues']['formants'] or {}).get('vtl_cm')} cm)")
+    res["summary"]["gender_guess"] = None if gg["unsure"] else gg["gender"]
+    res["summary"]["gender"] = gg
+    # how much of the chart came from which word source, and what is still uncovered
+    routes: dict = {}
+    for ph in out_ph:
+        for w in ph["words"]:
+            r = routes.setdefault(w["route"], {"seconds": 0.0, "words": 0, "phrases": 0})
+            r["words"] += 1
+            for sy in w["syllables"]:
+                for nn in (sy.get("notes") or [sy]):
+                    r["seconds"] += float(nn["t1"]) - float(nn["t0"])
+        if ph.get("route"):
+            routes.setdefault(ph["route"], {"seconds": 0.0, "words": 0, "phrases": 0})["phrases"] += 1
+    for r in routes.values():
+        r["seconds"] = round(r["seconds"], 1)
+    if dm is not None:
+        n_ = len(trk["f0"])
+        pad = lambda m_: np.concatenate([m_, np.zeros(max(0, n_ - len(m_)), bool)])[:n_]
+        conf_d = COV.confident_mask(trk) | pad(dm["b_solo"])          # her solo lines are lead singing too
+        bsil = trk_b["db"] < trk["ref_db"] + COV.SILENT_DB
+        sil_d = COV.silent_frames(trk) & pad(bsil)                      # silence = both stems silent
+        cov = COV.analyse(trk, out_ph, conf=conf_d, sil=sil_d)
+    else:
+        cov = COV.analyse(trk, out_ph)
+    res["coverage"] = cov
+    res["summary"]["routes"] = routes
+    res["summary"]["coverage"] = {k: cov[k] for k in ("confident_sung_s", "uncovered_sung_s", "notes_over_silence_s",
+                                                      "worst_note_over_silence_s")}
+    res["summary"]["coverage"]["uncovered_passages"] = [p_ for p_ in cov["uncovered_passages"] if p_[2] >= 1.0]
+    res["summary"]["pitch_fill"] = pf_stats
+    if lyr_info:
+        res["summary"]["lyrics_file"] = lyr_info
+    if asr_raw is not None and asr_raw.get("retry"):
+        rt = asr_raw["retry"]
+        acc = _accepted_retry(asr_raw, conf, language) if language_search else {"decisions": [], "uncovered_share": None}
+        res["summary"]["language_search"] = {
+            "first_pass_uncovered_share": acc["uncovered_share"],
+            "clips": [{"clip": c, "detected": (i or {}).get("detected"), "chosen": (i or {}).get("chosen"),
+                       "english_share": (i or {}).get("english_share"), "decision": d}
+                      for c, i, d in zip(rt.get("clips", []), rt.get("clip_info", []),
+                                         acc["decisions"] + [None] * len(rt.get("clips", [])))]}
+    res["method"]["syllables"] = "CMUdict 0.7b counts + pyphen 0.19 en_US (other languages: vowel groups + pyphen <lang>)"
+    log("routes (charted note seconds): " + ", ".join(f"{k} {v['seconds']} s / {v['phrases']} phrases"
+                                                       for k, v in routes.items())
+        + f"; confident sung {cov['confident_sung_s']} s, uncovered {cov['uncovered_sung_s']} s, "
+          f"notes over silence {cov['notes_over_silence_s']} s")
+    if ens is not None or harmony_lines:
         res["harmony_lines"] = [{"role": hl["role"], "stream": hl["stream"], "phrases": _serialise([hl], {"syl": 0, "mel": 0})}
                                 for hl in harmony_lines]
-        res["ensemble"] = ens
+        if ens is not None:
+            res["ensemble"] = ens
+    if duet_info is not None:
+        res["summary"]["duet"] = {k: v for k, v in duet_info.items()}
+    if dm is not None:
+        hl_spans = [sp for hl in res.get("harmony_lines", []) for sp in COV.note_spans_from_vocals(hl["phrases"])]
+        lead_spans = [(q["t0"], q["t1"]) for q in out_ph]
+        res["duet"] = {**duet_info, "asr_raw": asr_b,
+                       "coverage": D.coverage_report(dm, lead_spans, COV.note_spans_from_vocals(out_ph), hl_spans)}
+        res["summary"]["duet"]["coverage"] = res["duet"]["coverage"]
+        log("duet coverage: " + ", ".join(f"{k} {v}" for k, v in res["duet"]["coverage"].items()))
     if asr_raw is not None:
         res["asr_raw"] = asr_raw            # raw transcript kept only here (reused by --reuse-asr)
     s = res["summary"]
     log(f"{s['phrases']} phrases, {s['words']} words, {s['syllables']} syllables, {s['melisma_syllables']} melismas, "
         f"{s['spoken_phrases']} spoken phrases, {len(back)} backing notes, median pitch {med}, "
         f"{s['wall_s']} s")
-    if write:
+    if out_path is not None:                 # explicit output (audits / scratch runs): nothing else is written
+        config.save_json(out_path, res, indent=None)
+    elif write:
         config.save_json(p.vocals_json, res, indent=None)
         song = config.load_json(p.song_json, default={}) if p.song_json.exists() else {}
         if song and update_song:

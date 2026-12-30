@@ -21,9 +21,27 @@ def decode_to_wav(src: Path, dst: Path, sr: int = SR) -> None:
     tmp.replace(dst)
 
 
+VOCAL_GENDERS = ("male", "female")
+
+
+def set_vocal_gender(song: dict, value: str | None) -> bool:
+    """Record a user-stated lead-singer gender in a song.json dict. `vocal_gender_source: "user"`
+    marks it as stated: `rb3f vocals` keeps a set value (it only writes `vocal_gender_suggested`)
+    and `rb3f validate` reports a value that was guessed instead. Returns True when changed."""
+    v = (value or "").strip().lower()
+    if v not in VOCAL_GENDERS:
+        if v:
+            raise SystemExit(f"vocal gender must be one of {', '.join(VOCAL_GENDERS)}, not {value!r}")
+        return False
+    changed = song.get("vocal_gender") != v or song.get("vocal_gender_source") != "user"
+    song["vocal_gender"] = v
+    song["vocal_gender_source"] = "user"
+    return changed
+
+
 def new_song(media: str, title: str, artist: str, album: str | None = None, year: int | None = None,
              genre: str | None = None, cover: str | None = None, lyrics: str | None = None,
-             slug: str | None = None, force: bool = False) -> str:
+             slug: str | None = None, force: bool = False, vocal_gender: str | None = None) -> str:
     src = Path(media)
     if not src.is_file():
         raise SystemExit(f"input file not found: {src} (input must be a local file)")
@@ -71,6 +89,8 @@ def new_song(media: str, title: str, artist: str, album: str | None = None, year
         "lyrics_source": lyrics_source, "source_duration": round(info.frames / info.samplerate, 3),
         "stages": song.get("stages", {}),
     })
+    if vocal_gender:
+        set_vocal_gender(song, vocal_gender)
     config.save_json(p.root / "song.json", song)
     config.mark_stage(slug, "new", f"decoded {song['source_duration']} s to audio/decoded.wav")
     print(f"created songs/{slug} ({song['source_duration']:.1f} s)")

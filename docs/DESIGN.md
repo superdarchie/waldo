@@ -148,31 +148,66 @@ their real length. `midi_io.write()` is the only thing that knows RB3 note numbe
 17 | G . . . | GY - - . | R . R . | Y . . . |
 ```
 - One line per bar: `<bar> | beat | beat | ... |`. Tokens inside a beat divide it evenly, so a beat
-  may hold 1, 2, 3, 4, 6 or 8 tokens (4 = sixteenths, 3 = triplets).
+  may hold 1, 2, 3, 4, 6, 8, 12 or 16 tokens (4 = sixteenths, 3 = triplets).
 - Token = `.` (nothing), `-` (previous gem's sustain continues through this slot), or a gem:
   five-lane `G R Y B O` letters combined (`GY`); drums `K R Y B G` + toms `y b g` combined (`KY`, `Rg`).
-  Optional suffix `^` force-HOPO, `!` force-strum.
+  Optional suffix `^` forced HOPO, `!` forced strum. `!` is normal on Medium/Easy (Harmonix
+  covers every Medium/Easy guitar/bass gem with strum markers; the reducer writes it); `^` is
+  rejected there.
+- `show` prints exactly what is in the chart and `apply` writes exactly what the text says: a
+  plain token has no sustain; a `-` run sustains to the next non-`-` slot (stopping a 1/16 before
+  a following gem). `=N` gives a sustain's exact length in ticks (`G=600`), used by `show` only
+  where a `-` run cannot say it; `apply` rejects a `-` run that disagrees with `=N`. `@+N` /
+  `@-N` (five-lane and drums) puts a gem N ticks after / before its slot, for gems off every
+  grid. Full token reference: `docs/CHARTER_GUIDE.md` "Tool reference".
 - `#` lines are comments (the analysis view) and are ignored on apply. Apply validates token
   counts and lane legality for the difficulty and rejects the whole file on any error, saving a
-  snapshot to `chart/history/` first.
+  snapshot to `chart/history/` first (`--dry-run` shows counts and warnings only).
 - Vocals use a list form instead: `17 | 1.00 0.50 C4 "syl-" | 1.50 0.50 D4 "la" |` (beat position,
   length in beats, pitch, lyric token); phrases as `@phrase 17.1 - 18.3`.
+- **Markers** (`rb3f marks show|apply|unison`, `rb3f/marks.py`): overdrive, solo, trill/tremolo
+  and drum fill/roll/swell lanes as `@marks <part>` blocks of `<kind> <start> - <end>` lines
+  (`bar.beat[.frac]` or `t<tick>`), with gem counts per difficulty and unison partners as
+  comments. `apply` replaces the kinds present in the block and rejects the file when a new or
+  moved marker breaks a rule (a phrase with no gem on some difficulty, overlapping markers, a
+  phrase overlapping a *different* phrase on another part, fill rules). `unison <slug> A B
+  [--apply]` lines one span up across parts.
+- **Provenance** (`rb3f/provenance.py`): `chart.json extra.provenance[part][diff] = {by, at,
+  sig}` records who last wrote each difficulty (`generator`, `reducer`, `tab`); a signature that
+  no longer matches means a script or merge changed it (`edited`). `chart --only-reduce` keeps
+  `tab`/`edited` difficulties unless `--force`; `scripts/merge_arranged.py` carries the records.
+- **Partial chart runs**: `chart --only <part>` (rebuild one part; refuses over hand-written
+  difficulties without `--force`), `--only-reduce <part>` (H/M/E from the current Expert),
+  `--only-overdrive <part>` (re-place one part's phrases, drums also its fill lanes, around the
+  other parts' unisons; gems untouched except that thin phrases on reducer-written difficulties
+  get gems back), `--only events` (practice sections from `analysis/sections.json`). None of
+  them moves `[end]` or touches another part.
 
 ## 5. Pipeline stages (CLI)
 
 ```
-rb3f new <media-file> --title T --artist A [--album --year --genre --cover img --lyrics lyrics.txt]
+rb3f new <media-file> --title T --artist A [--album --year --genre --cover img --lyrics lyrics.txt
+         --vocal-gender male|female]
 rb3f separate <slug>      # stems (+ lead/backing vocals, drum pieces if available)
 rb3f beats <slug>         # beat/downbeat tracking, padding, beatgrid.json; pads mix + stems
-rb3f analyze <slug>       # stems.json routing, notes_*.json, drums.json, sections.json, chords.json
+                          # (refuses on a hand-arranged song unless --force-arranged)
+rb3f analyze <slug>       # stems.json routing, notes_*.json, drums.json (+ drum_stem_onsets.json),
+                          # sections.json (no lyrics yet), chords.json
 rb3f vocals <slug>        # lyrics (file or ASR) -> alignment -> pitch -> vocals.json
+rb3f sections <slug>      # sections.json again, now using lyric repetition (= analyze --only sections)
 rb3f chart <slug>         # baseline charter: chart.json for every part + reductions + OD + events
-rb3f tab show|apply ...   # AI charter / reviewer edits
+rb3f tab show|apply ...   # AI charter / reviewer edits (gems)
+rb3f marks show|apply|unison ...   # overdrive / solo / lane markers
 rb3f validate <slug>      # qa/report.json; exit 1 on any hard error
 rb3f build <slug>         # Onyx project -> dist/<slug>.pkg (only if validate passes)
 rb3f deploy <slug>        # FTP upload + webMAN install + library update
-rb3f run <slug> [--through STAGE]
+rb3f run <slug> [--from STAGE] [--through STAGE] [--force-arranged]
 ```
+`run` order: separate -> beats -> analyze -> vocals -> sections -> chart -> validate -> build. On a
+hand-arranged song (`chart/notes_*.md` or `chart/review.md`) `run` and `scripts/batch_songs.py`
+skip `beats` and `chart` unless `--force-arranged`. `song.json vocal_gender_source: "user"` marks
+a stated singer gender (`new --vocal-gender`, queue `vocal_gender`); `rb3f vocals` only guesses
+when none is set, and `validate` warns (`vocal_gender_guessed`) while a guess is in use.
 
 ## 6. Charting approach
 

@@ -11,7 +11,8 @@ Recipe established by experiment (see docs/BUILD_NOTES.md):
   * PS3 package: `onyx debug song.yml gen/target/rb3/rb3-ps3.pkg` (hidden command; `onyx build`
     only makes Xbox CONs). Output lands in <yml dir>/gen-<exe mtime>-<yml mtime>/target/rb3/.
   * After the build we open the pkg, check the RB3 layout, parse songs.dta, check the mogg is
-    type 0x0B and that the .mid.edat decrypts with the folder-name key (`onyx unwrap`), and
+    type 0x0B, that the .mid.edat header is right (`check_edat_header`: NPD magic, licence 3,
+    content ID UP8802-BLUS30463_00-<FOLDER>) and that it decrypts with the folder-name key (`onyx unwrap`), and
     record folder / shortname / content id / sha256 in songs/<slug>/dist/build.json, which
     `rb3f deploy` reads to know which USRDIR folder the install will create.
 """
@@ -445,6 +446,37 @@ def magma_messages(text: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------- pkg inspection
+EDAT_MAGIC = b"NPD\x00"
+EDAT_LICENSE = 3          # big-endian u32 at bytes 8-12; Onyx's good builds write 3
+
+
+def edat_content_id(folder: str) -> str:
+    return f"UP8802-BLUS30463_00-{folder}"
+
+
+def check_edat_header(header: bytes, folder: str) -> list[str]:
+    """Problems in the NPD header of a `.mid.edat` (empty list = fine).
+
+    Layout, read from pkgs our pipeline built that the game loads (where_you_are, evil_woman,
+    uprising, test_starman): bytes 0-4 magic `NPD\\0`, 4-8 version (2), 8-12 licence type (3,
+    big-endian), 12-16 app type, 0x10-0x40 content ID `UP8802-BLUS30463_00-<FOLDER>`, NUL-padded.
+    A known build-tool failure writes licence 0 and an empty content ID; the game then says
+    "Unable to load song, skipping..."."""
+    out = []
+    if len(header) < 0x40:
+        return [f"edat header is only {len(header)} bytes"]
+    if header[:4] != EDAT_MAGIC:
+        out.append(f"edat magic {header[:4]!r}, expected {EDAT_MAGIC!r}")
+    lic = int.from_bytes(header[8:12], "big")
+    if lic != EDAT_LICENSE:
+        out.append(f"edat licence type {lic}, expected {EDAT_LICENSE}")
+    cid = header[0x10:0x40].rstrip(b"\x00").decode("latin-1", "replace")
+    want = edat_content_id(folder)
+    if cid != want:
+        out.append(f"edat content ID {cid!r}, expected {want!r}" + (" (empty)" if not cid else ""))
+    return out
+
+
 def inspect_pkg(pkg_path: Path, verify_dir: Path | None = None) -> dict:
     """Check the RB3 PS3 layout inside a pkg, parse songs.dta, check mogg + edat round-trip."""
     P = load_pkg_module()
@@ -482,6 +514,13 @@ def inspect_pkg(pkg_path: Path, verify_dir: Path | None = None) -> dict:
               "dta": {k: v for k, v in s.items() if not k.startswith("_")}}
     if mogg_type != 0x0B:
         raise BuildError(f"mogg type byte 0x{mogg_type:02X}; PS3 RB3 needs 0x0B")
+    edat_it = next(i for i in items if i["name"] == need[0])
+    bad = check_edat_header(p.read_data(edat_it["offset"], min(0x80, edat_it["size"])), folder)
+    if bad:
+        raise BuildError(f"{short}.mid.edat header is wrong (the game would skip the song with \"Unable to load "
+                         f"song\"): " + "; ".join(bad) + ". Rebuild; if it repeats, the Onyx edat step is failing "
+                         "on this machine")
+    result["edat_header"] = "ok"
     if verify_dir is not None:
         if verify_dir.exists():
             shutil.rmtree(verify_dir)

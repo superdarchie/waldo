@@ -209,3 +209,138 @@ Reference times are shifted with `beatgrid.trim.source_offset_seconds`; scanning
 
   Result: longest run 5, entropy 2.31, and every section has K, R and Y with toms in the figures.
 - `resolve_crossovers` stale-list crash: kept the coordinator's fix and added a regression test.
+
+## 5. Piece-stem evidence, swing, fills and groove-preserving reductions (2026-12-30)
+
+Driven by two hand-arranged references (`evil_woman`: straight rock on ride; `uprising`: glam
+shuffle on the floor tom, no hats). All numbers below were measured on this machine; scripts were
+kept in the drums agent's scratchpad.
+
+### What changed
+
+**Transcription (`audio/drums.py`).**
+- `stem_onsets(pieces, sr)`: positive mel flux of the *linear* magnitude of every DrumSep piece
+  stem (a silent stem stays near zero), its peaks and a 20 Hz RMS track. `transcribe_drums`
+  writes it to `analysis/drum_stem_onsets.json` (~0.5 MB; drums.json stays ~60 kB and points at
+  it with `stem_onsets_file`).
+- `refine_kit_hits(hits, stem_onsets, tom_audio)`, applied in `transcribe_drums` and, for songs
+  analysed before this change, on the fly by the chart stage (`evidence_for_song`, read-only):
+  - crash only with the crash stem's own attack (>= 0.25 of its loud attacks and >= 1.5x the
+    ride/hh attack); a "crash" with no cymbal attack at all is dropped (the ringing crash);
+  - ride <-> hi-hat moved only on a 2x stem difference (the two stems bleed into each other);
+  - a tom detected *together with* a kick/snare hit needs a tom-stem attack >= 3x the song's
+    kick/snare bleed level (median tom/kick ratio at kick and snare hits) and >= 0.12 of the tom
+    stem's loud attacks; a tom detected alone needs only 0.04 (You're Welcome's log drums);
+  - tom pitch = strongest 50-400 Hz peak of the tom stem; clusters split only at gaps > 2.5
+    semitones (one drum measures ~4 semitones wide: uprising 88-112 Hz), or by k-means when
+    there is no gap but p10-p90 > 7 semitones (melodic log drums).
+- Measured against the hand charts (+-35 ms): evil_woman crash P/R 0.19/0.79 -> 0.56/0.61 (231 -> 62
+  crash hits; the remaining misses are bar-line crashes the detector put on the ride), uprising
+  tom precision 0.44 -> 0.76 (1127 -> 645 tom hits, recall 0.83 -> 0.80).
+
+**Expert (`chart/drums.py`).**
+- `swing_by_section`: median off-beat position of the hits; a section swings when the hits at
+  0.56-0.70 of the beat outnumber both the straight 8th (0.42-0.56) and the 16th "a" (0.70-0.82)
+  by 1.5x. Swung sections are quantised on the triplet grid. uprising 0.625 (31 sections),
+  You're Welcome 0.635, baby_its_cold_outside 0.648; smells_like_teen_spirit (early-played 16th
+  syncopation at ~0.70) is correctly straight.
+- `pulse_plan` / `stamp_pulse`: per section, on its kit bars, for the hh (Y) and ride (B) stems:
+  stem p90 RMS within 25 dB of the kick/snare stems; pulse-slot attacks >= 1.4x the in-between
+  slots; >= 60 % of pulse slots attacked; and on those slots the cymbal attack is >= 0.25 of the
+  kick/snare/tom attack there (uprising's "pulse" is tom bleed at 0.04). Kinds: straight 8ths,
+  swung 8ths (0, 2/3), 16ths (only on top of an accepted 8th pulse). One lane per song unless a
+  section only has the other. Sections without a section-wide pulse are stamped only in bars
+  with >= 75 % attacked pulse slots. Stamped bars lose the detector's own Y/B hits; tom slots
+  and a fill half with >= 2 toms are left alone.
+  evil_woman: 12 of 19 sections, 90 bars (ride 10 sections, hh 4); hand arranger 14-126 "8ths
+  throughout". The stem contrast in evil_woman is 2.5-9.6 (arranger 1.6-2.6 with a different
+  window). uprising: none (correct).
+- `crashes_from_stem`: a G on an 8th (triplet: 0, 2/3) slot where the crash stem attacks clearly
+  (>= 0.35 of its loud attacks, 1.5x the ride/hh and the previous crash slot, >= 0.1 of the drum
+  attack); detected G without its own attack is removed. Section downbeats get crash+kick only
+  where such a G exists (before: whenever there was any accent). Crashes are kept out of the
+  bar-to-bar regularisation (each bar keeps its own; a groove's crash slot without a crash falls
+  back to the timekeeping cymbal).
+- Regularisation with piece stems (`REG_STEM`): strict-majority consensus, 2-bar grooves need 3
+  bars per phase and win at +0.01 mean F1 (was 0.06: lost evil_woman's crash-bar / groove-bar
+  kick figure; K F1 0.84 -> 0.91), and a bar that adds its own tom/snare figure (>= 2 new toms,
+  a tom on a groove kick/snare slot counting half, or >= 3 new snares) is never replaced by the
+  groove. Hand-percussion songs and kit songs without piece stems keep the old settings and
+  fill rule (`REG_LEGACY`): we_know_the_way Expert is identical to before.
+- Fill bars are judged against the groove (`fill_deviation`): a floor-tom groove is not a fill;
+  a 2-bar figure whose one bar adds >= 3 toms (or 2 toms + 2 snares) marks that phase as fills
+  (evil_woman 123/125). Tried and dropped: centring stem lookups on a per-bar grid lag measured
+  from kick/snare attacks (lost 0.03 X F1 on evil_woman and a third of smells_like's crashes).
+
+**Reductions (`chart/reduce_drums.py`).**
+- Tempo thresholds use the mean tempo over +-2 bars (`_Ctx.bpm`). Uprising's map flips 125.0 /
+  130.4 BPM beat to beat across the 130 BPM Easy-spacing threshold; identical bars now reduce
+  identically (test). Corpus scores are unchanged by it (Harmonix maps are smooth).
+- Hard keeps the 2/4 kick under the snare in four-on-the-floor bars *without* a hat/ride pulse
+  (`HARD_FOTF_MODE = "no_timekeeping"`): there the kick is the pulse (uprising). Harmonix drops
+  it on Hard even in long four-on-the-floor runs (kept 11 % of 1871 hits in 26 songs < 140 BPM,
+  2 % at >= 140 BPM; Medium 0 %); keeping it everywhere costs Hard K F1 0.852 -> 0.823 on the
+  corpus. `"runs"` keeps it in runs of >= 4 such bars below 140 BPM (evil_woman 111-117).
+- Medium keeps a shuffle's right hand: a pad on the swung 8th of most beats stays after beats 1
+  and 3 (`_swing_timekeeping`). The floor tom is folded into blue only in bars that also use
+  another tom (a floor-tom groove keeps its drum).
+- Easy uses kick/snare where hands-only would leave nothing but the snare.
+- `canonicalise` (Medium and Easy): same Expert figure (cymbals as one class, timekeeping lane,
+  fill status and Easy section mode in the key) within a run of bars <= 2 apart -> the most
+  common reduction; each bar keeps its own crash. Not on Hard (corpus Hard B F1 0.962 -> 0.939
+  with it). Song-wide groups lowered corpus Easy K F1 0.587 -> 0.405: Harmonix varies Easy by
+  section on purpose.
+- `ensure_min_gems`: every bar, and every span in `reduce_all(od_spans=...)`, keeps
+  min(2, gems above) gems. `_protect` now also keeps a gem *after* every fill-end gem (spacing
+  gives way if needed).
+
+**Validator.** `fill_no_gem_after` now needs a gem strictly after the lane's end gem: Magma
+rejected you_get_what_you_give's lane ending on the part's last gem ("No gems after drum fill at
+[141:1:000]") while the old rule saw the gem at the end tick. Corpus: all 3773 fill lanes of 180
+charts have >= 1 gem after their end tick on every difficulty (minimum exactly 1, on 1-8 lanes per
+difficulty); no current song chart violates the tightened rule.
+
+### Numbers before -> after
+
+Reducer on the Harmonix corpus (115 charts, median onset F1, `evaluate_corpus`):
+
+| diff | * | K | B | Y | count ratio | kick ratio | violations |
+|---|---|---|---|---|---|---|---|
+| Hard | 0.961 -> 0.960 | 0.852 -> 0.850 | 0.962 -> 0.962 | 0.978 -> 0.978 | 1.02 -> 1.02 | 0.97 -> 0.97 | 0 |
+| Medium | 0.963 -> 0.965 | 0.807 -> 0.810 | 0.774 -> 0.786 | 0.945 -> 0.952 | 1.03 -> 1.03 | 0.83 -> 0.84 | 0 |
+| Easy | 0.913 -> 0.917 | 0.555 -> 0.587 | 0.763 -> 0.770 | 0.751 -> 0.761 | 1.02 -> 1.02 | 0.66 -> 0.66 | 0 |
+
+Generated vs hand-arranged, lane-aware F1 (+-35 ms or same tick; regenerated from analysis):
+
+| song | X | H | M | E |
+|---|---|---|---|---|
+| evil_woman | 0.701 -> 0.780 | 0.701 -> 0.785 | 0.673 -> 0.783 | 0.640 -> 0.877 |
+| uprising | 0.525 -> 0.890 | 0.411 -> 0.909 | 0.540 -> 0.922 | 0.627 -> 0.922 |
+
+Reducer alone on the hand Expert vs the hand H/M/E: evil_woman 1.000/1.000/0.976 -> 1.000/0.999/0.974
+(its H/M/E were made by the old reducer plus 4 hand-fixed Easy bars); uprising 0.862/0.799/0.869 ->
+0.954/0.929/0.941 (hand-written H/M/E).
+
+Official charts: transcription (drums.json, 50 ms) Starman 0.981/0.996/0.965 (overall/kick/snare)
+unchanged; You're Welcome 0.877 -> 0.874 overall, kick/snare unchanged. Expert vs chart (any lane,
+50 ms): Starman 0.984 -> 0.987 (hats 0.84 -> 0.95, toms 0.80 -> 0.91); You're Welcome 0.753 -> 0.837
+(K 0.68 -> 0.80, G 0.30 -> 0.88) but its Y 0.86 -> 0.65: the hh stem carries a swung pulse the
+human did not chart (they charted Y on the beats there).
+
+Fills: musical fill bars vs the arranger's lists - evil_woman [13, 34, 119, 121] -> [13, 119, 121,
+123, 125] (real: 13, 61 half, 119, 121, 123, 125); uprising [5, 42, 46, 62, 65, 66, 82, 86, 90, 102,
+141, 148, 151, 152, 156, 158] -> [65, 66, 86, 130, 132, 133, 151, 152] (real: 15 bars incl. six
+descending-tom fills on one drum that pitch cannot reveal, and 102/148 whose triplet toms the
+detector misses). Activation lanes after a full `rb3f chart` on scratch copies: uprising 26 -> 27
+(5.4 / min), evil_woman 17 -> 17 (4.1 / min); corpus 6.9 / min (p10 5.1). The count is set by
+`overdrive.place_fills`' every-4th-bar filler, not by the fill list.
+
+### Known weaknesses (new)
+
+- Hi-hat vs ride per section rests on stem attacks that bleed into each other; evil_woman 63-66,
+  92 and 111-118 come out on Y where the arranger heard ride.
+- Ghost notes (uprising's 4T snare, 6 dB under the backbeat) are not recovered from the snare stem.
+- Easy mode still follows section labels; bars at mislabelled section edges (evil_woman 31-32,
+  110, 124) can differ from the neighbouring bars of the same figure.
+- smells_like_teen_spirit loses about a third of its crashes (145 -> 99) where the crash stem's
+  attack sits under the hh stem's.

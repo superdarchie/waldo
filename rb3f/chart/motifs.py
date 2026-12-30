@@ -210,10 +210,15 @@ def stamp_events(events, motifs, tm, main_pitch, set_main_pitch):
     return out
 
 
-def stamp_lanes(gems: list, events: list, motifs: list, tm, copy_dur: bool = False) -> list:
+def stamp_lanes(gems: list, events: list, motifs: list, tm, copy_dur: bool = False, transposed: bool = True,
+                dur_caps: list | None = None) -> list:
     """Copy the canonical instance's lanes to every instance of each motif. `gems[i]` belongs
     to `events[i]`. Transposed instances get the canonical shape moved by the difference of
-    their own first-slot root lane (clamped into the five lanes)."""
+    their own first-slot root lane (clamped into the five lanes); with `transposed=False` they
+    are left alone (a stable pitch -> lane map already gives them their own correct shape).
+    With `copy_dur` the canonical sustain is copied, but never longer than the instance's own
+    `dur_caps[i]` (its measured hold and the air before its next gem): a repeat that is not
+    held as long does not inherit a long tail."""
     if not motifs:
         return gems
     LANES = "GRYBO"
@@ -237,6 +242,13 @@ def stamp_lanes(gems: list, events: list, motifs: list, tm, copy_dur: bool = Fal
             inst = pos.get((m.id, b))
             if not inst:
                 continue
+            if not transposed and m.transpose.get(b, 0) != 0:
+                if copy_dur:
+                    for rel, gi in inst.items():
+                        if rel in can:
+                            d = gems[can[rel]][1]
+                            out[gi][1] = min(d, dur_caps[gi]) if dur_caps is not None else d
+                continue
             delta = 0
             if m.transpose.get(b, 0) != 0 and first_rel in inst:
                 delta = LANES.index(gems[inst[first_rel]][2][0]) - can_root
@@ -250,7 +262,7 @@ def stamp_lanes(gems: list, events: list, motifs: list, tm, copy_dur: bool = Fal
                 cg = gems[can[rel]]
                 out[gi][2] = "".join(LANES[x + delta] for x in shapes[rel])
                 if copy_dur:
-                    out[gi][1] = cg[1]
+                    out[gi][1] = min(cg[1], dur_caps[gi]) if dur_caps is not None else cg[1]
     return out
 
 

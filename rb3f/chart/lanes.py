@@ -172,6 +172,281 @@ def chord_width(e) -> int:
     return 2 if e.extra.get("span", 0) >= 7 else 1
 
 
+# ----------------------------------------------------------------------------- stable pitch maps
+FLAT_SHARE_MAX = 0.04       # a song-wide map may flatten at most this share of the melodic moves
+GROUP_FLAT_SHARE_MAX = 0.10 # ... a section-group map this share (else moving windows)
+W_SPACING = 0.25            # cost per lane of deviation from the interval-aware spacing
+MERGE_COST = 1.0            # cost of sharing a lane between two neighbouring pitches (as one flat move)
+
+
+def _pair_counts(seqs: list[list[int]]) -> dict:
+    """Weighted counts of nearby distinct pitch pairs inside phrases: consecutive notes 1.0,
+    one note apart 0.75 (both would look flat if mapped to one lane). Keys (lo, hi)."""
+    c: dict = {}
+    for s in seqs:
+        for k in range(len(s)):
+            for d, w in ((1, 1.0), (2, 0.75)):
+                if k + d < len(s) and s[k] != s[k + d]:
+                    a, b = sorted((s[k], s[k + d]))
+                    c[(a, b)] = c.get((a, b), 0.0) + w
+    return c
+
+
+def fit_monotone(seqs: list[list[int]], need: dict | None = None, width: int = 5, octave_gap: int = 2,
+                 register: float = 0.5, max_flat: float = FLAT_SHARE_MAX) -> dict | None:
+    """One pitch -> lane map for a whole passage (DESIGN §6.3: same pitch = same colour, higher
+    pitch never further left). `seqs` are the anchor-pitch sequences of its phrases.
+
+    The map is monotone: distinct pitches are placed left to right, adjacent pitches may share a
+    lane only when they rarely sound next to each other (the cost is the number of nearby moves
+    that would look flat, `_pair_counts`); lane steps follow the interval (lane_gap) as far as
+    the width allows. Solved exactly by dynamic programming over runs of merged pitches.
+    `need` = lanes needed above a pitch (chord width). Returns None when the best map still
+    flattens more than `max_flat` of the moves (the passage needs moving windows instead)."""
+    u = sorted({p for s in seqs for p in s})
+    if not u:
+        return {}
+    need = need or {}
+    n = len(u)
+    ix = {p: i for i, p in enumerate(u)}
+    pairs = _pair_counts([[ix[p] for p in s] for s in seqs])
+    total = sum(pairs.values())
+    # flat[a][b]: cost of one lane for pitches a..b
+    flat = [[0.0] * n for _ in range(n)]
+    mcost = [[0.0] * n for _ in range(n)]       # flat + MERGE_COST per merged neighbour
+    for a in range(n):
+        acc = 0.0
+        for b in range(a, n):
+            acc += sum(pairs.get((k, b), 0.0) for k in range(a, b))
+            flat[a][b] = acc
+            mcost[a][b] = acc + MERGE_COST * (b - a)
+    adj = [pairs.get((i, i + 1), 0.0) for i in range(n - 1)]
+    want = [lane_gap(u[i + 1] - u[i], octave_gap) for i in range(n - 1)]
+    nmax = [max(need.get(u[k], 0) for k in range(a, n)) for a in range(n)]
+    INF = float("inf")
+    top = width - 1
+    # best[i][L] = (cost, back) for pitches 0..i-1 placed, last run on lane L
+    best = [[(INF, None)] * width for _ in range(n + 1)]
+    for j in range(n):                      # first run 0..j
+        rn = max(need.get(u[k], 0) for k in range(0, j + 1))
+        for L in range(width):
+            if L + rn > top:
+                continue
+            c = mcost[0][j]
+            if c < best[j + 1][L][0]:
+                best[j + 1][L] = (c, (0, None))
+    for i in range(1, n):
+        for L in range(width):
+            c0 = best[i][L][0]
+            if c0 == INF:
+                continue
+            for j in range(i, n):
+                rn = max(need.get(u[k], 0) for k in range(i, j + 1))
+                for L2 in range(L + 1, width):
+                    if L2 + rn > top:
+                        break
+                    sp = W_SPACING * abs((L2 - L) - want[i - 1]) * (1.0 + adj[i - 1])
+                    c = c0 + mcost[i][j] + sp
+                    if c < best[j + 1][L2][0]:
+                        best[j + 1][L2] = (c, (i, L))
+    end = min(range(width), key=lambda L: (best[n][L][0], L))
+    if best[n][end][0] == INF:
+        return None
+    lanes = [0] * n
+    k, L = n, end
+    flat_cost = 0.0
+    while k > 0:
+        _c, (i, Lp) = best[k][L]
+        for m in range(i, k):
+            lanes[m] = L
+        flat_cost += flat[i][k - 1]
+        k, L = i, (Lp if Lp is not None else 0)
+    if total and flat_cost > max_flat * total:
+        return None
+    # place the map by register inside the lanes it leaves free
+    lo, hi = min(lanes), max(lanes[m] + need.get(u[m], 0) for m in range(n))
+    room = top - (hi - lo)
+    off = int(round(register * room)) - lo
+    return {p: lanes[ix[p]] + off for p in u}
+
+
+def _from_memory(gp: list[int], memory: dict, need: dict, octave_gap: int) -> dict | None:
+    """The window's map from the lanes its pitches had before, when that is still a legal,
+    strictly increasing map: known pitches keep their lane, new ones slot in between their known
+    neighbours (interval-aware step from the lower one). None when it does not fit."""
+    u = sorted(set(gp))
+    known = [p for p in u if p in memory]
+    if not known:
+        return None
+    m = {p: memory[p] for p in known}
+    if any(m[a] >= m[b] for a, b in zip(known, known[1:])):
+        return None
+    for p in u:
+        if p in m:
+            continue
+        lo = max([q for q in m if q < p], default=None)
+        hi = min([q for q in m if q > p], default=None)
+        lo_l = m[lo] + 1 if lo is not None else 0
+        hi_l = m[hi] - 1 if hi is not None else 4
+        if lo_l > hi_l:
+            return None
+        want = m[lo] + lane_gap(p - lo, octave_gap) if lo is not None else m[hi] - lane_gap(hi - p, octave_gap)
+        m[p] = max(lo_l, min(hi_l, want))
+    if any(m[p] + need.get(p, 0) > 4 or m[p] < 0 for p in u):
+        return None
+    return m
+
+
+def sticky_windows(phrases_pitches: list[list[int]], need: dict | None = None, register: float = 0.5,
+                   bar_groups: list | None = None, octave_gap: int = 2) -> list[list[int]]:
+    """Lanes for passages too wide for one map. Each phrase (or, when a phrase has more than
+    five distinct pitches, each bar / greedy run of five) gets its own interval-aware rank map;
+    the map is then shifted so that as many of its notes as possible keep the lane their pitch
+    had last time (the window moves only when the range demands it), with the step from the
+    previous window keeping the direction of the pitch motion."""
+    need = need or {}
+    out = []
+    memory: dict = {}                      # pitch -> lane it was last charted on
+    prev_last = None                       # (pitch, lane)
+    for k, ps in enumerate(phrases_pitches):
+        lanes = [0] * len(ps)
+        bars = (bar_groups[k] if bar_groups else None) or [0] * len(ps)
+        groups = [list(range(len(ps)))]
+        if len(set(ps)) > 5:
+            groups, cur, cb = [], [], None
+            for i, b in enumerate(bars):
+                if cur and b != cb:
+                    groups.append(cur)
+                    cur = []
+                cur.append(i)
+                cb = b
+            if cur:
+                groups.append(cur)
+            fine = []
+            for g in groups:
+                fine.extend([[g[j] for j in w] for w in _greedy_windows([ps[i] for i in g], list(range(len(g))), 5)])
+            groups = fine
+        for g in groups:
+            gp = [ps[i] for i in g]
+            m = _from_memory(gp, memory, need, octave_gap) or rank_map(gp, 5, register, need, octave_gap) \
+                or {p: 2 for p in gp}
+            base = [m[p] for p in gp]
+            lo_s = -min(base)
+            hi_s = 4 - max(b + need.get(p, 0) for b, p in zip(base, gp))
+            cands = list(range(lo_s, hi_s + 1)) or [0]
+
+            def direction_ok(sh):
+                if prev_last is None:
+                    return True
+                pp, pl = prev_last
+                d, l0 = gp[0] - pp, base[0] + sh
+                return (d > 0 and l0 > pl) or (d < 0 and l0 < pl) or (d == 0 and l0 == pl)
+
+            def score(sh):
+                keep = sum(1 for b, p in zip(base, gp) if memory.get(p) == b + sh)
+                return (direction_ok(sh), keep, -abs(sh))
+
+            sh = max(cands, key=score)
+            ln = [max(0, min(4, b + sh)) for b in base]
+            for i, l in zip(g, ln):
+                lanes[i] = l
+            for p, l in zip(gp, ln):
+                memory[p] = l
+            prev_last = (gp[-1], ln[-1])
+        out.append(lanes)
+    return out
+
+
+def assign_stable(events, tm, part: str, section_info, register_of, group_of=None, report=None) -> list[str]:
+    """Lanes with a stable pitch -> lane mapping (see module doc and FIVELANE_NOTES §1 step 6):
+
+    1. one monotone map for the whole part when it fits five lanes with almost no flattened
+       moves (`fit_monotone`) - a line built on a few pitches keeps one lane per pitch all song;
+    2. else one map per section group (all repeats of a section share it);
+    3. else sticky ladder windows inside the group (`sticky_windows`): the window moves only when
+       a phrase's range does not fit the current one.
+    Chords: root lane from the map, width 2 for open voicings (fifth or wider), else 1."""
+    n = len(events)
+    lanes = [""] * n
+    if not n:
+        return lanes
+    og = 3 if part == "bass" else 2
+    starts = [s for s in section_info("starts")]
+    phs = phrases(events, tm, starts)
+    need = {}
+    for e in events:
+        if e.extra.get("chord") and part != "bass":
+            need[e.extra["mp"]] = max(need.get(e.extra["mp"], 0), chord_width(e))
+    seqs = [[events[i].extra["mp"] for i in ph] for ph in phs]
+    roots = [None] * n
+    how = {}
+    # chords narrowed to one lane above the root may be needed to keep the roots apart
+    need1 = {p: min(1, w) for p, w in need.items()}
+    m = fit_monotone(seqs, need, 5, og, 0.5)
+    if m is None and need:
+        m = fit_monotone(seqs, need1, 5, og, 0.5)
+    if m is not None:
+        for ph in phs:
+            for i in ph:
+                roots[i] = m[events[i].extra["mp"]]
+        how["part"] = "one map"
+    else:
+        gkey = (lambda t: group_of(t)) if group_of else (lambda t: section_info(t).get("label"))
+        by_g: dict = {}
+        for ph in phs:
+            by_g.setdefault(gkey(events[ph[0]].tick), []).append(ph)
+        for g, gph in by_g.items():
+            gseq = [[events[i].extra["mp"] for i in ph] for ph in gph]
+            width = section_info(events[gph[0][0]].tick).get("width", 5)
+            reg = float(np.mean([register_of(p) for s in gseq for p in s]))
+            gm = None
+            # the section's own width (4 lanes outside choruses) only when it costs (almost) no
+            # flattening; otherwise all five lanes with up to GROUP_FLAT_SHARE_MAX flattened moves
+            for w, mf, nd in ((width, FLAT_SHARE_MAX, need), (5, FLAT_SHARE_MAX, need1),
+                              (5, GROUP_FLAT_SHARE_MAX, need), (5, GROUP_FLAT_SHARE_MAX, need1)):
+                gm = fit_monotone(gseq, nd, w, og, reg, mf)
+                if gm is not None:
+                    break
+            if gm is not None:
+                for ph in gph:
+                    for i in ph:
+                        roots[i] = gm[events[i].extra["mp"]]
+                how[str(g)] = "group map"
+                continue
+            bars = [[tm.bar_of(events[i].tick) for i in ph] for ph in gph]
+            res = sticky_windows(gseq, need, reg, bars, og)
+            for ph, ls in zip(gph, res):
+                for i, l in zip(ph, ls):
+                    roots[i] = l
+            how[str(g)] = "windows"
+    for i, e in enumerate(events):
+        r = int(roots[i])
+        if e.extra.get("chord") and part != "bass":
+            w = chord_width(e)
+            if r + w > 4:
+                if 4 - r >= 1:
+                    w = 4 - r
+                else:
+                    r = 4 - w
+            lanes[i] = LANES[r] + LANES[r + w]
+        else:
+            lanes[i] = LANES[r]
+    if report is not None:
+        report["lane_maps"] = how
+    return lanes
+
+
+def pitch_lane_stability(events, lanes) -> float:
+    """Share of gems on their anchor pitch's most common root lane (1.0 = one lane per pitch)."""
+    from collections import Counter
+
+    by_p: dict = {}
+    for e, l in zip(events, lanes):
+        by_p.setdefault(e.extra.get("mp"), Counter())[l[0]] += 1
+    tot = sum(sum(c.values()) for c in by_p.values())
+    return round(sum(max(c.values()) for c in by_p.values()) / tot, 3) if tot else 1.0
+
+
 def assign(events, tm, part: str, section_info, register_of) -> list[str]:
     """Lanes for every event. `section_info(tick) -> dict(width=..)`; `register_of(pitch) -> 0..1`."""
     n = len(events)
@@ -299,9 +574,16 @@ def strum_patterns(events, lanes, tm, min_run: int = 6, weak_pct: float = 35) ->
     return out
 
 
-def break_long_runs(events, lanes, max_run: int = 7) -> list[str]:
-    """Identical-gem runs longer than the corpus p90 are broken by moving every other weak gem
-    of the run one lane towards the centre (pedal tones keep their first and accented notes)."""
+def break_long_runs(events, lanes, max_run: int = 7, pedal_max: int = 24, tm=None, octave: int = 2) -> list[str]:
+    """Identical-gem runs longer than `max_run` that hide real pitch motion (different anchor
+    pitches merged onto one lane) get the moving notes back: a note above the run's main pitch
+    moves one lane right, a note below one lane left. A run of one repeated pitch (a pedal, a
+    chug) keeps its lane up to `pedal_max` gems (below the corpus p90 of the longest run per
+    chart: guitar 27, bass 32, keys 16); a longer one is played root / octave: its off-beat gems
+    (every gem not on a beat; every second gem when all are on beats) move `octave` lanes up
+    (down when there is no room) - one fixed second lane for the run, as a bass octave figure."""
+    from collections import Counter
+
     out = list(lanes)
     n = len(out)
     i = 0
@@ -311,16 +593,27 @@ def break_long_runs(events, lanes, max_run: int = 7) -> list[str]:
             j += 1
         if j - i + 1 > max_run:
             run = list(range(i, j + 1))
-            s = sorted(run, key=lambda k: events[k].strength)
-            weak = set(s[: len(run) // 3])
-            for k in run[1::2]:
-                if k not in weak:
-                    continue
-                l = out[k]
-                li = [LANES.index(c) for c in l]
-                d = 1 if li[0] < 2 else -1
-                nl = [x + d for x in li]
-                if min(nl) >= 0 and max(nl) <= 4:
-                    out[k] = "".join(LANES[x] for x in nl)
+            anchors = [events[k].extra.get("mp") for k in run]
+            if len(set(anchors)) > 1:
+                main = Counter(anchors).most_common(1)[0][0]
+                for k in run:
+                    p = events[k].extra.get("mp")
+                    if p == main:
+                        continue
+                    d = 1 if p > main else -1
+                    li = [LANES.index(c) for c in out[k]]
+                    nl = [x + d for x in li]
+                    if min(nl) >= 0 and max(nl) <= 4:
+                        out[k] = "".join(LANES[x] for x in nl)
+            elif j - i + 1 > pedal_max:
+                li = [LANES.index(c) for c in out[i]]
+                d = octave if max(li) + octave <= 4 else -octave
+                if min(li) + d >= 0:
+                    offs = [tm is not None and tm.metric_level(events[k].tick) not in ("downbeat", "beat") for k in run]
+                    if not any(offs):             # all on beats: every second gem instead
+                        offs = [m % 2 == 1 for m in range(len(run))]
+                    for k, off in zip(run, offs):
+                        if off:
+                            out[k] = "".join(LANES[x + d] for x in li)
         i = j + 1
     return out

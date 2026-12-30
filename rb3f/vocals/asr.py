@@ -64,7 +64,10 @@ def activity_clips(x16: np.ndarray, rel_db: float = -32.0, merge_gap: float = 2.
 
 
 def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model: str = DEFAULT_MODEL,
-               compute_type: str = "int8_float16", clips=None) -> dict:
+               compute_type: str = "int8_float16", clips=None, clip_languages: list | None = None,
+               language_search: dict | None = None) -> dict:
+    """`language` None = Whisper's language detection per clip; `clip_languages` overrides it per
+    clip. Each returned segment carries the clip index and the language it was decoded in."""
     if not ASR_PY.exists():
         raise RuntimeError(f"ASR env missing: {ASR_PY} (see docs/VOCALS_NOTES.md for the install command)")
     p.work.mkdir(parents=True, exist_ok=True)
@@ -82,7 +85,8 @@ def transcribe(p: SongPaths, x16: np.ndarray, language: str | None = "en", model
            "dll_dirs": [str(TORCH_LIB)], "language": language, "clips": clips, "beam_size": 5,
            "temperature": [0.0, 0.2, 0.4, 0.6], "compression_ratio_threshold": 2.2,
            "log_prob_threshold": -1.0, "no_speech_threshold": 0.6,
-           "hallucination_silence_threshold": 2.0, "vad_filter": False}
+           "hallucination_silence_threshold": 2.0, "vad_filter": False,
+           "clip_languages": clip_languages, "language_search": language_search}
     rq = p.work / "asr_request.json"
     rq.write_text(json.dumps(req), encoding="utf-8")
     env = dict(os.environ)

@@ -169,6 +169,13 @@ def decide_spoken(phrases: list[dict], trk: dict) -> None:
     """Phrase-level talky decision (never mix pitched and unpitched inside a word; avoid mixing
     inside a phrase). Sets phrase["spoken"] and each word's "unpitched"."""
     for ph in phrases:
+        if ph["words"] and all(w.get("placeholder") for w in ph["words"]):
+            # pitch-only route: built from stable pitch regions only, sung by construction
+            ph["spoken"] = False
+            ph["speech_features"] = {"route": "pitch"}
+            for w in ph["words"]:
+                w["unpitched"] = False
+            continue
         flat, rate = phrase_speech_features(ph, trk)
         scores = [word_unpitched_score(w) for w in ph["words"]]
         judged = [s for s in scores if s is not None]
@@ -200,6 +207,51 @@ def _vfrac(trk: dict, t0: float, t1: float) -> float:
     return len(_voiced_idx(trk, t0, t1)) / n
 
 
+SILENT_REL = -40.0       # dB below the stem's p95 level: nothing audible
+LEAD_SILENCE = 0.1       # s of silence at a syllable start that is cut off
+INNER_SILENCE = 0.25     # s of silence inside a syllable that ends it (singer stopped)
+
+
+def _silence_cut(trk: dict, t0: float, t1: float) -> tuple[float, float] | None:
+    """New (t0, t1) for a syllable that starts in silence or has a long silence inside it, None if
+    nothing changes. The tube must cover sound: leading silence is cut (an unvoiced but audible
+    consonant is kept), and at an inner silence >= INNER_SILENCE the syllable keeps the side with
+    more voiced time."""
+    if "db" not in trk or "ref_db" not in trk:
+        return None
+    a, b = int(round(t0 / HOP)), max(int(round(t0 / HOP)) + 1, int(round(t1 / HOP)))
+    db = trk["db"][a:b]
+    if len(db) < 3:
+        return None
+    sil = (db < trk["ref_db"] + SILENT_REL) & ~(trk["f0"][a:b] > 0)
+    n0, n1 = 0, len(sil)
+    k = 0
+    while k < len(sil) and sil[k]:
+        k += 1
+    if k * HOP >= LEAD_SILENCE and k < len(sil):
+        n0 = k
+    # inner silences
+    from rb3f.vocals.coverage import runs
+
+    inner = [(i, j) for i, j in runs(sil[n0:]) if (j - i) * HOP >= INNER_SILENCE and i > 0]
+    if inner:
+        i, j = inner[0]
+        voiced = trk["f0"][a + n0:a + n1] > 0
+        before, after = int(voiced[:i].sum()), int(voiced[j:].sum())
+        if before >= after:
+            n1 = n0 + i
+        else:
+            n0 = n0 + j
+            rest = [(p, q) for p, q in runs(sil[n0:]) if (q - p) * HOP >= INNER_SILENCE and p > 0]
+            if rest:
+                n1 = n0 + rest[0][0]
+    if n0 == 0 and n1 == len(sil):
+        return None
+    if (n1 - n0) * HOP < MIN_SYL:
+        return None
+    return (a + n0) * HOP, (a + n1) * HOP
+
+
 def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
     """No tube without a voice (pitched phrases only; talkies keep their consonants):
     * every syllable / melisma note ends at its last voiced frame (+20 ms);
@@ -207,7 +259,8 @@ def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
     * a mostly unvoiced syllable is merged into its neighbour in the same word (lyric kept);
     * a single-syllable word that is mostly unvoiced is dropped;
     * phrase spans shrink to their words; empty phrases disappear."""
-    st = {"trimmed_s": 0.0, "notes_removed": 0, "syllables_merged": 0, "words_dropped": 0, "phrases_dropped": 0}
+    st = {"trimmed_s": 0.0, "silence_cut_s": 0.0, "notes_removed": 0, "syllables_merged": 0, "words_dropped": 0,
+          "phrases_dropped": 0}
     keep_ph = []
     for ph in phrases:
         if ph.get("spoken"):
@@ -238,12 +291,18 @@ def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
                 st["words_dropped"] += 1
                 continue
             for s in sy:
+                cut = _silence_cut(trk, s["t0"], s["t1"])
+                if cut is not None:
+                    st["silence_cut_s"] = st.get("silence_cut_s", 0.0) + (s["t1"] - s["t0"]) - (cut[1] - cut[0])
+                    s["t0"], s["t1"] = cut
                 v = _voiced_idx(trk, s["t0"], s["t1"])
                 if len(v):
                     end = max(s["t0"] + MIN_SYL, min(s["t1"], (v[-1] + 1) * HOP + TAIL_PAD))
                     st["trimmed_s"] += max(0.0, s["t1"] - end)
                     s["t1"] = end
-                nn = [dict(x) for x in s.get("notes", []) if x["t0"] < s["t1"] - 0.03]
+                nn = [dict(x) for x in s.get("notes", []) if x["t0"] < s["t1"] - 0.03 and x["t1"] > s["t0"] + 0.03]
+                for x in nn:
+                    x["t0"] = max(x["t0"], s["t0"])
                 out = []
                 for k, x in enumerate(nn):
                     x["t1"] = min(x["t1"], s["t1"])
@@ -269,6 +328,7 @@ def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
             st["phrases_dropped"] += 1
     phrases[:] = keep_ph
     st["trimmed_s"] = round(st["trimmed_s"], 2)
+    st["silence_cut_s"] = round(st.get("silence_cut_s", 0.0), 2)
     return st
 
 

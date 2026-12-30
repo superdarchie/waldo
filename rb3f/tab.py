@@ -6,9 +6,20 @@ Five-lane and drum parts render one line per bar::
     # bar 17  verse_1  4/4  bpm 126.0
     17 | G . . . | GY - - . | R . R . | Y . . . |
 
-Tokens inside a beat divide it evenly (1, 2, 3, 4, 6 or 8 per beat). `.` = nothing,
+Tokens inside a beat divide it evenly (1, 2, 3, 4, 6, 8, 12 or 16 per beat). `.` = nothing,
 `-` = the previous gem's sustain continues through this slot, otherwise a gem: five-lane
 letters from GRYBO (+ `^` force HOPO, `!` force strum); drums K R Y B G + toms y b g.
+Two optional gem suffixes make every chart exactly representable:
+
+* `@+N` / `@-N`: the gem sits N ticks after / before its slot (only for gems off every grid);
+* `=N` (five-lane): the sustain is exactly N ticks long (480 = a quarter note). `show` writes it
+  only when the `-` run cannot express the length; the `-` run is still drawn as a picture of
+  it, and on apply a `-` run after an `=N` gem must agree with N.
+
+A sustain is fully described by the text: a plain token has no sustain; a `-` run ends at the
+start of the next slot that is not `-` (or at the end of the last bar of a run of consecutive
+bars in the file), shortened to leave a 1/16 gap when a gem follows (a run shorter than a 1/16
+after that is dropped, with a warning).
 
 Vocals (vocals / harm1 / harm2 / harm3) use a list form, one line per bar::
 
@@ -21,9 +32,14 @@ as `#` talky / `^` lenient talky / `+` slide). Positions `bar.beat[.frac]`, e.g.
 bar 18 beat 3.5. Lyrics are masked as `"~"` unless explicitly requested (a masked lyric on
 apply means "keep this note's existing lyric").
 
-`apply_tab()` replaces exactly the bars present; any error rejects the whole text. Gems whose
-rendering is unchanged are kept bit-exact (so show -> apply is the identity even for
-off-grid gems and exact sustain lengths).
+`apply_tab()` replaces exactly the bars present; any error rejects the whole text. What it
+writes for five-lane and drum bars is determined by the text alone, so show -> apply is the
+identity. The one piece of state from outside the file is a sustain coming into the first bar
+of a stretch from an earlier bar that is not in the file: it is left exactly as it is while the
+leading `-` run matches what `show` prints, and re-cut to the run (or to the bar line, with no
+run) when you change it. Sustains that overlap the next gem are refused (keys X/H: a warning);
+ones that leave less than a 1/32 before it are warned about.
+Vocal notes whose rendering is unchanged are kept bit-exact (their lyric is masked).
 """
 from __future__ import annotations
 
@@ -31,14 +47,19 @@ import bisect
 import math
 import re
 from dataclasses import dataclass
+from typing import NamedTuple, Optional
 
 from rb3f.model import (DIFFS, FIVE_LANES, Chart, DrumGem, DrumPart, FiveGem, FivePart, Span, VocalNote, VocalPart,
                         canon_drums, canon_five)
 from rb3f.timing import TempoMap
 
-RESOLUTIONS = (1, 2, 3, 4, 6, 8)
-SUSTAIN_GAP = 120            # 1/16 gap left before the next gem when a sustain runs into it
-SUSTAIN_MIN = 121            # shorter tails are dropped (dur 0), same threshold as midi_io
+RESOLUTIONS = (1, 2, 3, 4, 6, 8, 12, 16)
+WANT_RES_MAX = 4             # show refines a beat up to 16ths to draw a sustain end exactly
+SUSTAIN_GAP = 120            # 1/16 gap left before the next gem when a '-' run runs into it
+SUSTAIN_MIN = 121            # shorter '-' tails are dropped (dur 0), same threshold as midi_io
+GAP_FLOOR = 60               # a sustain ending closer than 1/32 to the next gem is warned about ([GB] floor);
+                             # one running into the next gem (overlap) is refused
+HOPO_TICKS = 170             # RB auto-HOPO threshold (research/rb3_authoring_reference.md §2.2)
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 PC_CHARS = "cCdDefFgGaAb"    # lowercase natural, UPPERCASE = sharp of that letter
 
@@ -54,8 +75,10 @@ def five_shape_error(part_name: str, diff: str, lanes: str, flags: str = "") -> 
     n = len(lanes)
     if n == 0:
         return "empty gem"
-    if diff in ("M", "E") and flags:
-        return f"forced HOPO/strum not allowed on {diff}"
+    if diff in ("M", "E") and "h" in flags:
+        # forced strum (!) is fine and normal on M/E (Harmonix covers 100 % of M/E gems with
+        # strum spans; the reducer writes it); forced HOPOs are an Expert/Hard tool ([GB])
+        return f"forced HOPO (^) not allowed on {diff}; use a plain token or ! (forced strum)"
     if part_name == "keys":
         lim = {"X": 3, "H": 3, "M": 2, "E": 1}[diff]
         if n > lim:
@@ -102,17 +125,55 @@ def _beat_slots(b0: int, b1: int, r: int) -> list[int]:
     return [b0 + round(i * (b1 - b0) / r) for i in range(r)]
 
 
-def _choose_res(b0: int, b1: int, ticks: list[int]) -> tuple[int, bool]:
-    """Smallest resolution whose slots hit every tick (±1); (8, False) when none does."""
-    for r in RESOLUTIONS:
+def _choose_res(b0: int, b1: int, ticks: list[int], want: list[int] = (), between=()) -> int:
+    """Tokens for one beat: the smallest resolution whose slots hit every gem tick exactly,
+    refined (up to 16ths) so that sustain ends in `want` fall on a slot and every (lo, hi) in
+    `between` has a slot strictly inside it (room for a '-'). Gems off every grid get the
+    resolution with the most exact hits (the rest are drawn with @ offsets)."""
+    n = len(ticks)
+
+    def exact(r, ts):
+        s = set(_beat_slots(b0, b1, r))
+        return all(t in s for t in ts)
+
+    def room(r, only_gap):
+        s = _beat_slots(b0, b1, r)
+        return all(any(lo < x < hi for x in s) for lo, hi, gap in between if gap or not only_gap)
+
+    rg = next((r for r in RESOLUTIONS if r >= n and exact(r, ticks)), None)
+    if rg is not None:
+        # 1: every sustain end on a slot with room for its '-'; 2: room for the runs that end at
+        # the next gem (their end is implied by the 1/16 gap); otherwise the gems' own grid
+        for ends, only_gap in ((want, False), ((), True)):
+            if not ends and not between:
+                continue
+            for r in RESOLUTIONS:
+                if r > max(WANT_RES_MAX, rg):
+                    break
+                if r >= n and exact(r, ticks) and exact(r, ends) and room(r, only_gap):
+                    return r
+        return rg
+    cands = [r for r in RESOLUTIONS if r >= n] or [RESOLUTIONS[-1]]
+
+    def score(r):
         slots = _beat_slots(b0, b1, r)
-        if all(any(abs(t - s) <= 1 for s in slots) for t in ticks):
-            return r, True
-    return 8, not ticks
+        idx = _assign_slots(slots, ticks)
+        hits = sum(1 for t, j in zip(ticks, idx) if j >= 0 and slots[j] == t)
+        return (-hits, sum(abs(t - slots[j]) for t, j in zip(ticks, idx) if j >= 0), r)
+    return min(cands, key=score)
 
 
-def _nearest_slot(slots: list[int], t: int) -> int:
-    return min(range(len(slots)), key=lambda i: abs(slots[i] - t))
+def _assign_slots(slots: list[int], ticks: list[int]) -> list[int]:
+    """Distinct, increasing slot indices nearest to each (sorted) tick; -1 when there is no room."""
+    n, r = len(ticks), len(slots)
+    idx = [min(range(r), key=lambda k: (abs(slots[k] - t), k)) for t in ticks]
+    for i in range(1, n):
+        idx[i] = max(idx[i], idx[i - 1] + 1)
+    if n and idx[-1] > r - 1:
+        idx[-1] = r - 1
+        for i in range(n - 2, -1, -1):
+            idx[i] = min(idx[i], idx[i + 1] - 1)
+    return [i if i >= 0 else -1 for i in idx]
 
 
 def chart_end(chart: Chart, tm: TempoMap) -> int:
@@ -357,51 +418,257 @@ def _header_extra(tm: TempoMap, bar: int, an: Analysis | None) -> str:
     return ("  " + "  ".join(bits)) if bits else ""
 
 
-# ============================================================================ show
-def _render_bar_tokens(tm: TempoMap, bar: int, gems, kind: str, sus_end_before: int):
-    """Tokens for one bar.
+# ============================================================================ grid engine
+class GTok(NamedTuple):
+    """One gem token: lanes, flag ("h" force HOPO, "s" force strum, ""), tick offset from its
+    slot, explicit sustain length (None = given by the '-' run that follows)."""
+    lanes: str
+    flag: str = ""
+    off: int = 0
+    dur: Optional[int] = None
 
-    Returns (beats [[tokens]], beat_slots [[ticks]], lossy, owners) where owners maps a slot
-    tick to the original gems drawn there (several when off-grid gems collide)."""
-    spans = tm.beat_spans_in_bar(bar)
-    beats_tok, beat_slots = [], []
-    lossy = False
-    owners: dict[int, list] = {}
-    for b0, b1 in spans:
-        in_beat = [g for g in gems if b0 <= g.tick < b1]
-        r, exact = _choose_res(b0, b1, [g.tick for g in in_beat])
-        if not exact:
-            lossy = True
-        slots = _beat_slots(b0, b1, r)
-        toks = ["."] * r
-        for g in in_beat:
-            i = _nearest_slot(slots, g.tick)
-            if toks[i] != ".":
-                lossy = True
+
+def _flag_of(flags: str) -> str:
+    return "h" if "h" in flags else ("s" if "s" in flags else "")
+
+
+def tok_text(t, kind: str) -> str:
+    if isinstance(t, str):
+        return t
+    s = canon_five(t.lanes) if kind == "five" else canon_drums(t.lanes)
+    if kind == "five":
+        s += {"h": "^", "s": "!"}.get(t.flag, "")
+    if t.off:
+        s += f"@{t.off:+d}"
+    if t.dur is not None:
+        s += f"={t.dur}"
+    return s
+
+
+def _wanted_ends(gems) -> tuple[list[int], list[tuple[int, int, bool]]]:
+    """What show needs to draw every sustain as a '-' run: ends that must fall on a slot, and
+    (gem tick, end, gap_rule) triples that need a slot in between for at least one '-'. A
+    sustain that stops exactly 1/16 before the next gem is drawn as a run up to that gem (the
+    gap rule restores the end)."""
+    ends, between = set(), []
+    for i, g in enumerate(gems):
+        if getattr(g, "dur", 0) > 0:
+            e = g.tick + g.dur
+            if i + 1 < len(gems) and e == gems[i + 1].tick - SUSTAIN_GAP:
+                between.append((g.tick, gems[i + 1].tick, True))
+                continue
+            ends.add(e)
+            between.append((g.tick, e, False))
+    return sorted(ends), between
+
+
+def _dash_until(gems: list, i: int) -> int:
+    g = gems[i]
+    if g.dur <= 0:
+        return -1
+    e = g.tick + g.dur
+    if i + 1 < len(gems) and e == gems[i + 1].tick - SUSTAIN_GAP:
+        return gems[i + 1].tick
+    return e
+
+
+def _render(tm: TempoMap, gems: list, bars: list[int], kind: str, explicit=frozenset()):
+    """Lay out `gems` (sorted, one difficulty) over `bars` (sorted).
+
+    Returns (rows, stream, lossy): rows = {bar: [(slots, toks)] per beat}; stream = the slot
+    stream [(bar, slot_tick, tok)] in order (tok "." / "-" / GTok); lossy = bars where gems had
+    to be dropped from the picture (more gems in a beat than 16 slots). Gems whose tick is in
+    `explicit` carry their exact sustain length (`=N`)."""
+    gticks = [g.tick for g in gems]
+    want, between = _wanted_ends(gems) if kind == "five" else ([], [])
+    index = {g.tick: i for i, g in enumerate(gems)}
+    rows: dict[int, list] = {}
+    gem_at: dict[tuple, object] = {}
+    lossy: set[int] = set()
+    for bar in bars:
+        beats = []
+        for bi, (b0, b1) in enumerate(tm.beat_spans_in_bar(bar)):
+            i0, i1 = bisect.bisect_left(gticks, b0), bisect.bisect_left(gticks, b1)
+            ws = want[bisect.bisect_left(want, b0):bisect.bisect_left(want, b1)]
+            bw = [x for x in between if b0 <= x[0] < b1 and x[1] <= b1]
+            r = _choose_res(b0, b1, gticks[i0:i1], ws, bw)
+            slots = _beat_slots(b0, b1, r)
+            toks: list = ["."] * r
+            for k, j in enumerate(_assign_slots(slots, gticks[i0:i1])):
+                g = gems[i0 + k]
+                if j < 0 or toks[j] != ".":
+                    lossy.add(bar)
+                    continue
+                dur = g.dur if (kind == "five" and g.tick in explicit) else None
+                toks[j] = GTok(g.lanes, _flag_of(g.flags) if kind == "five" else "", g.tick - slots[j], dur)
+                gem_at[(bar, bi, j)] = g
+            beats.append((slots, toks))
+        rows[bar] = beats
+    if kind == "five":                                 # draw sustains as '-' runs
+        prev, sus_end = None, -1
+        for bar in bars:
+            if prev is None or bar != prev + 1:
+                b0 = tm.bar_start_tick(bar)
+                i = bisect.bisect_left(gticks, b0) - 1
+                sus_end = _dash_until(gems, i) if i >= 0 else -1
+            for bi, (slots, toks) in enumerate(rows[bar]):
+                for j, st in enumerate(slots):
+                    if isinstance(toks[j], GTok):
+                        g = gem_at[(bar, bi, j)]
+                        sus_end = _dash_until(gems, index[g.tick])
+                    elif st < sus_end:
+                        toks[j] = "-"
+            prev = bar
+    stream = [(bar, st, t) for bar in bars for slots, toks in rows[bar] for st, t in zip(slots, toks)]
+    return rows, stream, lossy
+
+
+def _runs(tm: TempoMap, stream: list):
+    """Read a slot stream. Returns (gems, leads, errors):
+
+    gems  = [(i, run_end, run_open, n_dash)] for every gem token at stream index i; run_end is
+            None without a '-' run, else the tick where the run stops (next non-'-' slot, or the
+            end of the last bar of a stretch of consecutive bars when `run_open`);
+    leads = {bar: (end, open)} for '-' runs at the start of a stretch;
+    errors = (i, message) for '-' after an empty slot."""
+    n = len(stream)
+
+    def cons(j):
+        return j > 0 and (stream[j][0] == stream[j - 1][0] or stream[j][0] == stream[j - 1][0] + 1)
+
+    def run_from(i):
+        j = i
+        while j < n and stream[j][2] == "-" and (j == i or cons(j)):
+            j += 1
+        closed = j < n and cons(j)
+        end = stream[j][1] if closed else tm.bar_end_tick(stream[j - 1][0])
+        return j, end, not closed
+
+    gems, leads, errs = [], {}, []
+    i = 0
+    while i < n:
+        bar, _st, tok = stream[i]
+        if tok == "-":
+            j, end, op = run_from(i)
+            if i == 0 or not cons(i):
+                leads[bar] = (end, op)
             else:
-                toks[i] = _gem_token(g, kind)
-            owners.setdefault(slots[i], []).append(g)
-        beats_tok.append(toks)
-        beat_slots.append(slots)
+                errs.append((i, "'-' after an empty slot (nothing to sustain)"))
+            i = j
+            continue
+        if tok == ".":
+            i += 1
+            continue
+        if i + 1 < n and stream[i + 1][2] == "-" and cons(i + 1):
+            j, end, op = run_from(i + 1)
+            gems.append((i, end, op, j - i - 1))
+            i = j
+        else:
+            gems.append((i, None, False, 0))
+            i += 1
+    return gems, leads, errs
+
+
+def _build_grid(tm: TempoMap, kind: str, stream: list, gems_orig: list, present: list[int]):
+    """Gems of one difficulty after replacing the bars `present` by `stream`.
+
+    Returns (out, info): info["edited"] = ticks of gems written from the text plus a re-cut
+    incoming sustain, info["errors"] / info["warnings"] = [(bar, message)], info["dash"] =
+    ticks whose length came from a '-' run (show uses it to decide where =N is needed)."""
+    pset = set(present)
+    errors, warnings = [], []
+    entries, leads, run_errs = _runs(tm, stream)
+    for i, msg in run_errs:
+        errors.append((stream[i][0], msg))
+    kept = [g for g in gems_orig if tm.bar_of(g.tick) not in pset]
+    new, dash = [], {}
+    for i, run_end, run_open, ndash in entries:
+        bar, st, t = stream[i]
+        tick = st + t.off
+        if t.off:
+            beat = next(((b0, b1) for b0, b1 in tm.beat_spans_in_bar(bar) if b0 <= st < b1), None)
+            if beat is None or not (beat[0] <= tick < beat[1]):
+                errors.append((bar, f"{tok_text(t, kind)}: the @ offset moves the gem out of its beat"))
+                continue
+        if kind == "drums":
+            new.append(DrumGem(tick, canon_drums(t.lanes)))
+            continue
+        if t.dur is not None:
+            if ndash:
+                end = tick + t.dur
+                dslots = [stream[k][1] for k in range(i + 1, i + 1 + ndash)]
+                nxt = stream[i + 1 + ndash] if i + 1 + ndash < len(stream) and not run_open else None
+                if any(s >= end for s in dslots) or (nxt is not None and nxt[2] == "." and nxt[1] < end):
+                    errors.append((bar, f"{tok_text(t, kind)}: the '-' run after it does not match ={t.dur} "
+                                        "(fix the run or drop the =N)"))
+                    continue
+            new.append(FiveGem(tick, t.dur, canon_five(t.lanes), t.flag))
+        elif run_end is not None:
+            new.append(FiveGem(tick, run_end - tick, canon_five(t.lanes), t.flag))
+            dash[tick] = ndash
+        else:
+            new.append(FiveGem(tick, 0, canon_five(t.lanes), t.flag))
+    ticks_new = [g.tick for g in new]
+    dup = sorted({x for x in ticks_new if ticks_new.count(x) > 1})
+    for x in dup:
+        errors.append((tm.bar_of(x), f"two gems at tick {x}"))
+    out = sorted(kept + new, key=lambda g: g.tick)
+    edited = set(ticks_new)
     if kind == "five":
-        sus_end = sus_end_before
-        for bi in range(len(spans)):
-            for si, st in enumerate(beat_slots[bi]):
-                if beats_tok[bi][si] != ".":
-                    g = owners[st][0]
-                    sus_end = g.tick + g.dur if g.dur > 0 else -1
-                elif st < sus_end:
-                    beats_tok[bi][si] = "-"
-    return beats_tok, beat_slots, lossy, owners
+        otick = [g.tick for g in out]
+        o_rows, o_stream, _ = _render(tm, gems_orig, present, kind)
+        _e, o_leads, _x = _runs(tm, o_stream)
+        prev = None
+        for bar in present:
+            stretch_start = prev is None or bar != prev + 1
+            prev = bar
+            if not stretch_start:
+                continue
+            new_lead, old_lead = leads.get(bar), o_leads.get(bar)
+            if new_lead == old_lead:
+                continue
+            b0 = tm.bar_start_tick(bar)
+            idx = bisect.bisect_left(otick, b0) - 1
+            if idx < 0:
+                errors.append((bar, "'-' at bar start but no earlier gem to sustain"))
+                continue
+            g = out[idx]
+            if new_lead is not None:
+                out[idx] = g._replace(dur=new_lead[0] - g.tick)
+                dash[g.tick] = 1
+            else:
+                out[idx] = g._replace(dur=b0 - g.tick if g.dur > 0 and g.tick + g.dur > b0 else g.dur)
+            edited.add(g.tick)
+        # '-' runs that run into the next gem leave a 1/16 gap; too-short runs are dropped
+        for k, g in enumerate(out):
+            if g.tick not in dash or g.dur <= 0:
+                continue
+            d = g.dur
+            if k + 1 < len(out) and g.tick + d > out[k + 1].tick - SUSTAIN_GAP:
+                d = out[k + 1].tick - SUSTAIN_GAP - g.tick
+            if d < SUSTAIN_MIN:
+                warnings.append((tm.bar_of(g.tick), f"'-' run after the gem at {fmt_pos(tm, g.tick)} is shorter "
+                                                    "than a 1/16 once the gap is left: no sustain"))
+                d = 0
+            out[k] = g._replace(dur=d)
+    return out, {"edited": edited, "errors": errors, "warnings": warnings, "dash": set(dash)}
 
 
-def _gem_token(g, kind: str) -> str:
-    if kind == "five":
-        fl = "^" if "h" in g.flags else ("!" if "s" in g.flags else "")
-        return canon_five(g.lanes) + fl
-    return canon_drums(g.lanes)
+def render_rows(tm: TempoMap, gems: list, bars: list[int], kind: str):
+    """(rows, lossy) for show: exact by construction; =N only where a '-' run cannot say it."""
+    gems = sorted(gems, key=lambda g: g.tick)
+    rows, stream, lossy = _render(tm, gems, bars, kind)
+    if kind != "five":
+        return rows, lossy
+    out, _info = _build_grid(tm, kind, stream, gems, bars)
+    got = {g.tick: g.dur for g in out}
+    explicit = {g.tick for g in gems if tm.bar_of(g.tick) in set(bars) and got.get(g.tick) != g.dur}
+    if explicit:
+        rows, stream, lossy = _render(tm, gems, bars, kind, explicit)
+    return rows, lossy
 
 
+# ============================================================================ show
 def _bar_range(spec: str | None, total: int) -> list[int]:
     if not spec:
         return list(range(1, total + 1))
@@ -431,33 +698,27 @@ def show(chart: Chart, part: str, diff: str = "X", bars: str | None = None,
         return _show_vocals(chart, part, p, tm, sel, analysis, lyrics)
     kind = "five" if isinstance(p, FivePart) else "drums"
     gems = sorted(p.diffs.get(diff, []), key=lambda g: g.tick)
-    ticks = [g.tick for g in gems]
+    rows, lossy = render_rows(tm, gems, sel, kind)
     lines = [f"@part {part} {diff}"]
     if kind == "five":
-        lines.append("# tokens: . empty, - sustain, GRYBO lanes, ^ force HOPO, ! force strum")
+        lines.append("# tokens: . empty, - sustain continues, GRYBO lanes, ^ force HOPO, ! force strum; "
+                     "=N exact sustain in ticks (480 = 1/4), @+N tick offset from the slot")
     else:
-        lines.append("# tokens: . empty, K kick, R snare, Y/B/G cymbals, y/b/g toms")
+        lines.append("# tokens: . empty, K kick, R snare, Y/B/G cymbals, y/b/g toms; @+N tick offset from the slot")
     if analysis is not None and analysis.notes:
         lines.append("# pc: lowercase = natural, UPPERCASE = sharp (C = C#)")
     for bar in sel:
-        b0, b1 = tm.bar_start_tick(bar), tm.bar_end_tick(bar)
-        i0, i1 = bisect.bisect_left(ticks, b0), bisect.bisect_left(ticks, b1)
-        # sustain from earlier gems
-        sus = -1
-        if kind == "five" and i0 > 0:
-            g = gems[i0 - 1]
-            if g.dur > 0 and g.tick + g.dur > b0:
-                sus = g.tick + g.dur
-        toks, slots, lossy, _own = _render_bar_tokens(tm, bar, gems[i0:i1], kind, sus)
+        b0 = tm.bar_start_tick(bar)
         num, den = tm.ts_at(b0)
         hdr = f"# bar {bar}  {section_at(chart, b0) or '-'}  {num}/{den}  bpm {tm.bpm_at(b0):.1f}"
         hdr += _header_extra(tm, bar, analysis)
-        if lossy:
-            hdr += "  !! off-grid gems approximated (unchanged tokens keep the exact gems)"
+        if bar in lossy:
+            hdr += "  !! more gems in a beat than 16 slots: some are not shown, do not apply this bar"
         lines.append(hdr)
         if analysis is not None:
-            lines.extend(_overlay_lines(tm, bar, slots, analysis))
-        lines.append(f"{bar} | " + " | ".join(" ".join(t) for t in toks) + " |")
+            lines.extend(_overlay_lines(tm, bar, [s for s, _t in rows[bar]], analysis))
+        lines.append(f"{bar} | " + " | ".join(" ".join(tok_text(t, kind) for t in toks) for _s, toks in rows[bar])
+                     + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -507,8 +768,8 @@ def _show_vocals(chart, part, p: VocalPart, tm, sel, analysis, lyrics) -> str:
 
 
 # ============================================================================ apply
-_FIVE_TOK = re.compile(r"^([GRYBO]+)([\^!]?)$")
-_DRUM_TOK = re.compile(r"^[KRYBGybg]+$")
+_FIVE_TOK = re.compile(r"^([GRYBO]+)([\^!]?)(?:@([+-]\d+))?(?:=(\d+))?$")
+_DRUM_TOK = re.compile(r"^([KRYBGybg]+)(?:@([+-]\d+))?$")
 _BAR_LINE = re.compile(r"^\s*(\d+)\s*\|(.*)$")
 
 
@@ -545,7 +806,8 @@ def apply_tab(chart: Chart, text: str) -> tuple[Chart, dict]:
     tm = new.tempo()
     total = n_bars(new, tm)
     errors: list[str] = []
-    summary = {}
+    warnings: list[str] = []
+    summary: dict = {}
     blocks = _parse_blocks(text)
     if not blocks:
         raise TabError(["no @part block found"])
@@ -577,70 +839,28 @@ def apply_tab(chart: Chart, text: str) -> tuple[Chart, dict]:
                 if diff not in DIFFS:
                     errors.append(f"line {b['line']}: difficulty must be one of X H M E")
                     continue
-                n = _apply_grid(new, tm, part, p, diff, b, errors)
+                n = _apply_grid(new, tm, part, p, diff, b, errors, warnings)
             summary[f"{part} {b['diff'] or ''}".strip()] = n
         except ValueError as e:
             errors.append(f"{part}: {e}")
     if errors:
         raise TabError(errors)
     new.sort()
+    from rb3f import provenance
+
+    for part, diff in seen:
+        p0, p1 = chart.parts.get(part), new.parts.get(part)
+        if isinstance(p1, (FivePart, DrumPart)) and diff in DIFFS and \
+                [list(g) for g in p0.diffs.get(diff, [])] != [list(g) for g in p1.diffs.get(diff, [])]:
+            provenance.record(new, part, [diff], "tab")
+    if warnings:
+        summary["warnings"] = warnings
     return new, summary
 
 
-def _stream_keys(tm: TempoMap, stream: list[tuple[int, int, str]]):
-    """Describe a slot stream [(bar, slot_tick, token)] (bars ascending).
-
-    Returns (gem_keys, lead_runs, dangling): gem_keys = [(index, (slot, token, run_end, open))],
-    run_end None when the gem has no '-' run; lead_runs = {bar: (end, open)} for '-' runs at the
-    start of a stretch of consecutive bars; dangling = indices of '-' after an empty slot."""
-    n = len(stream)
-
-    def cons(j):
-        return j > 0 and (stream[j][0] == stream[j - 1][0] or stream[j][0] == stream[j - 1][0] + 1)
-
-    def run_from(i):
-        j = i
-        while j < n and stream[j][2] == "-" and (j == i or cons(j)):
-            j += 1
-        closed = j < n and cons(j)
-        end = stream[j][1] if closed else tm.bar_end_tick(stream[j - 1][0])
-        return j, end, not closed
-
-    keys, leads, dangling = [], {}, []
-    i = 0
-    while i < n:
-        bar, st, tok = stream[i]
-        if tok == "-":
-            j, end, op = run_from(i)
-            if i == 0 or not cons(i):
-                leads[bar] = (end, op)
-            elif stream[i - 1][2] == ".":
-                dangling.append(i)
-            i = j
-            continue
-        if tok == ".":
-            i += 1
-            continue
-        if i + 1 < n and stream[i + 1][2] == "-" and cons(i + 1):
-            j, end, op = run_from(i + 1)
-            keys.append((i, (st, tok, end, op)))
-            i = j
-        else:
-            keys.append((i, (st, tok, None, False)))
-            i += 1
-    return keys, leads, dangling
-
-
-def _apply_grid(chart: Chart, tm: TempoMap, part: str, p, diff: str, block: dict, errors: list) -> dict:
-    kind = "five" if isinstance(p, FivePart) else "drums"
-    bars = sorted(block["bars"], key=lambda x: x[1])
-    present = sorted({bar for _, bar, _ in bars})
-    pset = set(present)
-    # ---- parse tokens into a slot stream
-    parsed: dict[int, list[tuple[int, str]]] = {}
-    shape_err: dict[int, str] = {}     # only enforced on gems that are new or changed
-    line_of = {}
-    ok = True
+def _parse_grid_bars(tm: TempoMap, kind: str, bars: list, errors: list):
+    """[(ln_no, bar, body)] -> (stream, line_of) or (None, line_of) after errors."""
+    stream, line_of, ok = [], {}, True
     for ln_no, bar, body in bars:
         line_of[bar] = ln_no
         body = body.strip()
@@ -652,11 +872,11 @@ def _apply_grid(chart: Chart, tm: TempoMap, part: str, p, diff: str, block: dict
             errors.append(f"line {ln_no}: bar {bar} has {len(beats)} beats, expected {len(spans)}")
             ok = False
             continue
-        slots_toks = []
         for bi, (beat, (b0, b1)) in enumerate(zip(beats, spans)):
             toks = beat.split()
             if len(toks) not in RESOLUTIONS:
-                errors.append(f"line {ln_no}: bar {bar} beat {bi + 1} has {len(toks)} tokens (allowed 1,2,3,4,6,8)")
+                errors.append(f"line {ln_no}: bar {bar} beat {bi + 1} has {len(toks)} tokens "
+                              f"(allowed {','.join(map(str, RESOLUTIONS))})")
                 ok = False
                 continue
             for st, tok in zip(_beat_slots(b0, b1, len(toks)), toks):
@@ -664,117 +884,107 @@ def _apply_grid(chart: Chart, tm: TempoMap, part: str, p, diff: str, block: dict
                     if tok == "-" and kind == "drums":
                         errors.append(f"line {ln_no}: bar {bar}: '-' (sustain) is not valid on drums")
                         ok = False
-                    slots_toks.append((st, tok))
+                    stream.append((bar, st, tok))
+                    continue
+                m = (_FIVE_TOK if kind == "five" else _DRUM_TOK).match(tok)
+                if not m or len(set(m.group(1))) != len(m.group(1)):
+                    hint = ""
+                    if kind == "drums" and "=" in tok:
+                        hint = " (drums have no sustains)"
+                    errors.append(f"line {ln_no}: bar {bar}: bad {'five-lane' if kind == 'five' else 'drum'} "
+                                  f"token {tok!r}{hint}")
+                    ok = False
                     continue
                 if kind == "five":
-                    m = _FIVE_TOK.match(tok)
-                    if not m or len(set(m.group(1))) != len(m.group(1)):
-                        errors.append(f"line {ln_no}: bar {bar}: bad five-lane token {tok!r}")
-                        ok = False
-                        continue
-                    lanes = canon_five(m.group(1))
-                    err = five_shape_error(part, diff, lanes, {"^": "h", "!": "s", "": ""}[m.group(2)])
-                    tok = lanes + m.group(2)
+                    flag = {"^": "h", "!": "s", "": ""}[m.group(2)]
+                    off = int(m.group(3)) if m.group(3) else 0
+                    dur = int(m.group(4)) if m.group(4) is not None else None
+                    stream.append((bar, st, GTok(canon_five(m.group(1)), flag, off, dur)))
                 else:
-                    if not _DRUM_TOK.match(tok) or len(set(tok)) != len(tok):
-                        errors.append(f"line {ln_no}: bar {bar}: bad drum token {tok!r}")
-                        ok = False
-                        continue
-                    err = drum_shape_error(diff, tok)
-                    tok = canon_drums(tok)
-                if err:
-                    shape_err[st] = f"line {ln_no}: bar {bar}: {tok}: {err}"
-                slots_toks.append((st, tok))
-        parsed[bar] = slots_toks
-    if not ok:
+                    off = int(m.group(2)) if m.group(2) else 0
+                    stream.append((bar, st, GTok(canon_drums(m.group(1)), "", off, None)))
+    return (stream if ok else None), line_of
+
+
+def _natural_hopo(prev, g) -> bool:
+    if prev is None or len(g.lanes) > 1 or g.tick - prev.tick > HOPO_TICKS:
+        return False
+    return g.lanes not in prev.lanes or len(prev.lanes) > 1
+
+
+def _apply_grid(chart: Chart, tm: TempoMap, part: str, p, diff: str, block: dict, errors: list,
+                warnings: list) -> dict:
+    kind = "five" if isinstance(p, FivePart) else "drums"
+    bars = sorted(block["bars"], key=lambda x: x[1])
+    present = sorted({bar for _, bar, _ in bars})
+    pset = set(present)
+    stream, line_of = _parse_grid_bars(tm, kind, bars, errors)
+    if stream is None:
         return {}
     gems = sorted(p.diffs.get(diff, []), key=lambda g: g.tick)
-    gticks = [g.tick for g in gems]
-    # ---- original rendering of the same bars
-    o_stream, owners = [], {}
-    for bar in present:
-        b0, b1 = tm.bar_start_tick(bar), tm.bar_end_tick(bar)
-        i0, i1 = bisect.bisect_left(gticks, b0), bisect.bisect_left(gticks, b1)
-        sus = -1
-        if kind == "five" and i0 > 0 and gems[i0 - 1].dur > 0 and gems[i0 - 1].tick + gems[i0 - 1].dur > b0:
-            sus = gems[i0 - 1].tick + gems[i0 - 1].dur
-        toks, slots, _lossy, own = _render_bar_tokens(tm, bar, gems[i0:i1], kind, sus)
-        owners.update(own)
-        o_stream.extend((bar, slots[bi][si], toks[bi][si]) for bi in range(len(toks)) for si in range(len(toks[bi])))
-    o_keys, o_leads, _ = _stream_keys(tm, o_stream)
-    pool: dict[tuple, list] = {}
-    for _i, k in o_keys:
-        pool.setdefault(k, []).append(owners.get(k[0], []))
-    # ---- parsed stream
-    n_stream = [(bar, st, tok) for bar in present for st, tok in parsed[bar]]
-    n_keys, n_leads, dangling = _stream_keys(tm, n_stream)
-    for i in dangling:
-        bar = n_stream[i][0]
-        errors.append(f"line {line_of[bar]}: bar {bar}: '-' after an empty slot (nothing to sustain)")
-    if dangling:
+    out, info = _build_grid(tm, kind, stream, gems, present)
+    where = f"{part} {diff}"
+
+    def at(bar):
+        return f"line {line_of.get(bar, block['line'])}: bar {bar}"
+
+    for bar, msg in info["errors"]:
+        errors.append(f"{at(bar)}: {msg}")
+    if info["errors"]:
         return {}
-    kept = [g for g in gems if tm.bar_of(g.tick) not in pset]
-    added, edited = [], set()
-    reused = 0
-    for _i, k in n_keys:
-        if pool.get(k):
-            olds = pool[k].pop(0)
-            added.extend(olds)
-            reused += len(olds)
-            continue
-        st, tok, run_end, _op = k
-        if st in shape_err:
-            errors.append(shape_err[st])
-            continue
-        lanes, flags = _tok_to_lanes(tok, kind)
-        if kind == "five":
-            g = FiveGem(st, (run_end - st) if run_end is not None else 0, lanes, flags)
-        else:
-            g = DrumGem(st, lanes)
-        added.append(g)
-        edited.add(g)
-    out = sorted(kept + added, key=lambda g: g.tick)
-    if kind == "five":
-        otick = [g.tick for g in out]
-        for bar in present:
-            if (bar - 1) in pset:
-                continue
-            b0 = tm.bar_start_tick(bar)
-            new_lead, old_lead = n_leads.get(bar), o_leads.get(bar)
-            if new_lead == old_lead:
-                continue
-            idx = bisect.bisect_left(otick, b0) - 1
-            if idx < 0:
-                errors.append(f"line {line_of[bar]}: bar {bar}: '-' at bar start but no earlier gem to sustain")
-                continue
-            g = out[idx]
-            if new_lead is not None:
-                ng = g._replace(dur=new_lead[0] - g.tick)
-            else:
-                ng = g._replace(dur=b0 - g.tick if g.dur > 0 and g.tick + g.dur > b0 else g.dur)
-            out[idx] = ng
-            edited.add(ng)
-        # gap rule for new / edited sustains (1/16 before the next gem), min length
-        for k, g in enumerate(out):
-            if g not in edited or g.dur <= 0:
-                continue
-            nxt = out[k + 1].tick if k + 1 < len(out) else None
-            d = g.dur
-            if nxt is not None and g.tick + d > nxt - SUSTAIN_GAP:
-                d = nxt - SUSTAIN_GAP - g.tick
-            out[k] = g._replace(dur=d if d >= SUSTAIN_MIN else 0)
-    if errors:
+    for bar, msg in info["warnings"]:
+        warnings.append(f"{where} bar {bar}: {msg}")
+    orig_at = {g.tick: g for g in gems}
+    n_err = len(errors)
+    prev = None
+    otick = [g.tick for g in out]
+    check = set(info["edited"])          # + any sustain coming into a stretch from outside it
+    for i, bar in enumerate(present):
+        if i == 0 or bar != present[i - 1] + 1:
+            j = bisect.bisect_left(otick, tm.bar_start_tick(bar)) - 1
+            if j >= 0:
+                check.add(out[j].tick)
+    for k, g in enumerate(out):
+        mine = tm.bar_of(g.tick) in pset
+        if mine:
+            o = orig_at.get(g.tick)
+            same_gem = o is not None and o.lanes == g.lanes and getattr(o, "flags", "") == getattr(g, "flags", "")
+            if not same_gem:                 # legality is checked on new or changed gems only
+                err = (five_shape_error(part, diff, g.lanes, g.flags) if kind == "five"
+                       else drum_shape_error(diff, g.lanes))
+                if err:
+                    errors.append(f"{at(tm.bar_of(g.tick))}: {tok_text(GTok(g.lanes, getattr(g, 'flags', '')), kind)}"
+                                  f": {err}")
+            if kind == "five" and diff in "ME" and "s" not in g.flags and _natural_hopo(prev, g):
+                warnings.append(f"{where} bar {tm.bar_of(g.tick)}: {g.lanes} at {fmt_pos(tm, g.tick)} would be an "
+                                f"auto-HOPO on {diff}: write it as {g.lanes}! (forced strum) or space the notes")
+        if kind == "five" and g.dur > 0 and g.tick in check and k + 1 < len(out):
+            nx = out[k + 1]
+            gap = nx.tick - (g.tick + g.dur)
+            if gap < GAP_FLOOR:
+                what = (f"sustain of {g.lanes} at {fmt_pos(tm, g.tick)} ({g.dur} ticks) "
+                        + ("overlaps" if gap < 0 else f"ends {gap} ticks before")
+                        + f" the next gem at {fmt_pos(tm, nx.tick)}")
+                if part == "keys" and diff in "XH" and gap < 0:
+                    warnings.append(f"{where}: {what} (allowed on keys {diff})")
+                elif gap >= 0:
+                    warnings.append(f"{where} bar {tm.bar_of(g.tick)}: {what} (1/16 = 120 is standard; "
+                                    f"={max(0, nx.tick - g.tick - SUSTAIN_GAP)} leaves it)")
+                else:
+                    errors.append(f"{at(tm.bar_of(g.tick))}: {what}; shorten it "
+                                  f"(at most ={max(0, nx.tick - g.tick - SUSTAIN_GAP)} leaves a 1/16)")
+        if kind == "five" and g.dur > 0 and g.tick in info["edited"] and g.dur < SUSTAIN_MIN and g.tick not in info["dash"]:
+            warnings.append(f"{where} bar {tm.bar_of(g.tick)}: ={g.dur} is shorter than a 1/16; RB3 plays it "
+                            "as a plain gem")
+        prev = g
+    if len(errors) > n_err:
         return {}
+    old_in = [g for g in gems if tm.bar_of(g.tick) in pset]
+    new_in = [g for g in out if tm.bar_of(g.tick) in pset]
+    same = len(set(old_in) & set(new_in))
     p.diffs[diff] = out
-    old_n = sum(1 for g in gems if tm.bar_of(g.tick) in pset)
-    return {"bars": len(present), "kept": reused, "new_or_changed": len(edited), "removed": max(0, old_n - reused)}
-
-
-def _tok_to_lanes(tok: str, kind: str) -> tuple[str, str]:
-    if kind == "five":
-        m = _FIVE_TOK.match(tok)
-        return canon_five(m.group(1)), {"^": "h", "!": "s", "": ""}[m.group(2)]
-    return canon_drums(tok), ""
+    return {"bars": len(present), "kept": same, "new_or_changed": len(new_in) - same,
+            "removed": len(old_in) - same}
 
 
 _VOC_ITEM = re.compile(r'^\s*([0-9.]+)\s+([0-9.]+)\s+(\S+)\s+"((?:[^"\\]|\\.)*)"\s*$')

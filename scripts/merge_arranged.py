@@ -3,7 +3,9 @@
 Each arranger agent edits one part in its own copy of the song (songs/<prefix>_<part>),
 so four agents can work at once without overwriting each other. This copies that one
 part (all difficulties and its markers) from each copy into songs/<slug>/chart/chart.json,
-snapshots the previous chart, and brings the arranger's notes file along.
+snapshots the previous chart, and brings the arranger's notes file along. The copy's
+`extra.provenance[part]` (who wrote each difficulty) comes with the part; song-level events,
+sections and the other parts are always the main chart's.
 
   python -I scripts/merge_arranged.py where_you_are --prefix wya --parts guitar bass drums keys
 """
@@ -46,6 +48,17 @@ def main():
         old = chart["parts"].get(part, {})
         new = src["parts"][part]
         chart["parts"][part] = new
+        # who wrote each difficulty (rb3f.provenance): without the copy's records the merged
+        # difficulties read as "edited" and `chart --only-reduce` skips them until --force
+        prov = ((src.get("extra") or {}).get("provenance") or {}).get(part)
+        main_prov = chart.setdefault("extra", {}).setdefault("provenance", {})
+        if prov:
+            main_prov[part] = prov
+        else:
+            main_prov.pop(part, None)
+        # song-level data (events, sections, tempo map, other parts) is never taken from a copy
+        if src.get("events") != chart.get("events") or src.get("sections") != chart.get("sections"):
+            print(f"  {part}: the copy's events/sections differ from the main chart; the main chart's are kept")
         n_old = len((old.get("diffs") or {}).get("X", []))
         n_new = len((new.get("diffs") or {}).get("X", []))
         print(f"  {part}: Expert gems {n_old} -> {n_new}")

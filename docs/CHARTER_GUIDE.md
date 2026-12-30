@@ -54,18 +54,92 @@ a pattern from another song, breaking any hard rule, touching another part's cha
 
 ## Process
 
+Commands are `python -m rb3f ...` (on this machine `R:\.venv\Scripts\python.exe -I -m rb3f ...`).
+
 1. Read `song.json`, `analysis/sections.json`, `analysis/chords.json`, `analysis/stems.json`
    (which stem you are playing and whether it is a fallback) and the validator report.
-2. Skim the whole part: `python -m rb3f tab show <slug> --part <p> --diff X --analysis` section by
-   section. Write down the song's figures: for each section group, the 1-2 bar pattern you hear in
-   the onset/pitch rows and what its signature is.
-3. Rewrite Expert motif by motif with `tab apply` (small files, a section at a time). Start with
-   the chorus — it sets the ceiling — then verse, then transitions and the ending.
-4. Re-run the reducer for H/M/E (`python -m rb3f chart <slug> --only-reduce <part>`) and read the
-   Medium and Easy charts once: they must still feel like the song, just calmer.
-5. `python -m rb3f validate <slug>`; fix every error and look at every warning for your part.
-6. Leave `chart/notes_<part>.md`: the figures you chose per section, anything you were unsure
-   about, and bars where the analysis looked unreliable (so the reviewer checks them first).
+2. Skim the whole part: `tab show <slug> --part <p> --diff X --analysis` section by section, and
+   `stats <slug> --part <p> --diff X` for per-section density, runs and sync
+   (`tab show ... --stats` prints the same table). Write down the song's figures: for each
+   section group, the 1-2 bar pattern you hear in the onset/pitch rows and what its signature is.
+3. Rewrite Expert motif by motif with `tab apply <slug> <file>` (small files, a section at a
+   time; `--dry-run` first shows the counts and warnings). Start with the chorus — it sets the
+   ceiling — then verse, then transitions and the ending.
+4. Lower difficulties: either re-run the reducer (`chart <slug> --only-reduce <part>`) or write
+   H/M/E yourself with `tab apply`. The tools remember who wrote each difficulty: `--only-reduce`
+   keeps every difficulty written by `tab apply` (or changed by a script) and says which it kept;
+   `--force` overwrites them. A kept Hard is the parent the reducer thins for Medium. Read Medium
+   and Easy once either way: they must still feel like the song, just calmer.
+5. Markers: `marks show <slug> --part <p>` lists overdrive phrases, solos, trill/tremolo lanes and
+   (drums) fill / roll / swell lanes with the gem count inside each phrase on every difficulty.
+   Fix phrases that sit on a rest or hold one note on a low difficulty with `marks apply`, or let
+   `chart <slug> --only-overdrive <part>` re-place your part's phrases (drums: also the fill lanes)
+   from your current chart. Unisons are the reviewer's job (below).
+6. `validate <slug>`; fix every error and look at every warning for your part.
+7. Leave `chart/notes_<part>.md`: the figures you chose per section, whether H/M/E are the
+   reducer's or yours, anything you were unsure about, and bars where the analysis looked
+   unreliable (so the reviewer checks them first).
+
+## Tool reference
+
+**Tab tokens (five-lane).** `.` empty, `-` the sustain continues, lanes `GRYBO` combined (`GY`),
+suffix `^` forced HOPO or `!` forced strum. A beat holds 1, 2, 3, 4, 6, 8, 12 or 16 tokens.
+`show` prints exactly what is in the chart and `apply` writes exactly what the text says:
+
+- A plain token has **no sustain**. A `-` run sustains to the start of the next slot that is
+  not `-` (or to the end of the last bar of a run of consecutive bars in the file); when a gem
+  follows directly the sustain stops a 1/16 before it. A run that would be shorter than a 1/16
+  is dropped (`apply` warns).
+- `=N` gives a sustain's exact length in ticks (480 = a quarter note, 120 = a 1/16): `G=600`.
+  `show` uses it only where a `-` run cannot say the length (an end off the 16th grid, a sustain
+  running past the last bar shown); the `-` run is still drawn, and when you change one you must
+  change or drop the other (`apply` rejects a run that disagrees with `=N`).
+- `@+N` / `@-N` (five-lane and drums): the gem sits N ticks after / before its slot. Only gems
+  off every grid need it.
+- A sustain that runs into the next gem is refused (keys Expert/Hard: a warning); one that
+  leaves less than a 1/32 before the next gem is a warning.
+- A sustain coming into the first bar of your file from an earlier bar that is not in the file
+  is left alone while the leading `-` run is the one `show` printed; change the run (or remove
+  it, which cuts the sustain at the bar line) to re-cut it.
+- **Medium/Easy flags.** Forced strum `!` is normal there (Harmonix covers every Medium/Easy gem
+  with strum markers and the reducer writes `!` on every guitar/bass Medium/Easy gem); forced
+  HOPO `^` is rejected. When you write Medium/Easy by hand, put `!` on every gem; `apply` warns
+  about a plain gem that would become an automatic HOPO (a colour change within 170 ticks).
+
+Files written before `=N` / `@` existed still apply; their `-` runs keep their meaning. What
+changed: a plain token now removes a sustain the old `show` did not draw, and an off-grid gem in
+an old file is moved onto its slot.
+
+**Marks.** `marks show <slug> [--part p] [--out f]` prints one `@marks <part>` block per part:
+
+```
+@marks guitar
+od 17.1 - 18.1                    # 4 beats | gems X 8 H 6 M 4 E 2 | unison bass drums
+solo none
+```
+
+Lines are `<kind> <start> - <end> [vN]`; positions `bar.beat[.frac]` (`18.1` is the bar line of
+bar 18) or `t<tick>`. Kinds: guitar/bass/keys `od solo trill tremolo`; drums `od fill solo roll
+swell`; vocals `od` (must coincide with a phrase marker; HARM1 follows). `marks apply <slug>
+<file>` replaces, per part, every kind that appears in the block (`<kind> none` clears it; kinds
+not in the block stay). It rejects the whole file when a new or moved marker breaks a rule: an
+overdrive phrase with no gem on some difficulty, overlapping markers of one kind, an overdrive
+phrase that overlaps a *different* phrase on another part (unisons must be identical spans; in a
+single-part arranger copy add `--lenient-unison` and tell the reviewer), a drum fill that does
+not end on a bar line, lacks the activation gem at its end on any difficulty, or touches a drum
+overdrive phrase. Warnings: phrases in the last 8 bars, partial unisons, empty solo/lane markers.
+`marks show` flags old problems with `!!`.
+
+**Unisons (reviewer).** `marks unison <slug> 33.1 34.1 [--parts guitar,bass,drums]` prints, for
+the span, the gems each part has on each difficulty and the phrases already there; add `--apply`
+to put the phrase on those parts (replacing their phrases that overlap it), with the same checks.
+
+**Chart runs.** `chart <slug> --only-reduce <p>` re-reduces H/M/E (drum fill bars are detected on
+the current Expert); `--only-overdrive <p>` re-places one part's overdrive (drums: and fill lanes)
+around the other parts' unisons, gems untouched; `--only events` refreshes the practice sections
+from `analysis/sections.json`; `--only <p>` rebuilds a part from the audio and refuses while it
+has hand-written difficulties (`--force`). None of these partial runs moves `[end]`, changes the
+song length or touches another part.
 
 ## Instrument notes
 
@@ -95,5 +169,6 @@ line is really audible. Never retype or paraphrase lyrics in notes or reports �
 - Sync: median gem-to-onset error and share of gems with no nearby onset, per section.
 - Reductions: Easy/Medium keep the downbeats and the hook; no rule violations.
 - Overdrive spread evenly, unison phrases where several parts play together, none in the last
-  eight bars.
+  eight bars (`marks show <slug>` lists every phrase with its gem counts and the unisons; line
+  them up with `marks unison ... --apply`).
 - Would you want to play this part again? If not, say which bars and why.

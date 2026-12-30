@@ -22,11 +22,20 @@ from rb3f.vocals.syllables import word_pieces
 
 
 # ============================================================================ ASR words
-def words_from_asr(asr: dict) -> list[dict]:
+def words_from_asr(asr: dict, language: str | None = None) -> list[dict]:
+    """Words of the first ASR pass (configured language) plus, where that pass left sung passages
+    without words, the language-search pass (`asr["retry"]`, other detected languages; words that
+    overlap first-pass words are not used). Each word carries `lang` and `route`."""
     out = []
     dropped_segs = 0
-    for si, s in enumerate(asr.get("segments", [])):
+    segs = [(s, 1) for s in asr.get("segments", [])] + [(s, 2) for s in (asr.get("retry") or {}).get("segments", [])]
+    pass1: list[tuple[float, float]] = []
+    for si, (s, pas) in enumerate(segs):
         ws = s.get("words") or []
+        if pas == 2:
+            ws = [w for w in ws if not any(a - 0.2 < float(w["t1"]) and float(w["t0"]) < b + 0.2 for a, b in pass1)]
+            if not ws:
+                continue
         # Sung refrains ("la la la") are legitimately repetitive and Whisper gives them a high
         # no-speech probability, so repetition alone is not a reason to drop a segment: only
         # repetition / no-speech *with* low decoder confidence is. Hallucinations over
@@ -37,6 +46,9 @@ def words_from_asr(asr: dict) -> list[dict]:
         if bad:
             dropped_segs += 1
             continue
+        if pas == 1:
+            pass1.extend((float(w["t0"]), float(w["t1"])) for w in ws)
+        lang = s.get("lang") or language
         toks = [t for t in (L.clean_word(w["w"]).lower().strip("?!") for w in ws) if t]
         # refrain ("la la la ..."): Whisper's word count over a repeated syllable is unreliable;
         # the pipeline re-derives one word per sung note from the pitch track
@@ -55,25 +67,28 @@ def words_from_asr(asr: dict) -> list[dict]:
                 out.append({"text": c, "t0": a, "t1": max(b, a + 0.05), "conf": float(w.get("p", 0.5)),
                             "sent_start": first or bool(out and re.search(r"[.?!]$", out[-1].get("_raw", ""))),
                             "seg": si, "line": None, "stanza": False, "spoken_hint": False, "_raw": raw.strip(),
-                            "refrain": refrain, "seg_t": (float(s["t0"]), float(s["t1"]))})
+                            "refrain": refrain, "seg_t": (float(s["t0"]), float(s["t1"])), "lang": lang,
+                            "route": "asr" if pas == 1 else "asr_lang"})
                 first = False
     if dropped_segs:
         log(f"ASR: dropped {dropped_segs} segments as likely hallucinations")
     for w in out:
         w.pop("_raw", None)
+    out.sort(key=lambda w: w["t0"])
     texts = L.decapitalize_sentence_starts([w["text"] for w in out], [w["sent_start"] for w in out])
     for w, t in zip(out, texts):
         w["text"] = t
     return out
 
 
-def words_from_lyrics(lines: list[dict]) -> list[dict]:
+def words_from_lyrics(lines: list[dict], language: str | None = None) -> list[dict]:
     out = []
     for li, ln in enumerate(lines):
         for k, w in enumerate(ln["words"]):
             out.append({"text": w, "t0": None, "t1": None, "conf": 1.0, "sent_start": k == 0, "seg": li,
                         "line": li, "stanza": bool(ln.get("stanza_start")) and k == 0,
-                        "spoken_hint": bool(ln.get("spoken"))})
+                        "spoken_hint": bool(ln.get("spoken")), "route": "lyrics", "lang": language,
+                        "lyr_singer": ln.get("singer")})
     return out
 
 
@@ -156,7 +171,7 @@ def rebuild_refrains(words: list[dict], trk: dict) -> list[dict]:
         for k, (a, b) in enumerate(spans):
             out.append({"text": unit[k % len(unit)], "t0": a, "t1": b, "conf": 0.5, "sent_start": k == 0,
                         "seg": w["seg"], "line": None, "stanza": False, "spoken_hint": False, "refrain": True,
-                        "no_ctc": True})
+                        "no_ctc": True, "lang": w.get("lang"), "route": w.get("route", "asr")})
         n_seg += 1
         n_new += len(spans) - len(seg)
         i = j
@@ -305,7 +320,7 @@ def _boundary_events(trk: dict, t0: float, t1: float) -> np.ndarray:
 
 def place_syllables(words: list[dict], trk: dict, search: float = 0.12, min_syl: float = 0.06) -> None:
     for w in words:
-        pieces = word_pieces(w["text"])
+        pieces = word_pieces(w["text"], w.get("lang"))
         if not pieces:
             pieces = [(w["text"], "")]
         t0, t1 = w["t0"], w["t1"]

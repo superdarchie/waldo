@@ -10,7 +10,12 @@ def cmd_vocals(a):
     t0 = time.time()
     analyse(a.slug, reuse_asr=not a.fresh_asr, language=a.language, harmonies=not a.no_harmony,
             asr_model=a.asr_model, ensemble={"on": True, "off": False, "auto": None}[a.voices],
-            update_song=not a.analysis_only)
+            update_song=not a.analysis_only, pitch_fill=not a.no_pitch_fill,
+            language_search=not a.no_language_search, out_path=a.out,
+            duet={"on": True, "off": False, "auto": None}[a.duet])
+    if a.out:
+        print(f"vocals done in {time.time() - t0:.1f} s (written to {a.out} only)")
+        return
     from rb3f import config
     from rb3f.timing import TempoMap
 
@@ -33,6 +38,39 @@ def cmd_vocals(a):
     print(f"vocals done in {time.time() - t0:.1f} s")
 
 
+def cmd_lyrics(a):
+    """`rb3f lyrics new|status <slug>`: the owner's exact words (never printed here)."""
+    from rb3f import config
+    from rb3f.vocals import lyrics as L
+
+    sd = config.song_dir(a.slug)
+    if not sd.exists():
+        raise SystemExit(f"no song folder {sd}")
+    f = sd / "lyrics.txt"
+    if a.action == "new":
+        if f.exists():
+            print(f"[lyrics] {f} already exists - not touched")
+        else:
+            f.write_text(L.LYRICS_TEMPLATE.format(slug=a.slug), encoding="utf-8")
+            print(f"[lyrics] created {f} (template only): paste the sung lines below the comment header")
+    if f.exists():
+        song = config.load_json(sd / "song.json", default={}) if (sd / "song.json").exists() else {}
+        rep: dict = {}
+        lines = L.read_lyrics_txt(f, song.get("artist"), song.get("title"), rep)
+        tags = {}
+        for ln in lines:
+            tags[ln.get("singer") or "-"] = tags.get(ln.get("singer") or "-", 0) + 1
+        print(f"[lyrics] {f}: {len(lines)} sung lines, {sum(len(ln['words']) for ln in lines)} words, "
+              f"{sum(1 for ln in lines if ln['spoken'])} spoken lines, singer tags {tags}, "
+              f"{sum(ln.get('dropped_tokens', 0) for ln in lines)} words without a Latin form; skipped "
+              f"{rep['section_labels']} section labels, {rep['name_lines']} artist/title lines"
+              + (f"; WARNING {rep['repeat_marks']} repeat marks (x2 ...) - write the repeats out in full"
+                 if rep["repeat_marks"] else ""))
+    else:
+        print(f"[lyrics] no lyrics.txt for {a.slug} (words come from speech recognition); "
+              f"`rb3f lyrics new {a.slug}` creates a template")
+
+
 def cmd_eval(a):
     from rb3f.vocals.evaluate import evaluate_song
 
@@ -51,9 +89,23 @@ def register(sub):
                         "coherent solo line; auto = song.json 'ensemble' flag")
     p.add_argument("--analysis-only", action="store_true",
                    help="write analysis/vocals.json only (no song.json hints / stage mark, no chart.json)")
+    p.add_argument("--duet", choices=["auto", "on", "off"], default="auto",
+                   help="two singers trading lines (second singer in the backing stem): PART VOCALS alternates, "
+                        "the simultaneous line goes to HARM2; auto = song.json 'duet' flag, else detected from the audio")
+    p.add_argument("--no-pitch-fill", action="store_true",
+                   help="do not chart confident sung passages that have no words (pitch-only placeholder route)")
+    p.add_argument("--no-language-search", action="store_true",
+                   help="do not re-run ASR in detected languages on sung passages the first pass left without words")
+    p.add_argument("--out", help="write the analysis to this file only (nothing in the song folder but caches)")
     p.add_argument("--chart", action="store_true",
                    help="also write vocals/harm2/harm3 into chart/chart.json (if it exists) and song.json hints")
     p.set_defaults(func=cmd_vocals)
+
+    p = sub.add_parser("lyrics", help="the owner's exact lyrics: `new` creates songs/<slug>/lyrics.txt with a format "
+                                      "header, `status` reports whether one exists (counts only)")
+    p.add_argument("action", choices=["new", "status"])
+    p.add_argument("slug")
+    p.set_defaults(func=cmd_lyrics)
 
     p = sub.add_parser("vocals-eval", help="compare vocals.json / tochart output with a reference RB3 MIDI (numbers only)")
     p.add_argument("slug")

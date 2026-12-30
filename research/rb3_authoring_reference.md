@@ -540,7 +540,7 @@ Each item is a check you can re-implement. V = VERIFIED on the cited page.
 15. No overlapping notes; chord members share start and end; singles/chords end before the next starts. [GB] V
 16. Sustain gaps at least 1/32 (use 1/16); sustains only where longer than a dotted 8th (over 100 BPM) or 8th (under); no note shorter than 1/64; non-sustained notes at most 1/16. [GB] V
 17. Hard: no 3-note chord, no G-O chord. Medium: no 3-note, no G-B, G-O, R-O. Easy: no chords. Expert: no 3-note chord containing both G and O. [GB, CM] V
-18. Force-HOPO/strum notes (101/102, 89/90, 77/78, 65/66) not present on Medium or Easy; same span as target. [GB] V
+18. Forced-HOPO notes (Medium 77, Easy 65) not present on Medium or Easy. Forced-strum notes (Medium 78, Easy 66) are allowed and normal there: the Harmonix corpus covers about 100 % of Medium/Easy guitar and bass gems with strum spans (docs/CORPUS_FINDINGS.md §1; the reducer writes them). Force markers span exactly the notes they affect. [GB, corpus] V (corrected 2026-12-30: [GB] read as "no force markers at all" contradicts every Harmonix chart)
 19. Solo 103 / overdrive 116 / BRE 120-124 / tremolo 126 / trill 127: markers cover gems at the marker's difficulty; Hard lanes use velocity 41-50; lower velocity gives a "note spacing" error. [GB, DR] V
 20. Keys: overdrive in KEYS equals REAL_KEYS_X; pro keys lane-shift only on white notes; each difficulty has one at start; none on Medium/Easy; ranges 48-72; chord limits per difficulty. [OD, PK] V
 

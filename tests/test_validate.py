@@ -143,3 +143,82 @@ def test_fill_end_gem_missing_on_one_difficulty(built):
     d.diffs["M"] = [g for g in d.diffs["M"] if abs(g.tick - e) > 10]
     rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[])
     assert any(i["rule"] == "fill_no_end_gem" and i["diff"] == "M" for i in rep["errors"])
+
+
+# ----------------------------------------------------------------------------- five_qa rules
+import numpy as np  # noqa: E402
+
+from rb3f.chart import five_qa  # noqa: E402
+
+
+def test_gem_after_music_end_is_an_error(built):
+    ch = _add_vocals(built)
+    tm = ch.tempo()
+    last = max(g.tick for g in ch.parts["guitar"].diffs["X"])
+    me = tm.tick_to_sec(last) - 0.5
+    rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[],
+                           analysis={"onsets": {}, "music_end": me})
+    errs = [e for e in rep["errors"] if e["rule"] == "five_after_music_end"]
+    assert errs and {e["part"] for e in errs} >= {"guitar"}
+    rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[],
+                           analysis={"onsets": {}, "music_end": tm.tick_to_sec(last) + 1})
+    assert "five_after_music_end" not in rules(rep)
+
+
+def test_silent_stem_warning_skips_orchestrated_bars(built):
+    ch = _add_vocals(built)
+    tm = ch.tempo()
+    t = np.arange(0, 200, 0.01)
+    s0, s1 = tm.tick_to_sec(tm.bar_start_tick(12)), tm.tick_to_sec(tm.bar_start_tick(16))
+    db = np.where((t >= s0) & (t < s1), -110.0, -20.0)
+    lv = {"guitar": (t, db, -65.0)}
+    an = {"onsets": {}, "stem_levels": lv}
+    rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[], analysis=an)
+    w = [x for x in rep["warnings"] if x["rule"] == "five_silent_stem" and x["part"] == "guitar"]
+    assert w and all(tm.bar_of(x["tick"]) in range(12, 16) for x in w)
+    an["orchestrated"] = {"guitar": [[tm.bar_start_tick(12), tm.bar_start_tick(16)]]}
+    rep = V.validate_chart(ch, mode="full", song={"song_id": 1990000001}, audio_sec=121.5, library=[], analysis=an)
+    assert not [x for x in rep["warnings"] if x["rule"] == "five_silent_stem" and x["part"] == "guitar"]
+
+
+def test_long_rest_and_low_presence(built):
+    ch = _add_vocals(built)
+    tm = ch.tempo()
+    g = ch.parts["bass"]
+    lo, hi = tm.bar_start_tick(8), tm.bar_start_tick(40)
+    for d in "XHME":
+        g.diffs[d] = [x for x in g.diffs[d] if not lo <= x.tick < hi]
+    rep = V.validate_chart(ch, mode="corpus", metrics=False)
+    w = {(x["rule"], x["part"]) for x in rep["warnings"]}
+    assert ("fun_long_rest", "bass") in w and ("fun_low_presence", "bass") in w
+    assert ("fun_long_rest", "guitar") not in w and ("fun_low_presence", "drums") not in w
+    pr = five_qa.presence(ch, tm)
+    assert pr["bass"]["longest_rest_bars"] >= 30 and pr["guitar"]["presence"] > 0.8
+
+
+def test_thin_overdrive_phrase_warns(built):
+    ch = _add_vocals(built)
+    tm = ch.tempo()
+    g = ch.parts["guitar"]
+    od = g.overdrive[0]
+    keep = [x for x in g.diffs["E"] if od.tick <= x.tick < od.tick + od.dur][:1]
+    g.diffs["E"] = [x for x in g.diffs["E"] if not od.tick <= x.tick < od.tick + od.dur] + \
+        [FiveGem(k.tick, 0, k.lanes, k.flags) for k in keep]
+    g.diffs["E"].sort(key=lambda x: x.tick)
+    rep = V.validate_chart(ch, mode="corpus", metrics=False)
+    assert any(x["rule"] == "od_thin" and x["part"] == "guitar" and x["diff"] == "E" for x in rep["warnings"])
+
+
+def test_sync_allows_late_onsets_and_skips_silent_gems():
+    from rb3f.timing import TempoMap
+
+    tm = TempoMap([(0, 120.0)], [(0, 4, 4)])
+    gems = [FiveGem(1920 + 480 * k, 0, "G", "") for k in range(40)]
+    late = [tm.tick_to_sec(g.tick) + 0.075 for g in gems]          # a slow attack, detected 75 ms late
+    assert V.sync_error(gems, tm, late)["no_onset_share"] == 1.0  # the symmetric 60 ms window misses all
+    se = five_qa.sync_error(gems, tm, late)
+    assert se["no_onset_share"] == 0.0 and 70 < se["median_signed_ms"] < 80
+    early = [tm.tick_to_sec(g.tick) - 0.07 for g in gems]
+    assert five_qa.sync_error(gems, tm, early)["no_onset_share"] == 1.0
+    se = five_qa.sync_error(gems, tm, late, silent=[k < 10 for k in range(40)])
+    assert se["gems"] == 30 and se["silent_skipped"] == 10

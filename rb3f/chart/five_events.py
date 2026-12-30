@@ -58,7 +58,11 @@ def song_dir(slug: str) -> Path:
     p = Path(slug)
     if p.is_dir() and (p / "analysis").is_dir():
         return p
-    return ROOT / "songs" / slug
+    # the configured songs folder (config.SONGS), not this checkout's parent: a dev worktree
+    # (R:\dev) reads the shared R:\songs, and tests point config.SONGS at a temp folder
+    from rb3f import config
+
+    return config.song_dir(slug)
 
 
 def _load(p: Path):
@@ -70,7 +74,7 @@ def _load(p: Path):
 
 def load_analysis(slug: str, part: str) -> dict:
     a = song_dir(slug) / "analysis"
-    out = {k: _load(a / f"{k}.json") for k in ("beatgrid", "sections", "chords", "stems")}
+    out = {k: _load(a / f"{k}.json") for k in ("beatgrid", "sections", "chords", "stems", "drums")}
     for p in ("guitar", "bass", "keys"):
         out[f"notes_{p}"] = _load(a / f"notes_{p}.json")
     out["notes"] = out.get(f"notes_{part}")
@@ -171,12 +175,87 @@ def _grid_cost(fticks, weights, b0, spans, per_beat):
     return cost
 
 
-def quantise(events: list[Event], tm, sections=None, triplet_bias: float = 0.6) -> list[Event]:
-    """Snap events to straight 16ths or 8th triplets per bar (choice by fit, smoothed over the
-    section), merging events that land on the same slot."""
+LAG_MIN_EVENTS = 16        # near-beat events needed to estimate a part's timing lag
+LAG_MAX_BEATS = 0.12       # never correct more than this (beats)
+SWING_TRIPLET = 0.60       # off-beat ratio at or above this -> swung (8th-triplet grid)
+SWING_STRAIGHT = 0.56      # ... at or below this -> straight
+SWING_MIN_OFFBEATS = 6
+
+
+def _phases(events, tm, ft=None):
+    """Position of every event inside its beat, in beats (0..1)."""
+    if ft is None:
+        ft = np.array([tm.sec_to_tick_float(e.t) for e in events])
+    out = np.zeros(len(ft))
+    for i, f in enumerate(ft):
+        b0 = tm.beat_start(int(math.floor(f)))
+        bl = tm.beat_len_at(int(math.floor(f)))
+        out[i] = (f - b0) / bl
+    return out
+
+
+def timing_lag(phases: np.ndarray, weights=None) -> float:
+    """Median position of the near-beat events (beats; > 0 = the detections run late). Slow
+    attacks (fuzz bass, distorted guitar) are reported late by pYIN / flux onsets; the beat
+    grid comes from the drums / mix, so a part's on-beat notes should sit on it."""
+    near = np.where(phases > 0.85, phases - 1.0, phases)
+    sel = near[(near >= -0.15) & (near <= 0.2)]
+    if len(sel) < LAG_MIN_EVENTS:
+        return 0.0
+    lag = float(np.median(sel))
+    if abs(lag) < 0.02:
+        return 0.0
+    return float(max(-LAG_MAX_BEATS, min(LAG_MAX_BEATS, lag)))
+
+
+def offbeat_stats(phases: np.ndarray) -> dict:
+    """Where the off-beats fall: counts near the straight 'and' (0.5) and the triplet 'and'
+    (2/3), and the median off-beat position (the swing ratio: 0.50 straight, 0.67 triplet)."""
+    p = np.asarray(phases)
+    off = p[(p >= 0.4) & (p <= 0.75)]
+    n_s = int(np.sum(np.abs(off - 0.5) <= 0.07))
+    n_t = int(np.sum(np.abs(off - 2 / 3) <= 0.06))
+    ratio = float(np.median(off[(np.abs(off - 0.5) <= 0.1) | (np.abs(off - 2 / 3) <= 0.1)])) \
+        if (n_s + n_t) else None
+    return {"straight": n_s, "triplet": n_t, "ratio": None if ratio is None else round(ratio, 3)}
+
+
+def swing_decision(st: dict) -> str | None:
+    """'t' (swung: 8th-triplet grid), 's' (straight) or None (not enough evidence)."""
+    n = st["straight"] + st["triplet"]
+    if n < SWING_MIN_OFFBEATS or st["ratio"] is None:
+        return None
+    share = st["triplet"] / n
+    if st["ratio"] >= SWING_TRIPLET and share >= 0.6:
+        return "t"
+    if st["ratio"] <= SWING_STRAIGHT and share <= 0.4:
+        return "s"
+    return None
+
+
+def quantise(events: list[Event], tm, sections=None, triplet_bias: float = 0.6, report: dict | None = None,
+             correct_lag: bool = True) -> list[Event]:
+    """Snap events to straight 16ths or 8th triplets per bar, merging events that land on the
+    same slot.
+
+    1. Timing lag: the part's median near-beat position (late detections of slow attacks) is
+       subtracted from every event first.
+    2. Swing per section group: the measured off-beat ratio of this part's events (`offbeat_stats`)
+       decides the grid of every bar of the group ('t' at >= 0.60 with most off-beats nearer 2/3,
+       's' at <= 0.56); a bar overrides its section only when its own fit is strongly the other way
+       (cost ratio outside 0.4-1.6, e.g. a 16th run inside a shuffle). Sections with too few
+       off-beats use the part-wide ratio, and without a decision there the per-bar fit decides
+       (triplet when its cost < `triplet_bias` x straight) smoothed by the section majority."""
     if not events:
         return []
     ft = np.array([tm.sec_to_tick_float(e.t) for e in events])
+    ph = _phases(events, tm, ft)
+    lag = timing_lag(ph) if correct_lag else 0.0
+    if lag:
+        for i in range(len(ft)):
+            f = ft[i]
+            ft[i] = f - lag * tm.beat_len_at(int(math.floor(f)))
+        ph = _phases(events, tm, ft)
     bars = {}
     for i, f in enumerate(ft):
         bars.setdefault(tm.bar_of(int(round(f))), []).append(i)
@@ -190,19 +269,46 @@ def quantise(events: list[Event], tm, sections=None, triplet_bias: float = 0.6) 
         # only offbeat evidence can tell the grids apart; require a clear triplet win
         pref[bar] = (ct + 1.0) / (cs + 1.0)
         choice[bar] = "t" if pref[bar] < triplet_bias else "s"
-    # section smoothing: a bar follows its section's majority unless its own preference is strong
+    whole = offbeat_stats(ph)
+    whole_dec = swing_decision(whole)
+    swing_rep = {"lag_beats": round(lag, 3), "part": dict(whole, decision=whole_dec), "groups": {}}
     if sections:
-        for s in sections:
+        # bars of each section group (same group = same material: same grid decision)
+        gbars: dict = {}
+        for k, s in enumerate(sections):
             b0 = tm.bar_of(tm.sec_to_tick(s["t0"]))
             b1 = tm.bar_of(max(0, tm.sec_to_tick(s["t1"]) - 1))
-            sb = [b for b in range(b0, b1 + 1) if b in choice]
+            g = s.get("group", f"_{k}")
+            gbars.setdefault(g, []).extend(b for b in range(b0, b1 + 1) if b in choice)
+        for g, sb in gbars.items():
             if not sb:
                 continue
+            idx = [i for b in sb for i in bars[b]]
+            st = offbeat_stats(ph[idx])
+            dec = swing_decision(st)
+            if dec is None and st["straight"] + st["triplet"] < SWING_MIN_OFFBEATS:
+                dec = whole_dec
+            swing_rep["groups"][str(g)] = dict(st, decision=dec)
+            if dec is not None:
+                for b in sb:
+                    if (dec == "t" and pref[b] <= 1.6) or (dec == "s" and pref[b] >= 0.4):
+                        choice[b] = dec
+                    else:
+                        choice[b] = "s" if dec == "t" else "t"
+                continue
+            # no measured decision: a bar follows its section's majority unless its own
+            # preference is strong
             nt = sum(1 for b in sb if choice[b] == "t")
             maj = "t" if nt > len(sb) / 2 else "s"
             for b in sb:
                 if choice[b] != maj and 0.4 < pref[b] < 1.6:
                     choice[b] = maj
+    elif whole_dec is not None:
+        for b in choice:
+            if (whole_dec == "t" and pref[b] <= 1.6) or (whole_dec == "s" and pref[b] >= 0.4):
+                choice[b] = whole_dec
+    if report is not None:
+        report["swing"] = swing_rep
     out: dict[int, Event] = {}
     for bar, idx in bars.items():
         per = 3 if choice[bar] == "t" else 4

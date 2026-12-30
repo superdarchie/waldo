@@ -47,30 +47,39 @@ and fun for the person holding that instrument, for the whole song.
   guesses.
 - Keep scratch scripts in your own subfolder of the scratchpad (`...\scratchpad\<prefix>_<part>\`).
   Several agents share that folder and generic names (`gen.py`, `ana.py`) get overwritten.
-- Commands (run from `R:\` as `R:\.venv\Scripts\python.exe -I -m rb3f ...`):
-  `tab show <slug> --part <p> --diff X --analysis`, `tab apply <slug> <file>`,
+- Commands (run from `R:\` as `R:\.venv\Scripts\python.exe -I -m rb3f ...`; tokens and marker
+  syntax in `CHARTER_GUIDE.md` "Tool reference"):
+  `tab show <slug> --part <p> --diff X --analysis`, `tab apply <slug> <file> [--dry-run]`,
   `stats <slug> --part <p> --diff X` (per-section density, runs, sync),
-  `chart <slug> --only-reduce <p>` (regenerate H/M/E from Expert), `validate <slug>`.
+  `chart <slug> --only-reduce <p>` (H/M/E from Expert; keeps difficulties you wrote unless
+  `--force`), `marks show <slug> --part <p>` / `marks apply <slug> <file>` (overdrive, solos,
+  lanes; in your copy add `--lenient-unison`), `chart <slug> --only-overdrive <p>` (re-place your
+  phrases, drums also fill lanes), `validate <slug>`. Reviewer: `marks unison <slug> A B --apply`.
 - Never print, quote or paraphrase lyric text anywhere. Refer to bars and timings.
 
 ## Known tool faults and their workarounds
 
-- **Hidden sustains.** `tab apply` keeps an existing gem untouched when the new token renders the
-  same, including a sustain that `tab show` did not display (for example one ending exactly on the
-  next slot). Baseline sustains survive this way and can overlap the next gem without an error.
-  Workaround: apply the bar empty first, then apply the real content. Afterwards scan your part by
-  script for sustains you did not intend.
-- **Strum flags on Medium/Easy.** `tab apply` rejects forced strum/HOPO flags there, although the
-  reducer writes them. Hand-written Medium/Easy gems simply carry no flag; keep them an eighth or
-  more apart so no automatic HOPO can occur.
-- **Overdrive, drum-fill lanes, solo and tremolo markers** cannot be edited with `tab apply`. If a
-  phrase is clearly wrong for your part (it sits on a rest, or holds one note on a lower
-  difficulty), edit your own part's data in your copy's `chart.json` with a small script, keep a
-  backup, and list the final phrase bars in your notes. Lining unison phrases up across parts is
-  the reviewer's job; tell the reviewer where yours are.
-- **`--only-reduce`** reuses the baseline overdrive and fill lanes and the baseline list of fill
-  bars, and has shortened a song by one bar (after which a tab file containing the old last bar is
-  rejected). It never re-places overdrive.
+Fixed on 2026-12-30 (kept here so older notes make sense):
+
+- *Hidden sustains* (FIXED): `tab show` prints exactly what is in the chart and `tab apply` writes
+  exactly what the text says; a plain token has no sustain, `=N` gives an exact length. No more
+  "apply the bar empty first".
+- *Strum flags on Medium/Easy* (FIXED): `!` is accepted there (put it on every hand-written
+  Medium/Easy guitar/bass gem); only forced HOPO `^` is rejected.
+- *Markers not editable* (FIXED): `marks show/apply` edits overdrive, solos, trill/tremolo and drum
+  fill/roll/swell lanes with the game's rules checked; `chart --only-overdrive <p>` re-places one
+  part's phrases. No more scripts on `chart.json`.
+- *`--only-reduce`* (FIXED): fill bars come from the current Expert, the song length and `[end]`
+  never move, hand-written difficulties are kept (`--force` overwrites), and phrases left thin on a
+  reduced difficulty get gems back. It still does not move overdrive: use `--only-overdrive`.
+- *Merged copies read as "edited"* (FIXED): `merge_arranged.py` brings each part's record of who
+  wrote each difficulty along.
+
+Still open:
+
+- **Unisons in single-part copies.** Your copy cannot line a phrase up with the other parts;
+  use `marks apply --lenient-unison`, list your phrase bars, and the reviewer runs
+  `marks unison`. `validate` warns (`od_partial_unison`) on overlapping but different phrases.
 - **The reducer's output usually needs hand work.** Seen so far: melody direction inverted on
   Medium/Easy (a higher pitch placed on a lower lane), the same chord voiced differently from bar
   to bar, accents turned into single notes while light strums became chords, the off-beat hook
@@ -80,9 +89,11 @@ and fun for the person holding that instrument, for the whole song.
 
 ## What the analysis gets wrong
 
-- **Section labels are unreliable.** Lengths and names often do not match the song form (real
-  choruses labelled as verses, labels offset from the music). Group sections by what the music
-  does. The validator's per-section warnings (`fun_flat_arc`, motif consistency) inherit this.
+- **Section labels are better but not certain.** Since 2026-12-30 sections are cut on 4/8-bar
+  phrases and verse/chorus use lyric repetition (after `rb3f sections`); each entry in
+  `analysis/sections.json` has a `confidence`, and below 0.5 a neutral `prc_a1`-style name.
+  Still group sections by what the music does. `fun_flat_arc` now only compares sections with
+  confidence >= 0.6; motif consistency still uses every section.
 - **Notes on a silent stem.** The pitch detector produces notes from noise or bleed when the stem
   is silent; one baseline had about 230 guitar gems where the guitar stem was digital silence.
   Check the stem's level before trusting gems in a section; on silence, remove the noise gems and

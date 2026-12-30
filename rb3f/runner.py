@@ -2,9 +2,16 @@
 
 Stages run in order through the *registered* command functions (the same argparse handlers
 `python -m rb3f <stage> <slug>` uses, with their defaults): separate -> beats -> analyze ->
-vocals -> chart -> validate -> build. Each stage's outcome is recorded in song.json
+vocals -> sections -> chart -> validate -> build. `sections` re-runs section detection once
+`analysis/vocals.json` exists (lyric repetition tells verse from chorus over the same chords;
+`analyze` ran it without lyrics). Each stage's outcome is recorded in song.json
 (`stages.<name>` = {done, at, notes}); the run stops at the first failure. A stage whose
 module is not installed yet (e.g. vocals) is recorded as skipped and the run continues.
+
+Hand-arranged songs (`chart/notes_*.md` or `chart/review.md`, `rb3f.audio.beats.arranged_markers`):
+`beats` would move bar lines under the arrangement and a full `chart` would replace it, so both
+are skipped (recorded as skipped, the run continues) unless `force_arranged` is given
+(`rb3f run --force-arranged`, which also passes `--force-arranged` to `beats`).
 
 Deployment to the console is never part of a run: `rb3f deploy <slug>` is a separate,
 explicit step.
@@ -19,8 +26,20 @@ import sys
 import time
 import traceback
 
-STAGES = ["separate", "beats", "analyze", "vocals", "chart", "validate", "build"]
+STAGES = ["separate", "beats", "analyze", "vocals", "sections", "chart", "validate", "build"]
 OPTIONAL = {"vocals"}            # skipped (not failed) when its module is missing
+ARRANGED_GUARD = {"beats", "chart"}   # stages that would rebuild under a hand arrangement
+
+
+def arranged(slug: str) -> list:
+    """Marker files showing the song was hand-arranged on its current grid ([] if none)."""
+    from rb3f import config
+
+    try:
+        from rb3f.audio.beats import arranged_markers
+    except ImportError:                      # pragma: no cover - audio deps missing
+        return []
+    return list(arranged_markers(config.song_dir(slug)))
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -95,17 +114,25 @@ def run_stage(slug: str, stage: str, extra: list[str] | None = None, quiet: bool
 
 
 def run(slug: str, start: str | None = None, through: str | None = None, quiet: bool = False,
-        progress=None) -> dict:
+        progress=None, force_arranged: bool = False) -> dict:
     i0 = STAGES.index(start) if start else 0
     i1 = STAGES.index(through) if through else len(STAGES) - 1
     if i1 < i0:
         raise ValueError("--through comes before --from")
     out = {"slug": slug, "stages": {}, "ok": True}
+    marks = arranged(slug)
     for stage in STAGES[i0:i1 + 1]:
         if progress:
             progress(stage)
         print(f"[run] {slug}: {stage}")
-        ok, note = run_stage(slug, stage, quiet=quiet)
+        if stage in ARRANGED_GUARD and marks and not force_arranged:
+            note = (f"skipped: hand-arranged ({', '.join(marks)}); a new {stage} would replace the "
+                    "arrangement (use the partial chart runs, or --force-arranged)")
+            print(f"[run] {slug}: {stage} {note}")
+            out["stages"][stage] = {"ok": True, "note": note}     # the stage's own record is kept
+            continue
+        extra = ["--force-arranged"] if stage == "beats" and marks and force_arranged else None
+        ok, note = run_stage(slug, stage, extra=extra, quiet=quiet)
         out["stages"][stage] = {"ok": ok, "note": note}
         _mark(slug, stage, ok, note if not ok or note.startswith("skipped") else note)
         if not ok:
@@ -120,11 +147,11 @@ def run(slug: str, start: str | None = None, through: str | None = None, quiet: 
 
 # ============================================================================ Sheets callback
 STATUS_FOR = {"separate": "Separating", "beats": "Analyzing", "analyze": "Analyzing", "vocals": "Analyzing",
-              "chart": "Charting", "validate": "Charting", "build": "Building"}
+              "sections": "Analyzing", "chart": "Charting", "validate": "Charting", "build": "Building"}
 
 
 def run_request(title, artist: str | None = None, audio_path: str | None = None, target_vocals=None,
-                progress=None, **kw) -> dict:
+                progress=None, vocal_gender: str | None = None, **kw) -> dict:
     """Pipeline callback for rb3f.sheets (see the protocol at the top of sheets.py).
 
     Called either as `run_request(title, artist, audio_path, target_vocals, progress)` or, as
@@ -141,6 +168,7 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
         audio_path = row.get("audio_path")
         target_vocals = row.get("target_vocals")
         progress = row.get("progress")
+        vocal_gender = row.get("vocal_gender")
 
     def prog(status, note=""):
         if progress:
@@ -156,15 +184,24 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
         if not (sd / "song.json").exists():
             from rb3f.audio.ingest import new_song
 
-            slug = new_song(audio_path, title, artist) or slug
+            slug = new_song(audio_path, title, artist, vocal_gender=vocal_gender or None) or slug
             res["slug"] = slug
         song = config.load_song(slug)
+        changed = False
         if target_vocals:
             song["target_vocals"] = int(target_vocals)
+            changed = True
+        if vocal_gender:
+            from rb3f.audio.ingest import set_vocal_gender
+
+            changed = set_vocal_gender(song, vocal_gender) or changed
+        if changed:
             config.save_song(slug, song)
         done = song.get("stages", {})
         start = None
         for st in STAGES:
+            if st == "sections" and done.get("chart", {}).get("done"):
+                continue          # charted before the sections step existed: not a reason to re-chart
             if not done.get(st, {}).get("done"):
                 start = st
                 break
@@ -211,14 +248,19 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
 
 
 def _cmd(a) -> int:
-    out = run(a.slug, start=a.from_stage, through=a.through)
-    print("[run] " + " ".join(f"{k}:{'ok' if v['ok'] else 'FAIL'}" for k, v in out["stages"].items()))
+    out = run(a.slug, start=a.from_stage, through=a.through, force_arranged=a.force_arranged)
+    print("[run] " + " ".join(f"{k}:{'ok' if v['ok'] else 'FAIL'}"
+                              + (" (skipped)" if v.get("note", "").startswith("skipped") else "")
+                              for k, v in out["stages"].items()))
     return 0 if out["ok"] else 1
 
 
 def register(sub) -> None:
-    p = sub.add_parser("run", help="run the pipeline stages separate..build in order (never deploys)")
+    p = sub.add_parser("run", help="run the pipeline stages " + " -> ".join(STAGES) + " in order (never deploys)")
     p.add_argument("slug")
     p.add_argument("--from", dest="from_stage", choices=STAGES)
     p.add_argument("--through", choices=STAGES)
+    p.add_argument("--force-arranged", action="store_true",
+                   help="also rebuild the beat grid and the whole chart of a hand-arranged song (replaces the "
+                        "arrangement)")
     p.set_defaults(func=_cmd)

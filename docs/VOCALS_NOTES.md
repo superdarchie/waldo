@@ -126,6 +126,7 @@ syllable `text` is the RB token without talky mark (`hel-`, `lo`, `la=`); syllab
 ## 3. CLI
 ```
 rb3f vocals <slug> [--fresh-asr] [--asr-model large-v3] [--language en] [--no-harmony] [--chart]
+            [--voices auto|on|off] [--analysis-only] [--no-pitch-fill] [--no-language-search] [--out file.json]
 rb3f vocals-eval <slug> <reference.mid> [--align-test] [--out file.json]
 ```
 `vocals` also previews the chart conversion (counts) and writes the song.json hints; `--chart`
@@ -203,7 +204,8 @@ All charts pass the shared validator's vocal checks with no errors or warnings e
   harmonies that sing different words than the lead are not produced (no lyric source for them).
 * Singer clustering uses pitch + MFCC only (no speaker embeddings); with similar voices it will
   merge them.
-* Wordless backing passages that were promoted to the lead stay empty.
+* ~~Wordless backing passages that were promoted to the lead stay empty.~~ Fixed in round 3 (§9):
+  they get recognised words where the language search finds them, `ah` placeholders otherwise.
 
 ## 7. What a reviewer should check first
 
@@ -307,3 +309,292 @@ Talkies: still one confident spoken phrase, 118.4–119.9 s (bar 59). Bars 57–
 * `validate.check_vocals` raises `od_missing` until `chart/overdrive.py` runs — expected, not a bug.
 * HF hub / subst MAX_PATH issue (see §1) will hit any other area that downloads HF models into
   `R:\models` through the default cache layout.
+
+## 9. Round 3 — every sung passage charted, no tube over silence
+
+**Trigger.** we_know_the_way: the first half is sung in a language other than English. ASR forced to
+English returned no words there, and only words became notes, so 35 s of confident singing had no
+chart. The same gap affected every passage without recognised words: vocables, ad-libs, and
+choir/gang lines promoted from the backing stem (evil_woman's last 30 s, where_you_are bars 78-79).
+
+### 9.1 Word routes (each word carries `route`; vocals.json `summary.routes` = charted note seconds / words / phrases per route)
+
+1. `lyrics` — `songs/<slug>/lyrics.txt` wins. Non-English text:
+   * `lyrics.to_latin1` / `ctc_text` transliterate letters that NFKD cannot fold (œ ł đ ŋ ʻ …) and
+     Cyrillic / Greek. The English CTC vocabulary gets ß→SS, æ→AE, ø→O, ð→D, þ→TH;
+   * a word with no aligner letters (CJK and other scripts) is counted
+     (`summary.lyrics_file.unalignable_words`) and logged. Its audio is covered by the pitch-only
+     route. A romanised lyrics.txt is the fix;
+   * if whole-song alignment fails (more text than audio), the run falls back to ASR instead of
+     stopping (`summary.lyrics_file.alignment_failed`).
+2. `asr` — the first pass as before, in `song.json:language` (default en).
+3. `asr_lang` — the **language search**. Passages where the first pass left >= 2 s of confident
+   singing without words are re-decoded on tight clips (merged across 2.5 s, padded 0.5 s,
+   <= 28 s each). Per clip, the worker (`asr_worker.language_search`, one model load):
+   * runs Whisper language detection on that clip;
+   * decodes in the song language first, then in up to 3 Latin-script languages from the
+     detected top 6 (p >= 0.01);
+   * keeps the candidate with the best quality = Σ p(word ≥ 0.3) × exp(mean segment log-prob),
+     with at least 3 words;
+   * the song language wins near-ties (≥ 0.9 × best).
+
+   The search is stored in `asr_raw.retry`, so later runs reuse it. **Acceptance is decided at use
+   time** (`pipeline._accepted_retry`, no ASR needed to change it):
+   * the song language, or text that is ≥ 85 % CMUdict words → used as song-language words. On
+     tight clips, Whisper writes English even when it is told another language. evil_woman's
+     outro came back this way (100 % CMUdict);
+   * other-language text → used only if the first pass left ≥ 25 % of the song's confident
+     singing wordless (the song is substantially in another language), and the detector was not
+     ≥ 0.9 sure of the song language for that clip. Otherwise it is rejected and the passage goes
+     to route 4. In an English song the wordless bits are ad-libs and vocables, and a forced
+     French or Spanish decode of them is invented text (measured: dont_stop_believin,
+     you_get_what_you_give, smells_like_teen_spirit picked fr/la/es on such passages).
+
+   Words of other languages are syllabified by vowel groups (accent-folded), with pyphen `<lang>`
+   breaks where pyphen has the language, and without CMUdict / English silent-e rules
+   (`syllables.word_pieces(word, lang)`).
+4. `pitch` — **pitch-only** (`rb3f/vocals/pitchonly.py`). Confident sung frames farther than
+   0.25 s from every word, merged across 0.6 s into passages of ≥ 0.4 s. Within them:
+   * one placeholder word `ah` per articulated syllable: voiced runs split at ≥ 4 dB energy
+     dips. Pitch changes inside a run become `+` melisma notes through the usual
+     `notes.analyse_syllable`. Runs with more than 6 stable regions are split at the pitch steps;
+   * units with < 0.15 s of confident frames are skipped;
+   * placeholder phrases are never talkies. Placeholders inside a spoken phrase are removed;
+   * the phrase DP adds +3 to a break between placeholder and real words.
+
+   Corpus check for the token: across 184 charts, "oh" appears in 91, "na" 78, "ah" 36, "ooh" 33.
+   `ah` was chosen because it reads as a vocable and not a lyric word.
+
+### 9.2 No tube over silence (`notes.trim_to_voicing`, all routes)
+In addition to the round-2 tail trim, each syllable loses:
+* leading stem silence ≥ 0.1 s (unvoiced *and* 40 dB below the stem p95). An audible unvoiced
+  consonant is kept;
+* everything after an inner silence ≥ 0.25 s, or before it when the later part has more voiced
+  time (`summary.tail_trim.silence_cut_s`).
+
+Cause found in the audit: syllables in a word are contiguous. When the singer stopped between two
+syllables of a word (or CTC placed a start early), the next syllable started in silence, and only
+ends were trimmed.
+
+### 9.3 Coverage figures (`rb3f/vocals/coverage.py`; vocals.json `coverage` + `summary.coverage`)
+* confident sung lead = 10 ms frames that meet all of:
+  * voiced;
+  * within 26 dB of the stem p95;
+  * inside a stable pitch region ≥ 0.12 s;
+
+  runs merged across 0.3 s, and passages with < 0.4 s of such frames dropped;
+* `uncovered_sung_s` = confident frames outside every lead phrase (± 0.15 s);
+* `notes_over_silence_s` = charted note time over stem-silent runs ≥ 0.15 s.
+
+`coverage.confident_runs` / `silent_runs` are stored (times only), so `rb3f validate` checks the
+**chart** (after hand edits) without re-tracking pitch.
+
+Validator (`rb3f.validate` → `coverage.check_chart`, warnings only):
+* `vocal_uncovered`: ≥ 6 s in total, or one passage with ≥ 3 s uncovered;
+* `vocal_over_silence`: ≥ 1 s in total, or one note with ≥ 0.5 s of silence under it. Notes with
+  ≥ 0.2 s are listed.
+
+Thresholds come from the audit below. With the new code, every song is at ≤ 2.3 s uncovered and
+≤ 0.5 s over silence. The old outputs that players complained about are at 9-35 s and 1.2-10 s.
+
+### 9.4 Worker bug fixed
+`asr_worker.py` printed the transcript through the console code page. `-I` ignores
+PYTHONIOENCODING, so any letter outside cp1252 (e.g. a macron vowel) crashed the worker after
+decoding. It now writes UTF-8 bytes.
+
+### 9.5 Audit (13 songs; before = the current `analysis/vocals.json`, after = the dev code on scratch copies `zz_voc_*`, ASR transcript reused)
+
+Seconds, numbers only. "uncovered" = confident sung lead outside every phrase; "over silence" = note
+time over lead-stem silence (worst single note in brackets). The analysis signal is the lead stem
+plus any promoted backing.
+
+| song | phrases before / after | confident sung | uncovered before → after | over silence before → after | after, charted s by route: asr / asr_lang / pitch | language search |
+|---|---|---|---|---|---|---|
+| we_know_the_way | 15 / 23 | 83.2 | **34.7 → 0.0** | 0.06 → 0.08 | 51.5 / 29.4 / 15.9 | first pass left 46 % wordless; 2 clips other-language (mi) |
+| great_balls_of_fire_live | 20 / 23 | 60.2 | 9.0 → 0.7 | **3.06 (1.26) → 0.02** | 66.5 / 0 / 9.9 | nothing usable |
+| dont_stop_believin | 41 / 48 | 136.0 | 1.8 → 0.5 | 1.39 (0.43) → 0.23 | 135.1 / 5.1 / 21.0 | 1 rejected (foreign), 1 English |
+| evil_woman | 41 / 46 | 102.3 | **14.9 → 0.6** | **10.06 (1.48) → 0.22** | 100.8 / 21.8 / 4.5 | outro: English (100 % CMUdict) |
+| take_me_out | 38 / 39 | 81.3 | 5.5 → 2.2 | 2.75 (1.10) → 0.49 | 104.8 / 0 / 6.7 | nothing usable |
+| shout_pts_1_2 | 64 / 69 | 169.3 | 13.9 → 1.2 | 1.32 (0.74) → 0.0 | 190.1 / 3.9 / 33.4 | 1 English |
+| you_get_what_you_give | 52 / 56 | 176.7 | 13.0 → 0.0 | 0.81 (0.80) → 0.01 | 182.2 / 17.3 / 20.6 | 1 rejected, 1 English |
+| smells_like_teen_spirit | 49 / 51 | 121.5 | 4.4 → 1.3 | 0.87 (0.53) → 0.0 | 158.5 / 2.9 / 4.1 | 1 English |
+| uprising | 37 / 39 | 97.7 | 3.1 → 0.5 | 0.0 → 0.0 | 122.1 / 0 / 9.2 | nothing usable |
+| time | 36 / 43 | 126.9 | 12.9 → 0.5 | **4.89 (2.05) → 0.08** | 131.3 / 2.6 / 21.7 | 2 rejected, 2 English |
+| runaway | 57 / 57 | 126.3 | 0.3 → 0.3 | 1.22 (0.33) → 0.31 | 193.1 / 0 / 0 | not needed |
+| baby_its_cold_outside | 34 / 36 | 76.2 | 0.2 → 0.3 | **3.52 (1.34) → 0.78** | 106.2 / 0 / 7.5 | nothing usable (see §10: the second singer is in the backing stem) |
+| where_you_are | 46 / 48 | 112.5 | 8.5 → 0.04 | 0.01 → 0.01 | 138.0 / 0 / 10.7 | 1 rejected (wordless choir → pitch-only) |
+
+What causes the uncovered seconds before the fix:
+* promoted backing passages that ASR left wordless (evil_woman outro 219-249 s, time 256-281 s,
+  great_balls 58-65 s, where_you_are 158-162 s, we_know_the_way 24.5-29.2 s);
+* non-English singing (we_know_the_way 30-68 s);
+* ad-libs and vocables.
+
+Notes over silence come from syllables that start in silence, or that run on after the singer
+stopped inside a word (§9.2). On great_balls_of_fire_live, `vocals.json` also predates the
+round-2 tail trim. That is the systematic cause of "a line shown when there's nothing" there.
+Timing checks for "lyrics slightly off" (no systematic offset found):
+* chart notes vs vocals.json agree to ±15 ms (p90);
+* syllable starts vs voicing onsets: median −0.01 s;
+* stems re-written today are sample-identical to the ones analysed.
+
+Note: the beatgrids of great_balls, dont_stop_believin, shout and time were regenerated after
+their charts. Each chart is self-consistent, but a vocals `--chart` re-run on those songs uses the
+chart's tempo map, so they stay consistent.
+
+## 10. Duets (baby_its_cold_outside) — assessment and proposal (implemented in round 4, §11)
+
+**Measured** (confident sung frames; lead = `vocals_lead`, other = `vocals_backing`):
+* the lead stem holds singer A (median MIDI 50) for 76 s;
+* the backing stem holds singer B (median MIDI 60) for 78 s: 35 s while A is silent (B's own
+  call/response lines) and 42 s simultaneous with A;
+* the karaoke separator put B in the backing stem, so the lead-only pipeline never hears her.
+  Current chart: 8.5 s of B's solo singing lies outside every phrase, 6.9 s inside phrases with no
+  note, and 20 s under A's notes — A's tubes and words carry on through B's lines, which is where
+  its 3.5 s of notes over lead-stem silence came from. In short, the solo part reads as a
+  male-only line with gaps;
+* `--voices on` (ensemble mode) cannot fix this. It splits the *lead* stem, which holds one voice
+  here:
+  * 3 overlap spans, 2.3 s in total;
+  * roles: 35 phrases adult_male, 1 young_woman;
+  * 12 words moved to 3 harmony lines, 2 words dropped;
+  * HARM2 22 notes, of which 12 more were removed for lying outside lead phrases;
+  * B's 35 s of solo lines are still missing.
+
+**Proposal** (not implemented: it adds a distinct HARM1 part and a second word pass, beyond the
+`--voices` option):
+1. *Detect a second solo singer in the backing stem*. Conditions:
+   * ≥ 15 s of confident backing singing while the lead is silent;
+   * monophonic (basic-pitch polyphony ≤ 1 for most frames);
+   * register ≥ 4 st from the lead;
+   * or `song.json: "duet": true`.
+2. *Second word pass*: the same ASR + CTC + syllable + note pipeline on the backing stem's
+   activity clips, with its own F0 track. Words not covered get the pitch-only route.
+3. *PART VOCALS = one line that alternates singers*: A's phrases plus B's phrases where A is
+   silent ("when singers trade lines you may include both", authoring reference §5.3). In
+   overlaps it follows the singer whose phrase started first. Phrase DP over the merged word list.
+4. *HARM1 = singer A, HARM2 = singer B, each with their own words*:
+   * HARM1 phrases = PART VOCALS phrases (identical spans), so vocal overdrive stays identical on
+     PART VOCALS and HARM1 (`chart/overdrive.py` already copies it);
+   * every HARM1/HARM2 note lies inside those spans, because the spans were built from both
+     singers' notes;
+   * HARM3 keeps the parallel backing harmonies, lyrics hidden.
+5. Code touched:
+   * `vocals/pipeline.py` (second line, `vocals.json: duet`);
+   * `vocals/tochart.py` (emit a `harm1` part distinct from `vocals`; `write_into_chart` writes
+     it);
+   * `chart/pipeline.py` merge of the `harm1` part (the model and the MIDI writer already support
+     a distinct HARM1);
+   * tests;
+   * the Magma check that HARM1 phrases cover HARM2.
+6. A cheaper first step that fits today's design: in duet songs, promote the backing stem into
+   the lead signal for B's solo lines with a shorter minimum span (0.5 s instead of 1.5 s). The
+   solo line then alternates. B's words come from ASR on the promoted signal. This gives no
+   HARM2 for her simultaneous lines.
+
+## 11. Round 4 — duet mode (`rb3f/vocals/duet.py`)
+
+Built on §10, simpler than the proposal. **HARM1 stays a copy of PART VOCALS**; no separate
+`harm1` part is needed:
+* PART VOCALS alternates between the singers;
+* the singer who is *not* on the solo line at a given moment sings her (or his) own words on HARM2;
+* the writer derives HARM1 from PART VOCALS (same notes, same phrases), so vocal overdrive is
+  identical on both.
+
+The chart-merge code (`chart/pipeline.py`, MIDI writer) is untouched.
+
+**Detection** (always computed; `summary.duet` in every vocals.json, chart output unchanged unless
+detected; `song.json "duet": true/false` or `rb3f vocals --duet on|off` override it):
+* backing F0 (FCPE) on `vocals_backing`. A stem *sings* in a frame when that frame is confident
+  (coverage.py rules, loudness against the lead's p95) and not ≥ 12 dB under the other stem
+  (bleed);
+* solo = singing with the other stem silent within ±0.25 s;
+* duet = all of:
+  * ≥ 15 s of solo singing on each stem;
+  * ≥ 12 alternations between A-solo and B-solo passages;
+  * ≥ 12 B-solo passages, median ≥ 0.8 s;
+  * median pitches of the two solo sets ≥ 4 st apart.
+
+Measured stats:
+
+| song | A solo s | B solo s | turns | B passages | register A / B |
+|---|---|---|---|---|---|
+| baby_its_cold_outside | 22.4 | 27.1 | **25** | **23** | 49.8 / 60.0 → duet |
+| shout_pts_1_2 | 90.4 | 17.6 | 8 | 13 | 65.3 / 65.3 |
+| you_get_what_you_give | 110.9 | 10.6 | 6 | 8 | 62.7 / 64.2 |
+| evil_woman | 62.3 | 9.4 | 9 | 6 | 60.6 / 57.1 |
+| we_know_the_way | 34.0 | 13.5 | 3 | 3 | 61.0 / 45.1 |
+| smells_like_teen_spirit | 44.4 | 11.7 | 4 | 9 | 59.8 / 67.0 |
+| the other 7 | – | ≤ 8.9 | ≤ 7 | ≤ 6 | – |
+
+Backing "oohs" under the lead never count as B solo: they are under the lead, and usually quieter
+than it.
+
+**Pipeline when detected** (ASR route; with a lyrics.txt the words cannot be attributed, so the
+song stays one line):
+1. Second word pass on the backing stem:
+   * Whisper on clips where B sings (song language), stored in `vocals.json: duet.asr_raw`;
+   * CTC on the backing emissions;
+   * voice check / pitch-only placeholders on B's own track.
+2. Bleed: a word recognised on one stem over the *other* singer's solo line (≥ 50 % of its frames,
+   < 20 % own singing) is dropped.
+3. Syllables and notes per singer on that singer's track.
+   Each singer's track is unvoiced where the other singer sings alone (`duet.without`), so a
+   tube is never carried on by bleed.
+4. Solo line (`duet.segments` + `duet.solo_line`):
+   * each singer's words are cut into turns at rests ≥ 0.6 s;
+   * turns are taken in time order;
+   * a word of a turn that starts while the other singer's turn is running goes to the
+     simultaneous line only if it is sung *at the same time as* one of that turn's words. In the
+     running singer's rests it stays on the solo line (a single player sings whoever is singing);
+   * words after the running turn's end continue the solo line.
+5. Phrases: the breath DP over the solo words. **A phrase never spans a change of singer.**
+   Talky decision and tail / silence trim run per singer on that singer's track.
+6. The simultaneous lines become `harmony_lines` (role `second_singer`) → HARM2 through the
+   existing tochart path. Dropped:
+   * unison (< 1 st: the solo voice's bleed);
+   * the same word an octave away (doubling, not a second part).
+7. Backing-stem notes that are B's own sung notes are removed from the parallel-harmony
+   candidates (her line is already charted).
+8. tochart:
+   * `octave_plan` makes register jumps at a change of singer free, so neither singer is moved an
+     octave to match the other;
+   * `extend_phrases` grows PART VOCALS phrases (≤ 1 bar, never into a neighbour) over HARM2 notes
+     sung during the solo singer's rests. Anything still outside a lead phrase is dropped as
+     before;
+   * `_phrase_spans` (all songs) merges a phrase marker that cannot reach the Magma minimum
+     length (a quarter note) with its nearer neighbour. It only fires where the old code would
+     have produced a `phrase_short` error: unchanged on all 12 other songs.
+9. Coverage:
+   * "confident sung lead" = lead-confident frames ∪ B-solo frames;
+   * "silence" = both stems silent;
+   * `duet.coverage` reports per-singer solo seconds inside phrases and overlap seconds under HARM2
+     notes;
+   * the stored runs make `rb3f validate`'s `vocal_uncovered` count her missing lines.
+
+**Result, baby_its_cold_outside** (scratch copy, live chart.json copied in; seconds from the
+detection masks; "under notes" = covered by a note tube):
+
+| | live chart (before) | duet mode (after) |
+|---|---|---|
+| PART VOCALS phrases / notes / OD | 34 / 335 / 7 | 45 / 384 / 9 |
+| HARM1 | copy of PART VOCALS | copy of PART VOCALS (phrases and OD identical, checked in the written MIDI) |
+| HARM2 notes | 0 | 147 (her or his own words) |
+| singer A solo 22.4 s: in phrases / under notes | 22.4 / 22.4 | 22.2 / 19.4 |
+| singer B solo 27.1 s: in phrases / under notes | 22.0 / 15.5 | 26.9 / 25.0 |
+| both singing 31.6 s: under HARM2 notes | 0 | 20.4 (7.2 of the remaining 11.2 s is unison / octave doubling, left out on purpose) |
+| B solo under no PART VOCALS note at all | 11.6 | 2.1 |
+| validate | 0 errors | 0 errors, 3 warnings (fun_sparse) |
+
+The duet-aware `uncovered_sung_s` is 5.08 s on the live chart and 0.37 s after. Under the
+lead-only measure the live chart read 0.3 s.
+
+Limitations:
+* `uncovered_sung_s` counts frames outside *phrases*. A phrase whose tube belongs to the wrong
+  singer counts as covered. The "under notes" figures above are the better duet check.
+* With a lyrics.txt the words cannot be attributed to a singer, so duet mode is skipped (logged).
+* Only two singers. Ensemble mode (lead stem split into voices) is not combined with duet mode.
+* The language search's Whisper temperature fallback used to sample differently on each run.
+  you_get_what_you_give came back with other words on one clip, so its round-3 numbers were not
+  reproducible. The worker now seeds CTranslate2 (`set_random_seed(1234)`), and two runs gave
+  identical results.

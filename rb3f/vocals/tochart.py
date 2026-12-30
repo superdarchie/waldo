@@ -88,6 +88,7 @@ def lead_events(vj: dict) -> list[dict]:
     ev = []
     for pi, ph in enumerate(vj["lead"]["phrases"]):
         spoken = bool(ph.get("spoken"))
+        singer = ph.get("singer")                       # duets only
         for wi, w in enumerate(ph["words"]):
             for s in w["syllables"]:
                 toks = s.get("notes") if (not spoken and s.get("notes")) else None
@@ -95,10 +96,11 @@ def lead_events(vj: dict) -> list[dict]:
                     for k, nn in enumerate(toks):
                         ev.append({"t0": nn["t0"], "t1": nn["t1"], "pitch": nn["pitch"],
                                    "lyric": s["text"] if k == 0 else "+", "cont": k > 0, "phrase": pi,
-                                   "spoken": False, "word": (pi, wi)})
+                                   "spoken": False, "word": (pi, wi), "singer": singer})
                 else:
                     ev.append({"t0": s["t0"], "t1": s["t1"], "pitch": None if spoken else s.get("pitch"),
-                               "lyric": s["text"], "cont": False, "phrase": pi, "spoken": spoken, "word": (pi, wi)})
+                               "lyric": s["text"], "cont": False, "phrase": pi, "spoken": spoken, "word": (pi, wi),
+                               "singer": singer})
     ev.sort(key=lambda e: e["t0"])
     # pitched phrases: syllables without a pitch borrow from their neighbours in the phrase
     for i, e in enumerate(ev):
@@ -137,6 +139,7 @@ def octave_plan(ev: list[dict], n_phr: int) -> dict[int, int]:
     # consecutive phrases costs its size beyond JUMP_FREE semitones
     t_start = {pi: min(e["t0"] for e in ev if e["phrase"] == pi) for pi in order}
     t_end = {pi: max(e["t1"] for e in ev if e["phrase"] == pi) for pi in order}
+    singer = {e["phrase"]: e.get("singer") for e in ev}
     cost = {s: local(order[0], s) for s in states}
     back: list[dict] = []
     for a, b in zip(order, order[1:]):
@@ -144,6 +147,8 @@ def octave_plan(ev: list[dict], n_phr: int) -> dict[int, int]:
         # rest (instrumental break, new singer entering) the player has time to adapt
         rest = max(0.0, t_start[b] - t_end[a])
         wj = 1.0 if rest <= 1.0 else max(0.25, 1.0 - (rest - 1.0) / 6.0)
+        if singer.get(a) is not None and singer.get(b) is not None and singer[a] != singer[b]:
+            wj = 0.0                # duet: a register change at a change of singer is the song, not an error
         new, bp = {}, {}
         for s in states:
             best = None
@@ -198,6 +203,20 @@ def _phrase_spans(notes: list[list], groups: list[list[int]], tm: TempoMap) -> l
             add_s = min(room_s, need - add_e)
             s, e = s - add_s, e + add_e
         out.append([s, e])
+    # a phrase that could not reach the Magma minimum (squeezed between neighbours, e.g. a short
+    # turn in a duet) is merged with its nearer neighbour - the marker only, notes are unchanged
+    k = 0
+    while len(out) > 1 and k < len(out):
+        s, e = out[k]
+        if e - s >= MIN_PHRASE:
+            k += 1
+            continue
+        gl = s - out[k - 1][1] if k > 0 else None
+        gr = out[k + 1][0] - e if k + 1 < len(out) else None
+        j = k - 1 if gr is None or (gl is not None and gl <= gr) else k + 1
+        a, b = min(j, k), max(j, k)
+        out[a:b + 1] = [[out[a][0], out[b][1]]]
+        k = max(0, a - 1)
     return out
 
 
@@ -392,6 +411,37 @@ def merge_harmony_slots(lines: list[list], par2: list[list], par3: list[list]) -
     return h2, h3, {"harmony_line_notes": len(lines), "parallel_dropped": dropped}
 
 
+def extend_phrases(phrases: list[list[int]], notes: list[list], max_grow: int = 1920) -> int:
+    """Grow phrase markers ([tick, dur], in place, sorted) so notes that start inside or just
+    outside one are covered; never into a neighbour (a 1/64 gap is kept), never by more than
+    `max_grow` ticks. Returns the number of phrases changed."""
+    phrases.sort(key=lambda p: p[0])
+    changed = set()
+    for n in sorted(notes, key=lambda n: n[0]):
+        a, b = n[0], n[0] + max(1, n[1])
+        sp = [(p[0], p[0] + p[1]) for p in phrases]
+        if any(s <= a and b <= e for s, e in sp):
+            continue
+        k = max((i for i, (s, _e) in enumerate(sp) if s <= a), default=None)
+        opts = []                                                # (growth, phrase index, new start, new end)
+        if k is not None and b - sp[k][1] <= max_grow:           # extend the phrase before the note
+            lim = sp[k + 1][0] - GAP if k + 1 < len(sp) else b + GAP
+            if b + GAP // 2 <= lim:
+                e_new = max(sp[k][1], min(lim, b + GAP))
+                opts.append((e_new - sp[k][1], k, sp[k][0], e_new))
+        j = k + 1 if k is not None else 0                        # or pull the next phrase's start back
+        if j < len(sp) and sp[j][0] - a <= max_grow and b <= sp[j][1]:
+            lim = sp[j - 1][1] + GAP if j > 0 else 0
+            if a - GAP // 2 >= lim:
+                s_new = min(sp[j][0], max(lim, a - GAP))
+                opts.append((sp[j][0] - s_new, j, s_new, sp[j][1]))
+        if opts:
+            _g, i, s_new, e_new = min(opts)
+            phrases[i][0], phrases[i][1] = s_new, e_new - s_new
+            changed.add(i)
+    return len(changed)
+
+
 def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     """Pure conversion (no file access): vocals.json dict -> ({vocals, harm2, harm3}, info)."""
     lead, meta, info = build_lead(vj, tempo_map)
@@ -416,6 +466,11 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     # The Rock Band compiler rejects harmony notes that fall outside the lead's own phrases, and
     # stretching HARM1 phrases over them breaks vocal overdrive (which must match a phrase
     # exactly). So a harmony note is kept only when it sits fully inside a lead phrase.
+    if any(hl.get("role") == "second_singer" for hl in vj.get("harmony_lines") or []) and h2 is not None:
+        # duets: the second line may sing through the solo singer's rests - grow the lead phrases
+        # over its notes where the neighbours leave room (HARM1 = PART VOCALS phrases, so overdrive
+        # stays identical on both)
+        info["phrases_extended"] = extend_phrases(lead["phrases"], h2["notes"])
     spans = [(s, s + d) for s, d in lead["phrases"]]
     info["harmony_outside_phrase_removed"] = 0
     for h in (h2, h3):
@@ -444,7 +499,13 @@ def vocals_to_chart(slug: str, tempo_map: TempoMap, update_song: bool = True) ->
         song = config.load_song(slug)
         pitched = [n[2] for n in lead["notes"] if n[2] is not None]
         med = float(np.median(pitched)) if pitched else None
-        gender = None if med is None else ("male" if med < 61.5 else "female")
+        gg = (vj.get("summary") or {}).get("gender")
+        if gg:                                   # rb3f.vocals.gender: pitch + vocal-tract length, with confidence
+            gender = None if gg.get("unsure") else gg.get("gender")
+            song["vocal_gender_confidence"] = gg.get("confidence")
+            song["vocal_gender_unsure"] = bool(gg.get("unsure"))
+        else:                                    # older vocals.json: median pitch only
+            gender = None if med is None else ("male" if med < 61.5 else "female")
         detected = 1 + (h2 is not None) + (h3 is not None)
         tgt = song.get("target_vocals")
         song["vocal_parts"] = min(detected, int(tgt)) if tgt else detected
@@ -481,6 +542,12 @@ def write_into_chart(slug: str) -> None:
     if old_od:                                     # chart/overdrive.py owns vocal OD: keep what still fits
         ph = {(s.tick, s.dur) for s in ch.parts["vocals"].phrases}
         ch.parts["vocals"].overdrive = [o for o in old_od if (o.tick, o.dur) in ph]
+    if old_od and len(ch.parts["vocals"].overdrive) < max(1, len(old_od) // 2):
+        # the phrases moved: re-place vocal OD with chart/overdrive.py's own rule (else od_missing blocks the build)
+        from rb3f.chart.overdrive import place_vocal_overdrive
+
+        r = place_vocal_overdrive(ch, tm)
+        print(f"[vocals] vocal overdrive re-placed: {r.get('phrases')} of {r.get('of')} phrases")
     ch.save(cp)
     print(f"[vocals] chart.json updated: {len(parts['vocals']['notes'])} lead notes, "
           f"harm2 {len(parts['harm2']['notes']) if parts['harm2'] else 0}, "

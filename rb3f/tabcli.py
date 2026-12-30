@@ -31,6 +31,14 @@ def cmd_show(args) -> int:
     if not cf.exists():
         print(f"no chart: {cf}", file=sys.stderr)
         return 1
+    if getattr(args, "stats", False):            # alias of `rb3f stats <slug> --part p --diff d`
+        from rb3f.chart.cli import stats_table
+
+        if args.part not in ("guitar", "bass", "drums", "keys"):
+            print("--stats works for guitar, bass, drums and keys", file=sys.stderr)
+            return 2
+        print(stats_table(args.slug, args.part, args.diff))
+        return 0
     chart = Chart.load(cf)
     an = load_analysis(config.song_dir(args.slug), args.part) if args.analysis else None
     is_vocal = args.part in ("vocals", "harm1", "harm2", "harm3")
@@ -65,8 +73,11 @@ def cmd_apply(args) -> int:
         for err in e.errors:
             print("  " + err, file=sys.stderr)
         return 1
+    warnings = summary.pop("warnings", [])
     for k, v in summary.items():
         print(f"{k}: " + ", ".join(f"{a}={b}" for a, b in v.items()))
+    for w in warnings:
+        print(f"  WARNING: {w}")
     if args.dry_run:
         print("dry run: nothing written")
         return 0
@@ -87,6 +98,8 @@ def register(subparsers) -> None:
     s.add_argument("--analysis", action="store_true", help="overlay songs/<slug>/analysis/*.json as # comments")
     s.add_argument("--out", default=None, help="write to a file instead of stdout")
     s.add_argument("--lyrics", action="store_true", help="vocals: include lyric text (only with --out)")
+    s.add_argument("--stats", action="store_true",
+                   help="print the per-section stats table instead (same as `rb3f stats <slug> --part p --diff d`)")
     s.set_defaults(func=cmd_show)
     a = tsub.add_parser("apply", help="replace exactly the bars present in a .rbtab file")
     a.add_argument("slug")

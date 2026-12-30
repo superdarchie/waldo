@@ -38,11 +38,16 @@ ROLL_BPM = 140                 # Hard: no 16th rolls at/above this
 EASY_QUARTER_GAP_BPM = 130     # Easy: quarter-note spacing at/above this
 CYMBALS = "YBG"
 PADS = "RYBGybg"
+LOCAL_TEMPO_BARS = 2           # tempo thresholds use the mean tempo over +-2 bars
+MIN_BAR_GEMS = 2               # a bar keeps at least this many gems (or all of the tier above's)
+HARD_FOTF_MODE = "no_timekeeping"   # see four_on_the_floor_bars
+CANON_GAP_BARS = 2             # same-figure bars at most this far apart form one run (canonicalise)
 
 
 class _Ctx:
     def __init__(self, tm: TempoMap):
         self.tm = tm
+        self.fotf: set[int] = set()          # bars with a kick on every beat (Expert)
         self._lvl: dict[int, str] = {}
         self._bpm: dict[int, float] = {}
         self._bl: dict[int, int] = {}
@@ -57,9 +62,20 @@ class _Ctx:
         return WEIGHT.get(self.lvl(t), 1)
 
     def bpm(self, t: int) -> float:
-        v = self._bpm.get(t)
+        """Robust local tempo: the mean tempo over +-LOCAL_TEMPO_BARS bars around `t`.
+
+        Beat-tracked tempo maps alternate between two frame-quantised values from beat to
+        beat (uprising: 125.0 / 130.4 BPM). The instantaneous value flipped the reducer's
+        tempo thresholds (Easy spacing at 130 BPM) inside identical bars."""
+        tm = self.tm
+        bar = key = tm.bar_of(int(t))
+        v = self._bpm.get(key)
         if v is None:
-            v = self._bpm[t] = self.tm.bpm_at(t)
+            t0 = tm.bar_start_tick(max(1, bar - LOCAL_TEMPO_BARS))
+            t1 = tm.bar_start_tick(bar + LOCAL_TEMPO_BARS + 1)
+            dt = tm.tick_to_sec(t1) - tm.tick_to_sec(t0)
+            v = (t1 - t0) / tm.tpq / dt * 60.0 if dt > 0 else tm.bpm_at(t)
+            self._bpm[key] = v
         return v
 
     def beat(self, t: int) -> int:
@@ -163,7 +179,8 @@ def to_hard(X: dict, cx: _Ctx, fill_bars: set[int]) -> dict:
             continue
         if lvl == "beat":
             bi = tm.bar_beat(t)[1]
-            if "R" in ln and bi % 2 == 0:
+            # four on the floor is the groove's identity: its kick stays under the snare
+            if "R" in ln and bi % 2 == 0 and tm.bar_of(t) not in cx.fotf:
                 drop.append(t)
             continue
         if lvl == "8th":
@@ -224,6 +241,32 @@ def to_hard(X: dict, cx: _Ctx, fill_bars: set[int]) -> dict:
 
 
 # ============================================================================ Medium
+def _swing_timekeeping(g: dict, cx: _Ctx) -> dict[int, str]:
+    """{tick: lane} of swung-8th timekeeping gems Medium keeps (after odd beats)."""
+    tm = cx.tm
+    out: dict[int, str] = {}
+    for bar, ticks in _bars(g, tm).items():
+        spans = tm.beat_spans_in_bar(bar)
+        if len(spans) < 3:
+            continue
+        sw: dict[int, str] = {}
+        for i, (b0, b1) in enumerate(spans):
+            t = b0 + int(round(2 * (b1 - b0) / 3))
+            if t in g and _pads(g[t]):
+                sw[i] = g[t]
+        lanes = Counter(c for ln in sw.values() for c in _pads(ln) if c != "R")
+        if not lanes:
+            continue
+        lane, n = lanes.most_common(1)[0]
+        if n < max(3, len(spans) - 1):
+            continue
+        for i, ln in sw.items():
+            if i % 2 == 0 and lane in ln:
+                b0, b1 = spans[i]
+                out[b0 + int(round(2 * (b1 - b0) / 3))] = lane
+    return out
+
+
 def to_medium(H: dict, cx: _Ctx, fill_bars: set[int]) -> dict:
     tm = cx.tm
     g = dict(H)
@@ -241,8 +284,13 @@ def to_medium(H: dict, cx: _Ctx, fill_bars: set[int]) -> dict:
                         if not any(c in g[t] for c in "Gybg"):
                             _drop(g, t, "KR")
     # floor tom folds into the blue tom (Harmonix Medium/Easy use two toms in ~70% of the
-    # corpus charts that have a floor tom)
+    # corpus charts that have a floor tom) - unless the floor tom is the only tom the part
+    # plays (a floor-tom groove keeps its drum)
+    single_tom_bars = {bar for bar, ticks in _bars(g, tm).items()
+                       if {c for t in ticks for c in g[t] if c in "ybg"} == {"g"}}
     for t in sorted(g):
+        if tm.bar_of(t) in single_tom_bars:
+            continue
         ln = g[t]
         if "g" in ln:
             _set(g, t, _fix_clash(ln.replace("g", "") if "b" in ln else ln.replace("g", "b")))
@@ -273,10 +321,16 @@ def to_medium(H: dict, cx: _Ctx, fill_bars: set[int]) -> dict:
         if ks and cx.bpm(ks[0]) >= ONE_KICK_BPM:
             for t in ks[1:]:
                 _drop(g, t, "K")
-    # triplet off-beats
+    # triplet off-beats go, except a shuffle's right hand: when a pad plays the swung 8th
+    # (2/3 of the beat) on most beats of the bar, it stays after beats 1 and 3 so the swing
+    # survives (uprising: K . g | R | K . g | R)
+    swing_keep = _swing_timekeeping(g, cx)
     for t in sorted(g):
         if cx.lvl(t) in ("triplet", "other", "32nd"):
-            g.pop(t, None)
+            if t in swing_keep:
+                _set(g, t, swing_keep[t])
+            else:
+                g.pop(t, None)
     # same-pad runs no faster than 8ths
     for pad in PADS:
         ts = [t for t in sorted(g) if pad in g[t]]
@@ -334,6 +388,12 @@ def to_easy(M: dict, cx: _Ctx, sections=None) -> dict:
         rs = sum(1 for t in ticks if "R" in g[t])
         if mode == "kick" and (kicks_in_bar == 0 or rs == 0):
             mode = "hands"
+        if mode == "hands" and kicks_in_bar and rs:
+            # hands only would leave nothing but the snare (the right hand plays toms on
+            # triplets, or rests): the groove is the kick/snare alternation then
+            legal = [t for t in ticks if _pads(g[t]) and cx.lvl(t) in ("downbeat", "beat", "8th")]
+            if {c for t in legal for c in _pads(g[t])} - {"G"} <= {"R"}:
+                mode = "kick"
         for t in ticks:
             ln = g.get(t, "")
             if not ln:
@@ -414,25 +474,200 @@ def legal_shape(lanes: str, diff: str) -> str:
 
 
 def _protect(lower: dict, upper: dict, keep_ticks, diff: str, cx: "_Ctx") -> None:
-    """Make sure every tick in keep_ticks carries a gem (drum-fill activation notes)."""
+    """Make sure every tick in keep_ticks carries a gem (drum-fill activation notes) and is
+    followed by at least one more gem (Magma: "No gems after drum fill" when the activation
+    gem is the part's last one on that difficulty)."""
     for t in keep_ticks or ():
-        if t in lower or t not in upper:
+        if t not in upper:
             continue
-        lower[t] = legal_shape(upper[t], diff)
-        if diff == "E":                 # keep Easy's spacing around the restored hit
-            gap = cx.beat(t) // 2
-            for u in [u for u in lower if u != t and abs(u - t) < gap - 2]:
-                lower.pop(u, None)
+        if t not in lower:
+            lower[t] = legal_shape(upper[t], diff)
+            if diff == "E":                 # keep Easy's spacing around the restored hit
+                gap = cx.beat(t) // 2
+                for u in [u for u in lower if u != t and abs(u - t) < gap - 2]:
+                    lower.pop(u, None)
+        if not any(u > t + 10 for u in lower):
+            later = sorted(u for u in upper if u > t + 10)
+            gap = cx.beat(t) // 2 if diff == "E" else 0
+            spaced = [u for u in later if u - t >= gap - 2]
+            # Easy's spacing gives way when the only later gem is too close: the build
+            # fails without it
+            u = (spaced or later or [None])[0]
+            if u is not None:
+                lower[u] = legal_shape(upper[u], diff)
 
 
-def reduce_all(expert, tempo_map: TempoMap, sections=None, fill_bars=None, keep_ticks=None) -> dict:
+def four_on_the_floor_bars(X: dict, tm: TempoMap, mode: str | None = None) -> set[int]:
+    """Bars of >= 3 beats with a kick on every beat whose 2/4 kicks Hard keeps.
+
+    Harmonix drops the kick under the backbeat snare on Hard even in long four-on-the-floor
+    runs (11 % kept over 26 songs below 140 BPM; measured in docs/DRUMS_QA_NOTES.md), so by
+    default (`HARD_FOTF_MODE = "no_timekeeping"`) only bars without a hat/ride pulse keep it:
+    there the kick *is* the pulse (uprising's floor-tom stomp). "runs" keeps it in runs of
+    >= 4 such bars below 140 BPM as well; "off" never keeps it."""
+    mode = mode or HARD_FOTF_MODE
+    if mode == "off":
+        return set()
+    cand = {}
+    for bar, ticks in _bars(X, tm).items():
+        beats = tm.beat_ticks_in_bar(bar)
+        if len(beats) >= 3 and all("K" in X.get(b, "") for b in beats):
+            cand[bar] = timekeeping_lane(X, ticks) is None
+    out = {b for b, no_tk in cand.items() if no_tk}
+    if mode == "runs":
+        for b in cand:
+            lo, hi = b, b
+            while lo - 1 in cand:
+                lo -= 1
+            while hi + 1 in cand:
+                hi += 1
+            if hi - lo + 1 >= 4 and tm.bpm_at(tm.bar_start_tick(b)) < 140:
+                out.add(b)
+    return out
+
+
+def _bar_key(X: dict, tm: TempoMap, bar: int, ticks: list[int]) -> tuple:
+    """Expert figure of a bar with every cymbal read as one class (a crash bar and a ride
+    bar playing the same rhythm share the key; the crash is restored per bar)."""
+    s0 = tm.bar_start_tick(bar)
+    L = tm.bar_end_tick(bar) - s0
+    items = []
+    for t in ticks:
+        ln = X[t]
+        cyl = "".join(sorted({("C" if c in CYMBALS else c) for c in ln}))
+        items.append((t - s0, cyl))
+    # the timekeeping cymbal still tells hat bars from ride bars
+    return (L, timekeeping_lane(X, ticks), tuple(sorted(items)))
+
+
+def _spacing_ok(g: dict, t: int, cx: _Ctx, diff: str) -> bool:
+    """Easy: no other gem closer than its minimum gap."""
+    if diff != "E":
+        return True
+    gap = cx.beat(t) if cx.bpm(t) >= EASY_QUARTER_GAP_BPM else cx.beat(t) // 2
+    return all(abs(u - t) >= gap - 2 for u in g if u != t and abs(u - t) < 2 * gap)
+
+
+def canonicalise(lower: dict, X: dict, cx: _Ctx, diff: str, protect=(), fill_bars=(), modes=None) -> int:
+    """Bars with the same Expert figure get the same reduction (the most common one).
+
+    The members' own crashes are kept: where the Expert bar has G, the canonical gem's
+    cymbal becomes G. Bars holding a protected tick, or where the canonical bar would break
+    Easy's spacing against its neighbours, keep their own reduction. Returns bars changed."""
+    tm = cx.tm
+    xb = _bars(X, tm)
+    lb = _bars(lower, tm)
+    prot_bars = {tm.bar_of(t) for t in protect}
+    by_key: dict[tuple, list[int]] = defaultdict(list)
+    for bar, ticks in xb.items():
+        by_key[(bar in fill_bars, (modes or {}).get(bar)) + _bar_key(X, tm, bar, ticks)].append(bar)
+    # runs: same-figure bars close to each other (Harmonix varies Easy by section, e.g.
+    # kick/snare in the verse and hands only in the chorus, so the whole song is not one group)
+    groups: list[list[int]] = []
+    for bars in by_key.values():
+        bars = sorted(bars)
+        run = [bars[0]]
+        for b in bars[1:]:
+            if b - run[-1] <= CANON_GAP_BARS:
+                run.append(b)
+            else:
+                groups.append(run)
+                run = [b]
+        groups.append(run)
+    changed = 0
+    for bars in groups:
+        if len(bars) < 2:
+            continue
+        pats = {}
+        for b in bars:
+            s0 = tm.bar_start_tick(b)
+            pats[b] = tuple(sorted((t - s0, lower[t]) for t in lb.get(b, [])))
+        best, n = Counter(pats.values()).most_common(1)[0]
+        if n < 2:
+            continue
+        for b in bars:
+            if pats[b] == best or b in prot_bars:
+                continue
+            s0 = tm.bar_start_tick(b)
+            new = {}
+            for off, ln in best:
+                t = s0 + off
+                xl = X.get(t, "")
+                if "G" in xl and "G" not in ln:
+                    # this bar's crash replaces the canonical cymbal (Easy: crash instead of kick)
+                    ln = "".join(c for c in ln if c not in CYMBALS) + "G"
+                elif "G" not in xl and "G" in ln:
+                    if t in lower:                 # the canonical bar's crash is not ours:
+                        new[t] = lower[t]          # keep our own gem on that slot
+                        continue
+                    cy = [c for c in xl if c in "YB"]
+                    ln = ln.replace("G", cy[0] if cy else "")
+                ln = legal_shape(ln, diff) if ln else ""
+                if ln:
+                    new[t] = ln
+            # the member's own crash stays where the canonical bar has no gem
+            for t in lb.get(b, []):
+                if "G" in lower[t] and t not in new:
+                    new[t] = legal_shape("G" + ("K" if diff != "E" and "K" in lower[t] else ""), diff)
+            trial = {t: v for t, v in lower.items() if tm.bar_of(t) != b}
+            trial.update(new)
+            if not all(_spacing_ok(trial, t, cx, diff) for t in new):
+                continue
+            for t in lb.get(b, []):
+                lower.pop(t, None)
+            lower.update(new)
+            changed += 1
+    return changed
+
+
+def ensure_min_gems(lower: dict, upper: dict, cx: _Ctx, diff: str, spans=None) -> int:
+    """Every bar (and every given span) keeps min(MIN_BAR_GEMS, gems above) gems: an
+    overdrive phrase (one bar) never holds a single gem on a lower difficulty."""
+    tm = cx.tm
+    added = 0
+    windows = []
+    for bar, ticks in _bars(upper, tm).items():
+        windows.append((tm.bar_start_tick(bar), tm.bar_end_tick(bar)))
+    for s in spans or ():
+        windows.append((int(s[0]), int(s[0]) + int(s[1])))
+    lt = sorted(lower)
+    ut = sorted(upper)
+    import bisect
+
+    for a, b in windows:
+        have = [t for t in lt[bisect.bisect_left(lt, a):bisect.bisect_left(lt, b)] if t in lower]
+        cand = [t for t in ut[bisect.bisect_left(ut, a):bisect.bisect_left(ut, b)] if t not in lower]
+        need = min(MIN_BAR_GEMS, len(have) + len(cand)) - len(have)
+        if need <= 0:
+            continue
+        cand.sort(key=lambda t: (-cx.w(t), t))
+        for t in cand:
+            if need <= 0:
+                break
+            trial = dict(lower)
+            trial[t] = legal_shape(upper[t], diff)
+            if not trial[t] or (len(have) and not _spacing_ok(trial, t, cx, diff)):
+                continue
+            lower[t] = trial[t]
+            need -= 1
+            added += 1
+        lt = sorted(lower)
+    return added
+
+
+def reduce_all(expert, tempo_map: TempoMap, sections=None, fill_bars=None, keep_ticks=None, od_spans=None) -> dict:
     """Expert drum gems ([[tick, lanes]] or DrumGem) -> {"H": [...], "M": [...], "E": [...]}.
 
     `sections`: chart.json `[[tick, "prc_x"]]` or sections.json dicts (used for the Easy
     hands-only / kick-snare choice). `fill_bars`: bars holding the drummer's fills (from
     `drums.build_expert` report); detected from tom density when omitted. `keep_ticks`: ticks
     that must keep a gem on every difficulty (drum-fill ends: Magma rejects a fill with no
-    gem after it), simplified to a legal shape.
+    gem after it), simplified to a legal shape. `od_spans`: [[tick, dur]] overdrive phrases
+    that must keep at least MIN_BAR_GEMS gems on every difficulty.
+
+    After Medium and Easy: bars with the same Expert figure are given the same reduction
+    (`canonicalise`); after every tier no bar or phrase is left with a single gem
+    (`ensure_min_gems`).
     """
     X: dict[int, str] = {}
     for gm in expert:
@@ -440,13 +675,23 @@ def reduce_all(expert, tempo_map: TempoMap, sections=None, fill_bars=None, keep_
         if ln:
             X[t] = canon_drums(X.get(t, "") + ln)
     cx = _Ctx(tempo_map)
+    cx.fotf = four_on_the_floor_bars(X, tempo_map)
     fb = set(fill_bars) if fill_bars is not None else detect_fill_bars(X, tempo_map)
-    H = to_hard(X, cx, fb)
-    _protect(H, X, keep_ticks, "H", cx)
-    M = to_medium(H, cx, fb)
-    _protect(M, H, keep_ticks, "M", cx)
-    E = to_easy(M, cx, sections)
-    _protect(E, M, keep_ticks, "E", cx)
+    keep = list(keep_ticks or ())
+
+    def finish(lower, upper, diff):
+        # Hard stays per-bar (corpus: canonicalising Hard lowered its B-lane F1 0.962 -> 0.939;
+        # its cymbal rule depends on the space before each hit)
+        if diff != "H":
+            canonicalise(lower, X, cx, diff, protect=keep, fill_bars=fb,
+                         modes=section_modes(lower, tempo_map, sections, max(X) + 1) if diff == "E" and X else None)
+        ensure_min_gems(lower, upper, cx, diff, od_spans)
+        _protect(lower, upper, keep, diff, cx)
+        return lower
+
+    H = finish(to_hard(X, cx, fb), X, "H")
+    M = finish(to_medium(H, cx, fb), H, "M")
+    E = finish(to_easy(M, cx, sections), M, "E")
     return {k: [[t, v[t]] for t in sorted(v)] for k, v in (("H", H), ("M", M), ("E", E))}
 
 

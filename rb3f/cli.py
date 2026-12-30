@@ -15,6 +15,7 @@ MODULES = [
     "rb3f.vocals.cli",       # vocals
     "rb3f.chart.cli",        # chart
     "rb3f.tabcli",           # tab show / apply
+    "rb3f.marks",            # marks show / apply / unison
     "rb3f.validate",         # validate
     "rb3f.build",            # build
     "rb3f.ps3",              # deploy, library

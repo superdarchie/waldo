@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import Counter, defaultdict
+from pathlib import Path
 
 import numpy as np
 
@@ -36,7 +37,7 @@ from rb3f.chart.five_common import (LANES, SIXTEENTH, TPQ, as_lists, canon, chec
 from rb3f.chart.five_events import Event, load_analysis, quantise, raw_events, song_dir
 
 DEFAULT_NPS = {"guitar": (2.54, 3.10, 3.71), "bass": (2.10, 2.86, 3.59), "keys": (0.89, 1.67, 2.35)}
-DEFAULT_SUSTAIN_P75 = {"guitar": 0.19, "bass": 0.33, "keys": 0.34}
+DEFAULT_SUSTAIN_P50 = {"guitar": 0.105, "bass": 0.16, "keys": 0.17}
 # Section density factors. Harmonix Expert guitar NPS by section type is flat (verse p50 3.44,
 # chorus 3.20, CORPUS_FINDINGS §2), so the arc comes mostly from width (5 lanes in choruses,
 # 4 elsewhere) with a mild density lift; targets are capped at the part's corpus p75.
@@ -54,6 +55,12 @@ PARAMS = {
     "chord_rel_vel": 0.6,
     "accent_share": 0.03,
     "max_run": 7,                      # corpus p90 of identical-gem runs (guitar 7, bass 8)
+    "density_cap_factor": 1.1,         # busy parts may reach 1.1 x the corpus song p90 NPS
+    "evidence_onset": 0.2,             # 'well-evidenced' event: stem onset >= this ...
+    "evidence_strength": 0.35,         # ... and strength >= this
+    "evidence_keep": 0.9,              # share of the evidenced density the target may rise to
+    "orchestrate": True,               # fill silent-stem stretches where the band plays (five_orch)
+    "pedal_max": {"guitar": 24, "bass": 28, "keys": 14},   # one-pitch runs longer -> root/octave
 }
 
 
@@ -67,11 +74,13 @@ def _nps_norm(part: str):
 
 
 def _sustain_cap(part: str) -> float:
+    """Sustain share cap: the corpus p50 (guitar 0.11, bass 0.16, keys 0.17). It was the p75;
+    players found the sustains too many and too long, and the arranged parts sustain less."""
     prof = corpus_profile()
     try:
-        return float(prof["subsets"]["harmonix"][part]["X"]["sustain_ratio"]["p75"])
+        return float(prof["subsets"]["harmonix"][part]["X"]["sustain_ratio"]["p50"])
     except Exception:
-        return DEFAULT_SUSTAIN_P75[part]
+        return DEFAULT_SUSTAIN_P50[part]
 
 
 def _chord_cap(part: str) -> float:
@@ -84,6 +93,145 @@ def _chord_cap(part: str) -> float:
 
 def _seed(slug: str, part: str) -> int:
     return int(hashlib.sha1(f"{slug}/{part}".encode()).hexdigest()[:8], 16)
+
+
+def _song_nps_p90(part: str) -> float:
+    prof = corpus_profile()
+    try:
+        return float(prof["subsets"]["harmonix"][part]["X"]["nps"]["p90"])
+    except Exception:
+        return {"guitar": 4.55, "bass": 4.14, "keys": 3.28}[part]
+
+
+# ----------------------------------------------------------------------------- audio gate
+FADE_REL_DB = 40.0          # mix more than this below its loud level: the song has faded / ended
+SUSTAIN_DROP_DB = 12.0      # a note is held until the stem falls this far below its attack
+
+
+class AudioGate:
+    """Stem and mix level lookups for one part (rb3f.audio.transcribe level helpers).
+
+    `verdict(event)` -> None (keep) or the reason to drop it:
+    * "silent": the stem is silent at the attack (more than 45 dB below the stem's own p95
+      level, or below -75 dBFS) - the transcriber read noise or bleed;
+    * "quiet": more than 30 dB below the stem's loud level and no stem onset backs the note;
+    * "fade": the whole mix is more than 40 dB below its loud level (faded out / after the end).
+    Thresholds come from the arranged evil_woman / uprising parts (every arranged gem is at most
+    34 dB below its stem's p95, the noise gems the arrangers removed 60-80 dB below)."""
+
+    def __init__(self, stem_path, mix_path=None):
+        from rb3f.audio import transcribe as TR
+
+        self.TR = TR
+        self.ok = False
+        self.mix_ok = False
+        self.stem = str(stem_path) if stem_path else None
+        try:
+            if stem_path is not None and Path(stem_path).exists():
+                self.t, self.db = TR.stem_level(stem_path)
+                self.ref = TR.level_reference(self.db)
+                self.ok = True
+        except Exception as ex:  # pragma: no cover - unreadable audio
+            self.err = f"{type(ex).__name__}: {ex}"
+        try:
+            if mix_path is not None and Path(mix_path).exists():
+                self.mt, self.mdb = TR.stem_level(mix_path)
+                self.mref = TR.level_reference(self.mdb)
+                self.mix_ok = True
+        except Exception:  # pragma: no cover
+            pass
+
+    def stem_rel(self, times) -> np.ndarray:
+        if not self.ok:
+            return np.zeros(len(list(times)))
+        return self.TR.level_at(self.t, self.db, times) - self.ref
+
+    def verdicts(self, events) -> list:
+        times = [e.t for e in events]
+        out = [None] * len(events)
+        if self.ok:
+            lv = self.TR.level_at(self.t, self.db, times)
+            thr = self.TR.silence_threshold(self.ref)
+            quiet = self.ref - self.TR.QUIET_REL_DB
+            for k, (e, l) in enumerate(zip(events, lv)):
+                if l < thr:
+                    out[k] = "silent"
+                elif l < quiet and e.onset <= 0 and e.strength < 0.5:
+                    out[k] = "quiet"
+        if self.mix_ok:
+            ml = self.TR.level_at(self.mt, self.mdb, times)
+            for k, l in enumerate(ml):
+                if out[k] is None and l < self.mref - FADE_REL_DB:
+                    out[k] = "fade"
+        return out
+
+    def hold_end(self, t0: float, limit: float) -> float:
+        """Time the stem level first falls SUSTAIN_DROP_DB below the attack peak after t0
+        (searched up to `limit`); `limit` when it never does or there is no stem."""
+        if not self.ok:
+            return limit
+        i0 = int(np.searchsorted(self.t, t0))
+        i1 = int(np.searchsorted(self.t, t0 + 0.12))
+        if i0 >= len(self.db):
+            return limit
+        peak = float(self.db[i0:max(i1, i0 + 1)].max())
+        j0 = max(i1, i0 + 1)
+        j1 = int(np.searchsorted(self.t, limit))
+        seg = self.db[j0:j1]
+        below = np.where(seg < peak - SUSTAIN_DROP_DB)[0]
+        return float(self.t[j0 + below[0]]) if len(below) else limit
+
+
+def _orchestrate(q, tm, part, an, sd, gate, sections, bg, music_end, report):
+    """Add orchestrated figures where the part's stem is silent while the band plays
+    (five_orch, ARRANGER_NOTES "Every role plays"); returns the merged, sorted events."""
+    from rb3f.chart import five_orch as OR
+
+    if not PARAMS["orchestrate"]:
+        return q
+    others = {}
+    for op in ("guitar", "bass", "keys"):
+        if op != part and (an.get(f"notes_{op}") or {}).get("notes"):
+            others[op] = AudioGate(_stem_file(sd, an[f"notes_{op}"], an, op))
+    m_start = max(MIN_GEM_SEC, float(bg.get("music_start", 0.0)))
+    orch = OR.orchestrate(q, tm, part, an, sd, gate, sections, m_start, min(music_end, 1e6), report, others)
+    if not orch:
+        return q
+    taken = {e.tick for e in q}
+    for e in orch:
+        if e.tick in taken:
+            continue
+        taken.add(e.tick)
+        if "held_ticks" not in e.extra:
+            e.extra = dict(e.extra, held_ticks=max(0, tm.sec_to_tick(e.t + e.held) - e.tick))
+        q.append(e)
+    q.sort(key=lambda e: e.tick)
+    return q
+
+
+def _stem_file(sd, nj: dict, an: dict, part: str):
+    f = nj.get("stem_file")
+    if not f:
+        st = an.get("stems") or {}
+        r = (st.get("routing") or {}).get(part, {}) or {}
+        f = ((st.get("stems") or {}).get(r.get("stem"), {}) or {}).get("file")
+    return (Path(sd) / f) if f else None
+
+
+def _gate(events, gate: AudioGate, report: dict, key: str = "silence") -> list:
+    if not (gate.ok or gate.mix_ok):
+        report.setdefault("fallbacks", []).append("no stem/mix audio: silence gate off")
+        return events
+    v = gate.verdicts(events)
+    rep = report.setdefault(key, {"stem": gate.stem, "ref_db": round(gate.ref, 1) if gate.ok else None,
+                                  "silent": 0, "quiet": 0, "fade": 0})
+    out = []
+    for e, why in zip(events, v):
+        if why is None:
+            out.append(e)
+        else:
+            rep[why] = rep.get(why, 0) + 1
+    return out
 
 
 # ----------------------------------------------------------------------------- sections
@@ -238,6 +386,21 @@ def _root_pc(label: str):
     return pc % 12
 
 
+def chord_root_pc(pcs: set, low_pc: int | None, label_pc: int | None) -> int | None:
+    """Root pitch class of a voicing from its own pitch classes: the candidate with a fifth
+    above scores 2, a third 1.5, being the lowest note 0.5, agreeing with chords.json 0.75
+    (the label alone is unreliable: arrangers found mislabelled choruses and pushes)."""
+    if not pcs:
+        return label_pc
+    best = None
+    for r in sorted(pcs):
+        s = 2.0 * ((r + 7) % 12 in pcs) + 1.5 * (((r + 4) % 12 in pcs) or ((r + 3) % 12 in pcs)) \
+            + 0.5 * (r == low_pc) + 0.75 * (r == label_pc)
+        if best is None or s > best[0]:
+            best = (s, r)
+    return best[1]
+
+
 def _classify(events, part, chords_json, tm, poly: bool):
     chord_at = []
     if chords_json:
@@ -246,7 +409,12 @@ def _classify(events, part, chords_json, tm, poly: bool):
     ct = [c[0] for c in chord_at]
     import bisect
 
-    prev_root = None
+    # chord anchors live in one fixed octave window per part (centred on the median lowest
+    # strong pitch of the polyphonic events), so the same chord always gets the same anchor
+    # whatever its inversion or octave (a drifting voice-leading octave put one chord on
+    # several lanes)
+    lows = [min(e.strong_pitches(PARAMS["chord_rel_vel"]) or [e.low]) for e in events if len(e.pitches) > 1]
+    win = int(round(float(np.median(lows)))) - 6 if lows else 48
     for e in events:
         strong = e.strong_pitches(PARAMS["chord_rel_vel"])
         low = min(strong) if strong else e.low
@@ -262,17 +430,9 @@ def _classify(events, part, chords_json, tm, poly: bool):
                 lab = chord_at[k][2]
         mp = low
         if is_chord:
-            pc = _root_pc(lab)
+            pc = chord_root_pc({p % 12 for p in strong}, low % 12, _root_pc(lab))
             if pc is not None:
-                # chord root with voice-leading octave choice (nearest to the previous root)
-                if prev_root is None:
-                    r = low - ((low - pc) % 12)
-                else:
-                    r = prev_root + ((pc - prev_root) % 12)
-                    if r - prev_root > 6:
-                        r -= 12
-                prev_root = r
-                mp = r
+                mp = win + ((pc - win) % 12)
         # does the low note carry the attack (boom-chick)?
         if strong:
             vlow = max((v for p, v in e.pitches if p == min(strong)), default=0)
@@ -315,6 +475,7 @@ def _thin(events, part, tm, sections: Sections, report):
             continue
         kept.append(e)
     lo, mid, hi = _nps_norm(part)
+    cap = _song_nps_p90(part) * PARAMS["density_cap_factor"]
     by_sec = defaultdict(list)
     for i, e in enumerate(kept):
         by_sec[sections.index(e.tick)].append(i)
@@ -328,7 +489,13 @@ def _thin(events, part, tm, sections: Sections, report):
         t_b = tm.tick_to_sec(kept[idx[-1]].tick)
         act = max(min(dur, t_b - t_a + 1.0), 1.0)
         f = SECTION_FACTOR.get(s["label"], 1.0) * (0.9 + 0.2 * max(0.0, min(1.0, s["energy"])))
-        target = min(hi, mid * f) * PARAMS["density_scale"]
+        target = min(hi, mid * f)
+        # a part that really plays busily keeps its well-evidenced attacks (a piano riff that
+        # plays throughout, a shuffle bass): the target rises to the density of events with a
+        # stem onset and a clear strength, up to the corpus song p90 (x density_cap_factor)
+        evid = sum(1 for i in idx if kept[i].onset >= PARAMS["evidence_onset"]
+                   and kept[i].strength >= PARAMS["evidence_strength"] and kept[i].kind != "restrike")
+        target = max(target, min(cap, PARAMS["evidence_keep"] * evid / act)) * PARAMS["density_scale"]
         supply = len(idx) / act
         if supply > target:
             n_keep = int(round(target * act))
@@ -338,7 +505,8 @@ def _thin(events, part, tm, sections: Sections, report):
             for i in sc[n_keep:]:
                 drop.add(i)
         dens.append({"label": s["label"], "t0_sec": round(tm.tick_to_sec(s["t0"]), 2),
-                     "supply_nps": round(supply, 2), "target_nps": round(target, 2)})
+                     "supply_nps": round(supply, 2), "evidenced_nps": round(evid / act, 2),
+                     "target_nps": round(target, 2)})
     report["thinning"] = {"chatter_dropped": chatter, "density_dropped": len(drop), "sections": dens}
     return [e for i, e in enumerate(kept) if i not in drop]
 
@@ -356,10 +524,35 @@ def _avoid_hopo_runs(gems):
     return out
 
 
-def _sustains(gems, events, tm, part):
-    """dur from held time: >= PARAMS sustain_beats, 1/16 of air before the next gem, share
-    capped at the corpus p75 (longest kept)."""
+def _min_sustain(tm, tick) -> int:
+    """Shortest sustain worth charting: max(1/8, 0.625 beat) - the corpus p10 of Harmonix
+    guitar/bass sustain lengths (shorter tails are stumps)."""
+    return max(2 * SIXTEENTH, int(0.625 * tm.beat_len_at(tick)))
+
+
+def _sustain_caps(gems, events, tm, end_tick=None) -> list[int]:
+    """Longest sustain each gem may carry: its measured hold (`held_ticks`, already limited by
+    the stem envelope), 1/16 of air before the next gem, never past the music end; rounded down
+    to 1/16, 0 when the remainder is stumpy (< max(1/8, 1/2 beat))."""
     n = len(gems)
+    caps = []
+    for i, (g, e) in enumerate(zip(gems, events)):
+        held = int(e.extra.get("held_ticks", 0))
+        nxt = gems[i + 1][0] if i + 1 < n else g[0] + held + SIXTEENTH
+        d = min(held, nxt - SIXTEENTH - g[0])
+        if end_tick is not None:
+            d = min(d, end_tick - g[0])
+        d = (max(0, d) // SIXTEENTH) * SIXTEENTH
+        caps.append(int(d) if d >= _min_sustain(tm, g[0]) else 0)
+    return caps
+
+
+def _sustains(gems, events, tm, part, caps=None):
+    """dur from held time: >= PARAMS sustain_beats, at most the gem's cap (`_sustain_caps`),
+    share capped at the corpus p75 (longest kept)."""
+    n = len(gems)
+    if caps is None:
+        caps = _sustain_caps(gems, events, tm)
     cand = []
     for i, (g, e) in enumerate(zip(gems, events)):
         bl = tm.beat_len_at(g[0])
@@ -367,13 +560,9 @@ def _sustains(gems, events, tm, part):
         thr = PARAMS["sustain_beats"] * bl
         if tm.bpm_at(g[0]) <= 100:
             thr = min(thr, 0.5 * bl + 1)
-        if held < thr:
+        if held < thr or not caps[i]:
             continue
-        nxt = gems[i + 1][0] if i + 1 < n else g[0] + held + SIXTEENTH
-        d = min(held, nxt - SIXTEENTH - g[0])
-        d = (d // SIXTEENTH) * SIXTEENTH
-        if d >= max(2 * SIXTEENTH, int(0.5 * bl)):
-            cand.append((held, i, d))
+        cand.append((held, i, caps[i]))
     cap = int(math.ceil(_sustain_cap(part) * n))
     keep = sorted(cand, reverse=True)[:cap]
     out = [list(g) for g in gems]
@@ -488,31 +677,51 @@ def build_expert(slug: str, part: str, tempo_map) -> dict:
     if an.get("chords") is None:
         report["fallbacks"].append("no chords.json")
     empty = {"X": [], "solos": [], "trills": [], "tremolos": [], "report": report}
-    if not nj or not nj.get("notes"):
-        report["fallbacks"].append(f"no notes_{part}.json notes: empty part")
-        return empty
+    no_notes = not nj or not nj.get("notes")
+    if no_notes:
+        report["fallbacks"].append(f"no notes_{part}.json notes: part orchestrated from other sources "
+                                   f"where the band plays (see orchestration)")
+        nj = {"notes": [], "onsets": [], **({k: v for k, v in (nj or {}).items() if k == "stem_file"})}
     t_min = max(MIN_GEM_SEC, float(bg.get("music_start", 0.0)) - 0.2)
-    t_max = float(bg.get("music_end", 1e9)) + 0.5
+    # nothing is charted after the music ends (beatgrid music_end = last audible music); fades
+    # and silent tails before it are handled by the audio gate
+    music_end = float(bg.get("music_end", 1e9))
+    t_max = music_end
     stale = _stale_analysis(slug, part)
     if stale:
         report["fallbacks"].append(stale)
     from rb3f.chart.five_onsets import repair
-    nj = repair(nj, song_dir(slug), report)
+    sd = song_dir(slug)
+    if not no_notes:
+        nj = repair(nj, sd, report)
     an["notes"] = an[f"notes_{part}"] = nj
-    if part == "keys":
+    if no_notes:
+        ev = []
+    elif part == "keys":
         ev = _keys_voice_events(an, part, tm, t_min, t_max, sections, report)
     else:
         ev = raw_events(nj, part, t_min, t_max)
     report["raw_events"] = len(ev)
     ev = [e for e in ev if tm.tick_to_sec(int(tm.sec_to_tick_float(e.t))) >= MIN_GEM_SEC]
-    q = quantise(ev, tm, an.get("sections", {}).get("sections") if an.get("sections") else None)
+    gate = AudioGate(_stem_file(sd, nj, an, part), sd / "audio" / "mix.wav")
+    ev = _gate(ev, gate, report)
+    q = quantise(ev, tm, an.get("sections", {}).get("sections") if an.get("sections") else None, report=report)
     q = [e for e in q if tm.tick_to_sec(e.tick) >= 2.5]
     report["quantised_events"] = len(q)
     report["triplet_bars"] = len({tm.bar_of(e.tick) for e in q if e.grid == "t"})
-    poly = (nj.get("polyphony_hint") == "poly")
+    poly = (nj.get("polyphony_hint") == "poly") or (no_notes and part != "bass")
+    music_end_tick = tm.sec_to_tick(music_end) if music_end < 1e8 else None
     for e in q:
-        e.extra = dict(e.extra, held_ticks=max(0, tm.sec_to_tick(e.t + e.held) - e.tick))
+        # held = transcribed duration, cut where the stem envelope has decayed SUSTAIN_DROP_DB
+        # below the attack (a decaying note or a reverb tail before a rest is not "held")
+        held = e.held
+        if gate.ok and held > 0:
+            held = min(held, gate.hold_end(e.t, e.t + held) - e.t)
+        e.extra = dict(e.extra, held_ticks=max(0, tm.sec_to_tick(e.t + held) - e.tick))
     q = _thin(q, part, tm, sections, report)
+    q = _orchestrate(q, tm, part, an, sd, gate, sections, bg, music_end, report)
+    if not q:
+        return empty
     _classify(q, part, an.get("chords"), tm, poly)
     # motifs
     sec_of_bar = {tm.bar_of(e.tick): sections.at(e.tick).get("group") for e in q}
@@ -527,6 +736,16 @@ def build_expert(slug: str, part: str, tempo_map) -> dict:
     motifs = MO.find_motifs(q, tm, mp, sec_of_bar, PARAMS["motif_threshold"], forced=forced,
                             forced_threshold=PARAMS["section_threshold"])
     q = MO.stamp_events(q, motifs, tm, mp, set_mp)
+    # slots filled from another instance must not land where this part's stem is silent
+    if gate.ok:
+        filled = [e for e in q if e.kind == "motif" and not e.extra.get("orch")]
+        if filled:
+            rel = gate.stem_rel([tm.tick_to_sec(e.tick) for e in filled])
+            thr = gate.TR.silence_threshold(gate.ref) - gate.ref
+            bad = {id(e) for e, r in zip(filled, rel) if r < thr}
+            if bad:
+                q = [e for e in q if id(e) not in bad]
+                report["silence"]["motif_fill_silent"] = len(bad)
     bars_with = len({tm.bar_of(e.tick) for e in q})
     report["motifs"] = MO.motif_stats(motifs, bars_with)
     # lanes
@@ -544,19 +763,31 @@ def build_expert(slug: str, part: str, tempo_map) -> dict:
             w = 5
         return {"width": w, "label": s["label"]}
 
-    lanes = L.assign(q, tm, part, section_info, register_of)
+    def group_of(tick):
+        s = sections.at(tick)
+        return s.get("group") if s.get("group") is not None else s["label"]
+
+    lanes = L.assign_stable(q, tm, part, section_info, register_of, group_of, report)
+    report["pitch_lane_stability"] = L.pitch_lane_stability(q, lanes)
     lanes = L.add_accents(q, lanes, part, tm, sections.starts(), PARAMS["accent_share"])
     if part != "bass":
         lanes = L.strum_patterns(q, lanes, tm)
-    lanes = L.break_long_runs(q, lanes, PARAMS["max_run"] if part != "bass" else 8)
+    lanes = L.break_long_runs(q, lanes, PARAMS["max_run"] if part != "bass" else 8,
+                              PARAMS["pedal_max"][part], tm, 3 if part == "bass" else 2)
     gems = [[e.tick, 0, l, ""] for e, l in zip(q, lanes)]
-    gems = MO.stamp_lanes(gems, q, motifs, tm)
-    gems = _sustains(gems, q, tm, part)
-    gems = MO.stamp_lanes(gems, q, motifs, tm, copy_dur=True)
+    # transposed motif instances keep their own lanes: the pitch map already gives them the
+    # right shape, and moving the canonical shape would put one pitch on two lanes
+    gems = MO.stamp_lanes(gems, q, motifs, tm, transposed=False)
+    caps = _sustain_caps(gems, q, tm, music_end_tick)
+    gems = _sustains(gems, q, tm, part, caps)
+    gems = MO.stamp_lanes(gems, q, motifs, tm, copy_dur=True, transposed=False, dur_caps=caps)
     gems = _finalise(gems, tm)
     gems = _avoid_hopo_runs(gems)
     trills, trems = _trills_tremolos(gems, tm)
     solos = _solos(gems, part, sections, tm)
+    from rb3f.chart.five_orch import segments
+
+    report["sources"] = segments(gems, q, tm, f"stem:{routing.get('stem') or nj.get('stem') or part}")
     report.update(_report(gems, q, tm, sections, part))
     viol = check_rules(gems, "X", part)
     report["violations"] = viol[:20]

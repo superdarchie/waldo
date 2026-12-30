@@ -36,16 +36,36 @@ def _diff_ticks(part) -> dict[str, list[int]]:
     return {d: sorted(g.tick for g in part.diffs.get(d, [])) for d in DIFFS}
 
 
-def bars_with_gems(part, tm: TempoMap) -> dict[int, int]:
-    """bar -> minimum gem count over the four difficulties (0 if any difficulty is empty there)."""
+MIN_X_GEMS = 4                 # never a phrase on a bar with fewer Expert gems (a drums phrase
+                               # over a drum rest held one Easy gem)
+RICH_GEMS = {"H": 3, "M": 3, "E": 2}   # preferred: playable on every difficulty (five_qa.od_thin)
+
+
+def bar_counts(part, tm: TempoMap) -> dict[str, dict[int, int]]:
     per: dict[str, dict[int, int]] = {}
     for d in DIFFS:
         c: dict[int, int] = defaultdict(int)
         for g in part.diffs.get(d, []):
             c[tm.bar_of(g.tick)] += 1
         per[d] = c
-    bars = set(per["X"])
-    return {b: min(per[d].get(b, 0) for d in DIFFS) for b in bars}
+    return per
+
+
+def bars_with_gems(part, tm: TempoMap) -> dict[int, int]:
+    """bar -> minimum gem count over the four difficulties (0 if any difficulty is empty there,
+    or when Expert has fewer than MIN_X_GEMS gems there: such a bar never gets a phrase)."""
+    per = bar_counts(part, tm)
+    return {b: (min(per[d].get(b, 0) for d in DIFFS) if per["X"][b] >= MIN_X_GEMS else 0) for b in per["X"]}
+
+
+def bar_tiers(part, tm: TempoMap, orchestrated=None) -> dict[int, int]:
+    """bar -> preference tier for a phrase (0 best): +2 when the part's gems there exist only as
+    orchestrated filler (chart_report sources), +1 when a lower difficulty would hold fewer
+    than RICH_GEMS. `_pick` takes the lowest tier within its search radius."""
+    per = bar_counts(part, tm)
+    orch = set(orchestrated or ())
+    return {b: (2 if b in orch else 0) + (0 if all(per[d].get(b, 0) >= n for d, n in RICH_GEMS.items()) else 1)
+            for b in per["X"]}
 
 
 def _span_of_bar(tm: TempoMap, bar: int) -> Span:
@@ -65,25 +85,29 @@ def _even_targets(first: int, last: int, n: int) -> list[float]:
     return [first + (k + 0.5) * span / n for k in range(n)]
 
 
-def _pick(cands: dict[int, int], target: float, taken: set[int], radius: float, min_gap: int) -> int | None:
+def _pick(cands: dict[int, int], target: float, taken: set[int], radius: float, min_gap: int,
+          tiers: dict[int, int] | None = None) -> int | None:
     best, bscore = None, None
     for b, n in cands.items():
         if n <= 0 or abs(b - target) > radius:
             continue
         if any(abs(b - t) < min_gap for t in taken):
             continue
-        score = (abs(b - target) / max(1.0, radius)) - 0.05 * min(n, 6)
+        score = (abs(b - target) / max(1.0, radius)) - 0.05 * min(n, 6) + 10.0 * (tiers or {}).get(b, 0)
         if bscore is None or score < bscore:
             best, bscore = b, score
     return best
 
 
 # ============================================================================ instruments
-def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid=None) -> dict:
+def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid=None, orchestrated=None) -> dict:
     """(Re)place overdrive on the given instrument parts (default: all present).
 
     `keep`: parts whose existing phrases must stay (used by `--only`: new phrases of the
-    rebuilt part reuse their unison spans where possible).
+    rebuilt part reuse their unison spans where possible). `orchestrated`: {part: bars} whose
+    gems are orchestrated filler, not the part's own stem; within a phrase's search window a
+    stem-based bar always wins over them, and a bar holding RICH_GEMS (H 3 / M 3 / E 2) wins
+    over one that does not. A bar with fewer than MIN_X_GEMS Expert gems never gets a phrase.
     """
     present = [p for p in INSTRUMENTS if isinstance(chart.parts.get(p), (FivePart, DrumPart))
                and chart.parts[p].diffs.get("X")]
@@ -92,6 +116,7 @@ def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid
     if not todo:
         return report
     cand = {p: bars_with_gems(chart.parts[p], tm) for p in present}
+    tiers = {p: bar_tiers(chart.parts[p], tm, (orchestrated or {}).get(p)) for p in present}
     last_bar = {p: max(cand[p]) for p in present}
     first_bar = {p: min(cand[p]) for p in present}
     song_last = max(last_bar.values())
@@ -110,36 +135,53 @@ def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid
             if n > 0 and b <= song_last - NO_UNISON_LAST_BARS and b not in fill_bars:
                 uni_ok[b] = n
     chosen: dict[str, set[int]] = {p: set() for p in todo}
+    exact: dict[str, dict[int, Span]] = {p: {} for p in todo}     # unison bar -> the kept span
     unison: set[int] = set()
     kept_spans = {p: list(chart.parts[p].overdrive) for p in keep if p in chart.parts}
     avoid: set[int] = set()
     if kept_spans:
-        # join the kept parts' unisons (bars that >= 2 kept parts share); keep clear of their
-        # single-instrument phrases (no partial unisons)
-        cnt: dict[int, int] = defaultdict(int)
+        # join the kept parts' unisons (identical spans that >= 2 kept parts share) with the
+        # very same span; keep clear of every bar their single-instrument phrases cover (an
+        # overlapping but different span would be a broken unison)
+        cnt: dict[tuple, int] = defaultdict(int)
         for q, spans in kept_spans.items():
-            for b in {tm.bar_of(s.tick) for s in spans}:
-                cnt[b] += 1
-        shared = {b for b, n in cnt.items() if n >= 2}
-        avoid = {b for b, n in cnt.items() if n == 1}
+            for key in {(s.tick, s.dur) for s in spans}:
+                cnt[key] += 1
+
+        def covered(t, d):
+            return set(range(tm.bar_of(t), tm.bar_of(max(t, t + d - 1)) + 1))
+
+        shared = [Span(t, d) for (t, d), n in sorted(cnt.items()) if n >= 2]
+        for (t, d), n in cnt.items():
+            if n == 1:
+                avoid |= covered(t, d)
         for p in todo:
-            for b in shared:
-                if cand[p].get(b, 0) > 0 and b <= last_bar[p] - NO_OD_LAST_BARS:
+            ticks = _diff_ticks(chart.parts[p])
+            for s in shared:
+                b = tm.bar_of(s.tick)
+                every = all(bisect.bisect_left(ticks[d], s.tick) < bisect.bisect_left(ticks[d], s.tick + s.dur)
+                            for d in DIFFS)
+                nx = bisect.bisect_left(ticks["X"], s.tick + s.dur) - bisect.bisect_left(ticks["X"], s.tick)
+                if every and nx >= MIN_X_GEMS and b <= last_bar[p] - NO_OD_LAST_BARS and tiers[p].get(b, 0) < 2:
                     chosen[p].add(b)
+                    exact[p][b] = s
                     unison.add(b)
+                elif any(cand[p].get(x, 0) > 0 for x in covered(s.tick, s.dur)):
+                    avoid |= covered(s.tick, s.dur)     # cannot join: stay clear of it
     elif uni_ok and len([p for p in todo if p in core]) >= 2:
         n_uni = max(1, int(round(UNISON_SHARE * min(want[p] for p in todo if p in core))))
         lo = min(first_bar[p] for p in core)
         hi = min(last_bar[p] for p in core) - NO_UNISON_LAST_BARS
         if hi > lo:
             rad = (hi - lo + 1) / n_uni / 2 + 1
+            utier = {b: max(tiers[p].get(b, 0) for p in core) for b in uni_ok}
             for tgt in _even_targets(lo, hi, n_uni):
-                b = _pick(uni_ok, tgt, unison, rad, 6)
+                b = _pick(uni_ok, tgt, unison, rad, 6, utier)
                 if b is not None:
                     unison.add(b)
         for p in todo:
             for b in unison:
-                if p in core or cand[p].get(b, 0) > 0:
+                if p in core or (cand[p].get(b, 0) > 0 and tiers[p].get(b, 0) < 2):   # keys: not on filler
                     chosen[p].add(b)
     singles: set[int] = set()
     for p in todo:
@@ -160,13 +202,13 @@ def place_overdrive(chart: Chart, tm: TempoMap, parts=None, keep=(), fills_avoid
                     break
                 if any(abs(b - tgt) <= rad * 0.75 for b in chosen[p]):
                     continue
-                b = _pick({k: v for k, v in okc.items() if k not in singles}, tgt, chosen[p], rad, 4)
+                b = _pick({k: v for k, v in okc.items() if k not in singles}, tgt, chosen[p], rad, 4, tiers[p])
                 if b is None:
-                    b = _pick(okc, tgt, chosen[p], rad, 4)
+                    b = _pick(okc, tgt, chosen[p], rad, 4, tiers[p])
                 if b is not None:
                     chosen[p].add(b)
         singles |= {b for b in chosen[p] if b not in unison}
-        spans = [_span_of_bar(tm, b) for b in sorted(chosen[p])]
+        spans = [exact[p].get(b) or _span_of_bar(tm, b) for b in sorted(chosen[p])]
         chart.parts[p].overdrive = spans
         report["parts"][p] = {"phrases": len(spans), "target": n,
                               "unison": sorted(b for b in chosen[p] if b in unison)}
@@ -187,9 +229,13 @@ def place_fills(chart: Chart, tm: TempoMap, musical_fills=None, sections=None, r
     # Magma: "No gems after drum fill ... for <diff> difficulty" -> the fill-end gem must exist
     # on every difficulty (the reducers keep it when told: reduce_all(keep_ticks=...))
     diff_sets = [{g.tick for g in d.diffs.get(k, [])} for k in (DIFFS if require_all_diffs else ('X',))]
+    diff_last = [max(s) if s else -1 for s in diff_sets]
     per_bar = defaultdict(int)
     for t in xt:
         per_bar[tm.bar_of(t)] += 1
+    # never a lane in the part's last two bars that hold gems (the ending: the compiler needs a
+    # gem after the lane on every difficulty, and an activation there has nothing left to play)
+    tail_bars = set(sorted(per_bar)[-2:])
     od_bars = set()
     for o in d.overdrive:
         for b in range(tm.bar_of(o.tick), tm.bar_of(max(o.tick, o.tick + o.dur - 1)) + 1):
@@ -213,6 +259,10 @@ def place_fills(chart: Chart, tm: TempoMap, musical_fills=None, sections=None, r
         end = tm.bar_start_tick(bar + 1)
         if not all(end in dset for dset in diff_sets):
             return False                        # activation note on the bar line, every difficulty
+        if not all(lt > end + 10 for lt in diff_last):
+            return False                        # Magma: a gem strictly after the lane's end gem
+        if any(b in tail_bars for b in range(first, bar + 1)):
+            return False
         start = tm.bar_start_tick(first) if L >= 1 else end - (tm.bar_end_tick(bar) - tm.bar_start_tick(bar)) // 2
         if start < first_od_end:
             return False
@@ -314,14 +364,16 @@ def fill_end_ticks(chart: Chart) -> list[int]:
 
 
 def drop_unsupported_fills(chart: Chart) -> list[int]:
-    """Remove fills whose end tick lacks a gem on some difficulty (e.g. after a hand edit)."""
+    """Remove fills whose end tick lacks a gem on some difficulty, or with no gem strictly after
+    that end gem on some difficulty (Magma: "No gems after drum fill"; e.g. after a hand edit)."""
     d = chart.parts.get("drums")
     if not isinstance(d, DrumPart):
         return []
     sets = [{g.tick for g in d.diffs.get(k, [])} for k in DIFFS]
+    lasts = [max(s_) if s_ else -1 for s_ in sets]
     keep, dropped = [], []
     for f in d.fills:
         e = f.tick + f.dur
-        (keep if all(e in s_ for s_ in sets) else dropped).append(f)
+        (keep if all(e in s_ for s_ in sets) and all(lt > e + 10 for lt in lasts) else dropped).append(f)
     d.fills = keep
     return [f.tick for f in dropped]

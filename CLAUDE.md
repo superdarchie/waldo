@@ -26,20 +26,30 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
 1. Find the audio: `python -m rb3f sheets queue` / `rb3f.sheets.find_audio(title, artist)` searches
    `input/` and the folders in `config.music_library`. If nothing matches, say so and stop — the
    user supplies the file.
-2. `rb3f new <file> --title .. --artist ..` then `rb3f run <slug> --through chart`
-   (separate -> beats -> analyze -> vocals -> chart). Check `analysis/beatgrid.json` confidence
-   and `analysis/stems.json` routing before trusting anything downstream.
+2. `rb3f new <file> --title .. --artist .. [--vocal-gender male|female]` (ask the user for the
+   lead singer if unsure: the pitch guess has built male leads as female), then
+   `rb3f run <slug> --through chart` (separate -> beats -> analyze -> vocals -> sections -> chart;
+   `sections` re-runs section detection with the lyrics). Check `analysis/beatgrid.json`
+   confidence, `analysis/stems.json` routing and `analysis/sections.json` confidence before
+   trusting anything downstream. `run` skips `beats` and `chart` on a hand-arranged song
+   (`chart/notes_*.md`, `chart/review.md`) unless `--force-arranged`.
 3. Arrange: spawn one charter agent per instrument (guitar, bass, drums, keys) with
-   `docs/CHARTER_GUIDE.md` as its brief, working through `rb3f tab show/apply`; then a reviewer
-   agent that reads `rb3f validate` + `rb3f stats` output and the charter notes and sends back
-   specific bars to fix. Vocals get a lighter review (phrase breaks, talkies, harmonies).
+   `docs/CHARTER_GUIDE.md` and `docs/ARRANGER_NOTES.md` as its brief, working through
+   `rb3f tab show/apply` (gems), `rb3f marks show/apply` (overdrive, solos, lanes) and
+   `rb3f chart <slug> --only-reduce|--only-overdrive <part>`; then a reviewer agent that reads
+   `rb3f validate` + `rb3f stats` output and the charter notes, lines unisons up with
+   `rb3f marks unison`, and sends back specific bars to fix. Every role plays: no part may be
+   bored, so where a stem is silent while the band plays, the part gets a deliberate figure from
+   the song (ARRANGER_NOTES). Vocals get a lighter review (phrase breaks, talkies, harmonies).
 4. `rb3f validate <slug>` must pass with zero errors; then `rb3f build <slug>`.
 5. `rb3f deploy <slug>` only when the user has asked for the song to be installed (the console
    must be on the XMB), then `rb3f sheets sync-library`.
 
 ## Where things are
 
-`rb3f/` package (audio/, vocals/, chart/, build.py, ps3.py, sheets.py, tab.py, midi_io.py, ...),
+`rb3f/` package (audio/, vocals/, chart/, build.py, ps3.py, sheets.py, tab.py, marks.py,
+provenance.py, midi_io.py, ...), `scripts/` (batch_songs.py, make_arranger_copies.py,
+merge_arranged.py, PS3 tools),
 `docs/` (design, charter guide, corpus findings, build/audio notes, Sheets setup),
 `research/` (authoring rules, model survey, Onyx and Deluxe notes),
 `corpus/` (reference charts from the user's console — private, git-ignored),

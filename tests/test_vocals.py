@@ -372,3 +372,291 @@ def test_harmony_slots_put_the_other_voice_line_first():
     assert [n[0] for n in h2] == [1000, 1300, 2000]       # parallel note fills HARM2 where free
     assert [n[0] for n in h3] == [1000] and h3[0][3].endswith("$")
     assert st["harmony_line_notes"] == 2 and st["parallel_dropped"] == 0
+
+
+# ----------------------------------------------------------------------------- coverage / routes (round 3)
+def _track(n=800, ref=-20.0):
+    """Synthetic 10 ms track: silent everywhere (f0 0, -90 dB) until frames are set."""
+    return {"f0": np.zeros(n), "midi": np.full(n, np.nan), "db": np.full(n, -90.0), "ref_db": ref}
+
+
+def _sing(trk, i0, i1, midi, db=-22.0):
+    trk["f0"][i0:i1] = 440.0 * 2 ** ((midi - 69) / 12)
+    trk["midi"][i0:i1] = float(midi)
+    trk["db"][i0:i1] = db
+    from rb3f.vocals.pitch import smooth_midi
+
+    trk["midi_s"] = smooth_midi(trk["midi"], 5)
+
+
+def test_transliteration_keeps_other_alphabets_readable():
+    assert L.to_latin1("\u0437\u0438\u043c\u0430") == "zima"               # Cyrillic placeholder word
+    assert L.ctc_text("\u03bb\u03b1\u03bb\u03b1") == "LALA"                 # Greek
+    assert L.ctc_text("ma\u00dfe") == "MASSE" and L.ctc_text("\u0142a") == "LA"
+    assert L.clean_word("\u6f22\u5b57") == ""                               # no Latin form: dropped (pitch-only covers it)
+    assert L.to_latin1("\u02bbala") == "'ala"
+
+
+def test_non_english_syllables_use_vowel_groups():
+    assert [p for p, _ in S.word_pieces("tamaiti", "mi")] == ["ta", "mai", "ti"]
+    assert len(S.word_pieces("lanare", "it")) == 3                         # no English silent-e rule
+    assert len(S.word_pieces("lanare")) == 2                               # English rule unchanged
+    assert S.syllable_count("l\u00e9l\u00e9", "fr") == 2                    # accented vowels count
+
+
+def test_coverage_uncovered_and_notes_over_silence():
+    from rb3f.vocals import coverage as C
+
+    trk = _track()
+    _sing(trk, 100, 300, 60)                                               # 1.0-3.0 s held note
+    ph = [{"t0": 1.0, "t1": 1.9, "words": [{"syllables": [{"t0": 1.0, "t1": 1.9, "notes": []}]}]},
+          {"t0": 4.0, "t1": 5.5, "words": [{"syllables": [{"t0": 4.0, "t1": 5.5, "notes": []}]}]}]
+    cov = C.analyse(trk, ph)
+    assert cov["confident_sung_s"] == pytest.approx(2.0, abs=0.05)
+    assert cov["uncovered_sung_s"] == pytest.approx(0.95, abs=0.06)       # 2.05-3.0 s (0.15 s tolerance)
+    assert cov["notes_over_silence_s"] == pytest.approx(1.5, abs=0.02)    # the 4.0-5.5 s note sings over nothing
+    # the same figures from the stored runs (what rb3f validate uses for the chart)
+    f = C.chart_coverage(cov, [(p["t0"], p["t1"]) for p in ph], [(1.0, 1.9), (4.0, 5.5)])
+    assert f["uncovered_sung_s"] == pytest.approx(cov["uncovered_sung_s"], abs=0.02)
+    assert f["notes_over_silence_s"] == pytest.approx(1.5, abs=0.02)
+
+
+def test_pitch_only_route_fills_uncovered_singing_with_placeholders():
+    from rb3f.vocals import coverage as C, pitchonly as PO
+
+    trk = _track()
+    _sing(trk, 100, 160, 60)
+    _sing(trk, 160, 170, 60, db=-40.0)                                    # energy dip: a re-articulation
+    _sing(trk, 170, 240, 64)
+    _sing(trk, 500, 560, 62)                                               # covered by a real word below
+    conf = C.confident_mask(trk)
+    word = {"text": "la", "t0": 5.0, "t1": 5.6, "route": "asr"}
+    new, st = PO.fill([word], trk, conf)
+    assert st["passages"] == 1 and len(new) == 2
+    assert all(w["text"] == PO.PLACEHOLDER and w["route"] == "pitch" and w["placeholder"] for w in new)
+    assert new[0]["t0"] == pytest.approx(1.0, abs=0.02) and new[1]["t1"] == pytest.approx(2.4, abs=0.02)
+    # nothing over silence or over covered singing
+    assert all(not (w["t0"] < 5.6 and w["t1"] > 5.0) for w in new)
+
+
+def test_placeholder_phrases_are_never_talkies():
+    from rb3f.vocals import notes as N
+
+    trk = _track()
+    _sing(trk, 100, 300, 60)
+    trk["midi_s"] = trk["midi"].copy()
+    w = {"text": "ah", "t0": 1.0, "t1": 3.0, "placeholder": True, "route": "pitch",
+         "syllables": [{"text": "ah", "join": "", "t0": 1.0, "t1": 3.0}]}
+    ph = [{"t0": 1.0, "t1": 3.0, "words": [w]}]
+    N.decide_spoken(ph, trk)
+    assert ph[0]["spoken"] is False and w["unpitched"] is False
+
+
+def test_trim_cuts_leading_and_inner_silence():
+    from rb3f.vocals import notes as N
+
+    trk = _track()
+    _sing(trk, 130, 200, 60)                       # 1.3-2.0 s voiced; 1.0-1.3 silence before it
+    _sing(trk, 260, 280, 60)                       # short voiced blip after a 0.6 s silence
+    syl = {"text": "la", "join": "", "t0": 1.0, "t1": 2.8, "pitch": 60.0,
+           "notes": [{"t0": 1.0, "t1": 2.8, "pitch": 60.0}]}
+    phr = [{"t0": 1.0, "t1": 2.8, "spoken": False, "words": [{"text": "la", "t0": 1.0, "t1": 2.8, "syllables": [syl]}]}]
+    st = N.trim_to_voicing(phr, trk)
+    assert syl["t0"] == pytest.approx(1.3, abs=0.011)
+    assert syl["t1"] == pytest.approx(2.0, abs=0.025)
+    assert syl["notes"][0]["t0"] == syl["t0"] and syl["notes"][-1]["t1"] == syl["t1"]
+    assert st["silence_cut_s"] > 0.9
+
+
+def test_language_search_words_only_fill_gaps_of_the_first_pass():
+    from rb3f.vocals import words as W
+
+    seg = lambda t0, t1, ws, **k: {"t0": t0, "t1": t1, "avg_logprob": -0.3, "no_speech_prob": 0.1,
+                                   "compression_ratio": 1.2, "words": ws, **k}
+    asr = {"segments": [seg(1.0, 2.0, [{"w": " la", "t0": 1.0, "t1": 1.5, "p": 0.9}])],
+           "retry": {"segments": [seg(0.5, 4.0, [{"w": " lo", "t0": 1.1, "t1": 1.6, "p": 0.9},      # overlaps pass 1
+                                                  {"w": " li", "t0": 3.0, "t1": 3.4, "p": 0.8}], lang="mi")]}}
+    ws = W.words_from_asr(asr, "en")
+    assert [w["text"] for w in ws] == ["la", "li"]
+    assert [w["route"] for w in ws] == ["asr", "asr_lang"] and ws[1]["lang"] == "mi"
+
+
+def test_worker_language_search_prefers_song_language_on_near_ties():
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+
+    import rb3f.vocals as V
+
+    spec = importlib.util.spec_from_file_location("asr_worker", Path(V.__file__).with_name("asr_worker.py"))
+    AW = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(AW)
+
+    def seg(n, p, lp):
+        return NS(start=0.0, end=1.0, avg_logprob=lp, no_speech_prob=0.1, compression_ratio=1.2, temperature=0.0,
+                  words=[NS(word=" la", start=0.1 * i, end=0.1 * i + 0.1, probability=p) for i in range(n)])
+
+    class Fake:
+        def __init__(self, out):
+            self.out = out
+
+        def detect_language(self, a):
+            return "en", 0.7, [("en", 0.7), ("mi", 0.05), ("ja", 0.04), ("cy", 0.03)]
+
+        def transcribe(self, a, **o):
+            return [self.out[o["language"]]], NS(language=o["language"])
+
+    audio = np.zeros(16000 * 3, np.float32)
+    srch = {"exclude": "en", "prefer": "en", "prefer_ratio": 0.9, "min_words": 3}
+    near = Fake({"en": seg(10, 0.9, -0.4), "mi": seg(10, 0.9, -0.35), "cy": seg(2, 0.9, -0.3)})
+    segs, info = AW.language_search(near, audio, [[0.0, 3.0]], {}, srch)
+    assert info[0]["chosen"] == "en" and "ja" not in [t["lang"] for t in info[0]["tried"]]   # Latin only
+    clear = Fake({"en": seg(0, 0.9, -1.0), "mi": seg(10, 0.9, -0.35), "cy": seg(4, 0.5, -0.9)})
+    segs, info = AW.language_search(clear, audio, [[0.0, 3.0]], {}, srch)
+    assert info[0]["chosen"] == "mi" and all(s["pass"] == 2 and s["lang"] == "mi" for s in segs)
+
+
+def test_validator_warns_on_uncovered_singing_and_silent_notes():
+    from types import SimpleNamespace as NS
+
+    from rb3f.vocals import coverage as C
+
+    cov = {"confident_runs": [[10.0, 20.0]], "silent_runs": [[30.0, 32.0]]}
+    tm = TM120
+    tk = tm.sec_to_tick
+    chart = NS(parts={"vocals": NS(phrases=[NS(tick=tk(10.0), dur=tk(12.0) - tk(10.0)), NS(tick=tk(29.5), dur=tk(33.0) - tk(29.5))],
+                                   notes=[NS(tick=tk(10.0), dur=tk(11.5) - tk(10.0)), NS(tick=tk(29.6), dur=tk(32.5) - tk(29.6))])})
+    got = []
+    I = NS(warn=lambda rule, msg, *a, **k: got.append(rule))
+    f = C.check_chart(chart, tm, I, cov)
+    assert f["uncovered_sung_s"] == pytest.approx(7.85, abs=0.05)
+    assert f["notes_over_silence_s"] == pytest.approx(2.0, abs=0.02)
+    assert "vocal_uncovered" in got and "vocal_over_silence" in got
+
+
+def test_foreign_language_retry_only_for_songs_mostly_without_words():
+    from rb3f.vocals import pipeline as P
+
+    conf = np.zeros(1000, bool)
+    conf[100:900] = True                                    # 8 s of confident singing
+    seg = lambda t0, t1, clip, lang: {"t0": t0, "t1": t1, "avg_logprob": -0.3, "no_speech_prob": 0.1,
+                                      "compression_ratio": 1.2, "clip": clip, "lang": lang,
+                                      "words": [{"w": " lu", "t0": t0, "t1": t1, "p": 0.9}]}
+    info = {"detected": "en", "detected_p": 0.6, "chosen": "mi", "english_share": 0.1}
+    retry = {"clips": [[6.0, 9.0]], "clip_info": [info], "segments": [seg(6.5, 7.0, 0, "mi")]}
+    mostly_sung = {"segments": [seg(1.0, 8.0, None, "en")], "retry": retry}    # first pass covers most
+    acc = P._accepted_retry(mostly_sung, conf, "en")
+    assert acc["segments"] == [] and acc["decisions"][0].startswith("rejected")
+    wordless = {"segments": [seg(1.0, 2.0, None, "en")], "retry": retry}        # first pass covers little
+    acc = P._accepted_retry(wordless, conf, "en")
+    assert len(acc["segments"]) == 1 and acc["decisions"] == ["other_language"]
+    retry_en = {**retry, "clip_info": [{**info, "english_share": 0.95}]}          # English text in disguise
+    acc = P._accepted_retry({"segments": [seg(1.0, 6.0, None, "en")], "retry": retry_en}, conf, "en")
+    assert acc["decisions"] == ["song_language"] and acc["segments"][0]["lang"] == "en"
+
+
+def test_lyrics_txt_counts_words_without_latin_form(tmp_path):
+    f = tmp_path / "lyrics.txt"
+    f.write_text("la lu\n\u6f22\u5b57 li\n", encoding="utf-8")
+    ln = L.read_lyrics_txt(f)
+    assert [x["words"] for x in ln] == [["la", "lu"], ["li"]] and [x["dropped_tokens"] for x in ln] == [0, 1]
+
+
+# ----------------------------------------------------------------------------- duets (round 4)
+def _duet_tracks(n=2400):
+    """A sings 1-3, 5-7, 9-11 ... s at MIDI 50 (lead stem); B answers 3.2-4.8, 7.2-8.8 ... at 62."""
+    a, b = _track(n), _track(n)
+    for k in range(0, 22, 4):
+        _sing(a, k * 100 + 100, k * 100 + 300, 50)
+        _sing(b, k * 100 + 320, k * 100 + 480, 62)
+    return a, b
+
+
+def test_duet_detection_from_alternating_stems_and_override():
+    from rb3f.vocals import duet as D
+
+    a, b = _duet_tracks()
+    st = D.stats(a, b)
+    assert st["turns"] >= 10 and st["b_passages"] == 6 and st["median_pitch_b"] - st["median_pitch_a"] == pytest.approx(12, abs=0.5)
+    big = {**st, "a_solo_s": 30.0, "b_solo_s": 30.0, "turns": 20, "b_passages": 20}
+    assert D.detect(big)[0] is True
+    assert D.detect({**big, "median_pitch_b": big["median_pitch_a"] + 1})[0] is False     # same register: not a duet
+    assert D.detect({**big, "turns": 3})[0] is False                                     # no trading of lines
+    assert D.detect(st, override=True)[0] is True and D.detect(big, override=False)[0] is False
+
+
+def test_backing_oohs_under_the_lead_are_not_a_second_singer():
+    from rb3f.vocals import duet as D
+
+    a, b = _track(2400), _track(2400)
+    _sing(a, 100, 2200, 55)
+    for k in range(0, 20, 2):
+        _sing(b, k * 100 + 150, k * 100 + 250, 62, db=-30.0)       # quiet pad under the lead
+    st = D.stats(a, b)
+    assert st["b_solo_s"] == 0.0 and D.detect(st)[0] is False
+
+
+def _dw(text, t0, t1, singer, pitch=60.0):
+    return {"text": text, "t0": t0, "t1": t1, "singer": singer,
+            "syllables": [{"text": text, "join": "", "t0": t0, "t1": t1, "pitch": pitch}]}
+
+
+def test_solo_line_alternates_and_moves_simultaneous_words_to_the_other_line():
+    from rb3f.vocals import duet as D
+
+    a = D.segments([_dw("la", 1.0, 1.5, "A"), _dw("lo", 1.6, 2.4, "A"), _dw("li", 4.0, 4.5, "A")], "A")
+    assert len(a) == 2                                            # a 1.6 s rest ends A's turn
+    b = D.segments([_dw("na", 2.0, 2.3, "B"), _dw("ne", 2.5, 3.0, "B"), _dw("nu", 3.1, 3.6, "B")], "B")
+    solo, other = D.solo_line(a, b)
+    assert [w["text"] for w in solo] == ["la", "lo", "ne", "nu", "li"]
+    assert [[w["text"] for w in q["words"]] for q in other] == [["na"]] and other[0]["singer"] == "B"
+    assert all(x["t1"] <= y["t0"] for x, y in zip(solo, solo[1:]))
+
+
+def test_doubling_is_not_a_second_part():
+    from rb3f.vocals import duet as D
+
+    solo = [_dw("la", 1.0, 2.0, "A", 50.0)]
+    assert D.doubling(_dw("lu", 1.0, 2.0, "B", 50.4), solo)            # unison: bleed of the solo voice
+    assert D.doubling(_dw("la", 1.0, 2.0, "B", 62.0), solo)            # same word an octave up
+    assert not D.doubling(_dw("lu", 1.0, 2.0, "B", 62.0), solo)        # own words: a real second line
+    assert not D.doubling(_dw("lu", 1.0, 2.0, "B", 55.0), solo)
+
+
+def test_phrases_never_span_a_change_of_singer():
+    words = [_dw("la", 1.0 + 0.4 * i, 1.3 + 0.4 * i, "A" if i < 4 else "B") for i in range(8)]
+    groups = PH.group(words, np.arange(0, 20, 0.5))
+    assert all(len({words[i]["singer"] for i in g}) == 1 for g in groups)
+
+
+def test_duet_octave_plan_keeps_each_singer_in_her_own_register():
+    def ph(t0, p, singer):
+        ws = [_word("la", [_syl("la", t0 + 0.5 * k, t0 + 0.5 * k + 0.4, p)]) for k in range(4)]
+        d = _phrase(ws)
+        if singer:
+            d["singer"] = singer
+        return d
+    plain = _vj([ph(1.0, 50, None), ph(4.0, 62, None), ph(7.0, 50, None), ph(10.0, 62, None), ph(13.0, 50, None)])
+    duet = _vj([ph(1.0, 50, "A"), ph(4.0, 62, "B"), ph(7.0, 50, "A"), ph(10.0, 62, "B"), ph(13.0, 50, "A")])
+    assert TC.octave_plan(TC.lead_events(plain), 5)                          # one voice: the jumps get folded
+    assert TC.octave_plan(TC.lead_events(duet), 5) == {}                     # duet: both registers kept
+
+
+def test_extend_phrases_covers_second_line_without_touching_neighbours():
+    phr = [[0, 960], [2400, 960]]
+    notes = [[900, 300, 60, "la", ""], [2100, 200, 60, "lo", ""], [6000, 100, 60, "li", ""]]
+    n = TC.extend_phrases(phr, notes)
+    assert n == 2
+    assert phr[0][0] + phr[0][1] >= 1200 and phr[0][0] + phr[0][1] <= 1300   # grown just past the note
+    assert phr[1][0] <= 2100 and phr[1][0] >= phr[0][0] + phr[0][1] + TC.GAP
+    assert phr[1][0] + phr[1][1] < 6000                                      # too far: left out (dropped later)
+
+
+def test_duet_coverage_report_counts_both_singers():
+    from rb3f.vocals import duet as D
+
+    a, b = _duet_tracks()
+    m = D.masks(a, b)
+    rep = D.coverage_report(m, [(1.0, 3.0)], [(1.0, 3.0)], [])
+    assert rep["a_solo_charted_s"] == pytest.approx(2.0, abs=0.2) and rep["b_solo_charted_s"] < 0.3
+    assert rep["b_solo_s"] == pytest.approx(8.2, abs=0.6)               # minus the 0.25 s hand-over pads

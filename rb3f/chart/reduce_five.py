@@ -70,7 +70,10 @@ PARAMS = {
     "use_lane_models": {"H": False, "M": True, "E": True},   # H: Expert lanes (holdout: 0.882 vs 0.860 with the model)
     "dir_penalty": 0.35,
     "same_penalty": 0.5,
+    "region_lanes": {"M": True, "E": True},     # monotone region maps (_region_lanes) on M/E
+    "accent_swap": {"M": True, "E": True},      # keep a bar's accents (_keep_accents)
 }
+REGION_PARAMS = {"flat": 1.5, "dir": 3.0, "hyst": 1.0, "chord": 1.0}
 
 
 def _model():
@@ -219,6 +222,8 @@ def _select(parent, tm, part, diff, xgems, oracle=None) -> list[int]:
                     keep[drop] = False
                     changed = True
                     break
+    if PARAMS["accent_swap"].get(diff):
+        _keep_accents(parent, keep, p, tm, by_bar, min_t, min_ms)
     # never leave a stretch of parent music empty: every parent bar with gems keeps at least
     # one gem unless a neighbouring child bar already has gems (per empty_bars)
     eb = PARAMS["empty_bars"][diff]
@@ -236,6 +241,37 @@ def _select(parent, tm, part, diff, xgems, oracle=None) -> list[int]:
     if not keep.any():
         keep[int(np.argmax(p))] = True
     return [i for i in range(n) if keep[i]]
+
+
+def _keep_accents(parent, keep, p, tm, by_bar, min_t, min_ms) -> None:
+    """A bar whose accents (chords among single notes, or notes held a beat or more among short
+    ones) all fall out while lighter gems of the same bar survive swaps its weakest survivor for
+    its most probable accent (the off-beat stab of a chug is the hook, not the light strum on
+    the beat), when the spacing rules allow it. In place on `keep`."""
+    n = len(parent)
+    for b, idx in by_bar.items():
+        sizes = {len(canon(parent[i][2])) for i in idx}
+        held = {i for i in idx if int(parent[i][1]) >= tm.beat_len_at(int(parent[i][0]))}
+        acc = [i for i in idx if (len(sizes) > 1 and len(canon(parent[i][2])) > 1) or
+               (held and len(held) < len(idx) and i in held)]
+        if not acc or any(keep[i] for i in acc):
+            continue
+        light = [i for i in idx if keep[i] and i not in acc]
+        if not light:
+            continue
+        def close(i, j):
+            ti, tj = int(parent[i][0]), int(parent[j][0])
+            return abs(tj - ti) < min_t or 1000 * abs(tm.tick_to_sec(tj) - tm.tick_to_sec(ti)) < min_ms
+
+        for a in sorted(acc, key=lambda i: (-p[i], i)):
+            clash = [j for j in range(n) if j != a and keep[j] and close(a, j)]
+            if any(j in acc or j not in idx for j in clash):
+                continue                      # only light gems of this bar may give way
+            drop = clash or [min(light, key=lambda i: (p[i], i))]
+            for j in drop:
+                keep[j] = False
+            keep[a] = True
+            break
 
 
 def _fix_chord(lanes: str, diff: str, prev_lanes: str | None = None) -> str:
@@ -337,6 +373,132 @@ def _assign_lanes(child, x_lanes, part, diff) -> list[str]:
     return out
 
 
+def _regions(child, tm, gap_beats: float = 2.0, max_bars: int = 4) -> list[list[int]]:
+    """Runs of child gems split at rests >= gap_beats and every max_bars bars."""
+    out, cur, b0 = [], [], None
+    for i, g in enumerate(child):
+        t = int(g[0])
+        if cur:
+            prev = int(child[cur[-1]][0])
+            if t - prev >= gap_beats * tm.beat_len_at(prev) or tm.bar_of(t) - b0 >= max_bars:
+                out.append(cur)
+                cur = []
+        if not cur:
+            b0 = tm.bar_of(t)
+        cur.append(i)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _region_lanes(child, x_lanes, part, diff, tm) -> list[str]:
+    """Medium / Easy lanes from one monotone Expert-lane -> child-lane map per region (a phrase
+    of up to 4 bars): the same Expert lane (= the same pitch, the Expert map is stable) gets the
+    same lane, a higher Expert lane never a lower one, the same chord the same voicing. Among all
+    monotone maps into the difficulty's window the one with the best fitted-model score wins
+    (sum of log P(shift) of the lane-shift model per gem), minus REGION_PARAMS["flat"] per move
+    that the map flattens and ["dir"] when the step into the region breaks the direction; the
+    previous region's map is kept when it scores within ["hyst"] of the best (no needless
+    window moves)."""
+    import itertools
+    import math
+
+    n = len(child)
+    if n == 0:
+        return []
+    top = 4 if part == "keys" else PARAMS["top_lane"][diff]
+    use = PARAMS["use_lane_models"][diff]
+    F = lane_features(child, x_lanes, part)
+    shifts = _ranked("shift", diff, F) if use else None
+    probs = [dict(s) for s in shifts] if shifts is not None else None
+    RP = REGION_PARAMS
+    xr = [LIDX[l[0]] for l in x_lanes]
+    xt = [LIDX[l[-1]] for l in x_lanes]
+    out = [""] * n
+    prev_map = None
+    prev = None                          # (expert root, child root) of the previous gem
+    for reg in _regions(child, tm):
+        U = sorted({LIDX[c] for i in reg for c in x_lanes[i]})
+
+        def score(f):
+            sc = 0.0
+            for k, i in enumerate(reg):
+                s = f[xr[i]] - xr[i]
+                p = probs[i].get(s, 0.0) if probs is not None else (1.0 if s == min(0, top - xt[i]) else 0.3)
+                sc += math.log(max(p, 1e-3))
+                if diff != "E" and xt[i] != xr[i] and f[xt[i]] == f[xr[i]]:
+                    sc -= RP["chord"]           # an Expert chord would collapse to one note
+                if k:
+                    j = reg[k - 1]
+                    if xr[i] != xr[j] and f[xr[i]] == f[xr[j]]:
+                        sc -= RP["flat"]
+            if prev is not None:
+                dx = xr[reg[0]] - prev[0]
+                dc = f[xr[reg[0]]] - prev[1]
+                if dx and (dc == 0 or (dc > 0) != (dx > 0)):
+                    sc -= RP["dir"]
+                elif not dx and dc:
+                    sc -= RP["flat"]
+            return sc + 0.01 * len(set(f.values()))
+
+        best, best_f = None, None
+        for vals in itertools.combinations_with_replacement(range(top + 1), len(U)):
+            f = dict(zip(U, vals))
+            sc = score(f)
+            if best is None or sc > best + 1e-9:
+                best, best_f = sc, f
+        if prev_map is not None and all(u in prev_map for u in U):
+            f0 = {u: prev_map[u] for u in U}
+            if score(f0) >= best - RP["hyst"]:
+                best_f = f0
+        f = best_f
+        for i in reg:
+            r = f[xr[i]]
+            if diff == "E" or len(x_lanes[i]) == 1:
+                out[i] = LANES[r]
+            else:
+                t = f[xt[i]]
+                out[i] = LANES[r] + LANES[t] if t > r else LANES[r]
+            prev = (xr[i], r)
+        prev_map = {**(prev_map or {}), **f}
+    return out
+
+
+CHILD_RUN_MAX = {"H": 99, "M": 12, "E": 10}
+
+
+def _break_child_runs(lanes, x_lanes, diff, top) -> list[str]:
+    """Runs of identical child gems longer than CHILD_RUN_MAX[diff] that the reduction created
+    (the Expert gems under them differ) get their Expert motion back: a gem whose Expert root is
+    above the run's most common Expert root moves one lane up, below one lane down (when the
+    lane exists in the window). Runs that are identical on Expert stay."""
+    from collections import Counter
+
+    out = list(lanes)
+    n = len(out)
+    lim = CHILD_RUN_MAX.get(diff, 99)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and out[j + 1] == out[i]:
+            j += 1
+        if j - i + 1 > lim:
+            run = list(range(i, j + 1))
+            xr = [LIDX[x_lanes[k][0]] for k in run]
+            if len(set(xr)) > 1:
+                main = Counter(xr).most_common(1)[0][0]
+                for k, r in zip(run, xr):
+                    if r == main:
+                        continue
+                    d = 1 if r > main else -1
+                    li = [LIDX[c] for c in out[k]]
+                    nl = [x + d for x in li]
+                    if min(nl) >= 0 and max(nl) <= top:
+                        out[k] = lanes_from(nl)
+        i = j + 1
+    return out
+
+
 def _stamp_lanes(child, lanes, x_lanes, tm) -> list[str]:
     """Bars whose selected gems and Expert lanes are identical get identical lanes (the first
     instance's choice), so a repeated riff reduces the same way every time."""
@@ -398,37 +560,48 @@ def _flags(child, diff, part="guitar") -> list[list]:
     return out
 
 
-def _cover_colours(child, x_lanes_used: set, diff, part, parent_map) -> list[list]:
-    """Every colour used on Expert appears at least once (when legal). Orange on Medium goes
-    on the gem whose parent lane is highest and that is a local peak, latest in the song."""
-    have = set("".join(g[2] for g in child))
-    missing = [c for c in LANES if c in x_lanes_used and c not in have]
-    if not missing:
-        return child
+def _cover_colours(child, x_lanes_used: set, diff, part, parent_map, tm=None) -> list[list]:
+    """Every colour used on Expert appears at least once (authoring reference §2.4), when this
+    can be done without breaking the contour: the colour goes on a single note that is a local
+    extreme in its direction (both neighbours stay on its side) and whose Expert lane reaches
+    the colour (`parent_map`: tick -> Expert lanes); the best candidate is the one whose Expert
+    lane is furthest out, then the longest held, then the latest. All colours missing at once
+    are placed from the nearest to the furthest, so a lane two away can follow a lane one away."""
     child = [list(g) for g in child]
-    for c in missing:
-        ci = LIDX[c]
-        best = None
-        for i, g in enumerate(child):
-            if len(g[2]) != 1:
-                continue
-            cur = LIDX[g[2]]
-            if abs(cur - ci) != 1:
-                continue
-            pl = parent_map.get(int(g[0]), g[2])
-            if LIDX[pl[-1]] < ci if ci > cur else LIDX[pl[0]] > ci:
-                continue
-            # local extreme in the direction of the colour
-            nb = [child[j][2] for j in (i - 1, i + 1) if 0 <= j < len(child)]
-            if ci > cur and any(LIDX[x[-1]] >= cur for x in nb):
-                continue
-            if ci < cur and any(LIDX[x[0]] <= cur for x in nb):
-                continue
-            score = (g[1], i)
-            if best is None or score > best[0]:
-                best = (score, i)
-        if best is not None:
-            child[best[1]][2] = c
+    for _round in range(2):
+        have = set("".join(g[2] for g in child))
+        missing = [c for c in LANES if c in x_lanes_used and c not in have]
+        if not missing:
+            break
+        for c in missing:
+            ci = LIDX[c]
+            best = None
+            for i, g in enumerate(child):
+                if len(g[2]) != 1:
+                    continue
+                cur = LIDX[g[2]]
+                if cur == ci:
+                    continue
+                up = ci > cur
+                xl = parent_map.get(int(g[0]), g[2])
+                xe = LIDX[xl[-1]] if up else LIDX[xl[0]]
+                if (up and xe < ci) or (not up and xe > ci):
+                    continue
+                nb = [child[j][2] for j in (i - 1, i + 1) if 0 <= j < len(child)]
+                if up and any(LIDX[x[-1]] >= cur for x in nb):
+                    continue
+                if not up and any(LIDX[x[0]] <= cur for x in nb):
+                    continue
+                score = (abs(xe - cur), -abs(ci - cur), g[1], i)
+                if best is None or score > best[0]:
+                    best = (score, i)
+            if best is not None:
+                i0 = best[1]
+                old_l, xl0 = child[i0][2], parent_map.get(int(child[i0][0]))
+                reg = next((r for r in _regions(child, tm) if i0 in r), [i0]) if tm is not None else [i0]
+                for i in reg:          # the same Expert lane keeps one lane inside the region
+                    if child[i][2] == old_l and parent_map.get(int(child[i][0])) == xl0:
+                        child[i][2] = c
     return child
 
 
@@ -440,16 +613,78 @@ def reduce_step(parent, tm, part: str, diff: str, xgems=None, oracle=None) -> li
     child = [list(parent[i]) for i in idx]
     xmap = {int(g[0]): g[2] for g in xgems}
     xl = [xmap.get(int(g[0]), g[2]) for g in child]
-    lanes = _assign_lanes(child, xl, part, diff)
+    if PARAMS["region_lanes"].get(diff):
+        lanes = _region_lanes(child, xl, part, diff, tm)
+    else:
+        lanes = _assign_lanes(child, xl, part, diff)
+    lanes = _break_child_runs(lanes, xl, diff, 4 if (part == "keys" or diff == "H") else PARAMS["top_lane"][diff])
     lanes = _stamp_lanes(child, lanes, xl, tm)
     lanes = [_fix_chord(l, diff) for l in lanes]
     for g, l in zip(child, lanes):
         g[2] = l
     child = _sustains(child, diff, tm)
     used = set("".join(g[2] for g in xgems))
-    child = _cover_colours(child, used, diff, part, {int(g[0]): g[2] for g in parent})
+    child = _cover_colours(child, used, diff, part, xmap, tm)
     child = _flags(child, diff, part)
     return as_lists(child)
+
+
+PHRASE_MIN_GEMS = {"H": 3, "M": 3, "E": 2}      # Harmonix: 98 / 90 / 95 % of phrases have at least this
+
+
+def fill_phrases(diffs: dict, spans, tm, part: str, min_gems: dict | None = None) -> dict:
+    """Make every span (overdrive phrase) playable on every lower difficulty: a span with fewer
+    than `min_gems[d]` gems (and none held a beat or more) gets gems of the difficulty above put
+    back, strongest metric position first, within the difficulty's spacing rules. A re-added
+    gem takes the lanes of the nearest child gem that has the same Expert lanes (so one pitch
+    keeps one lane), else the parent's lanes clamped into the window and made legal.
+    `diffs` = {"X", "H", "M", "E": gem lists}; returns new {"H", "M", "E"}. For the chart
+    pipeline to call after overdrive placement (spans = [(tick, dur)])."""
+    min_gems = min_gems or PHRASE_MIN_GEMS
+    X = as_lists(diffs["X"])
+    xmap = {int(g[0]): canon(g[2]) for g in X}
+    out = {}
+    parent = X
+    W = {"downbeat": 4, "beat": 3, "8th": 2, "16th": 1, "triplet": 1}
+    for d in "HME":
+        child = as_lists(diffs[d])
+        top = 4 if (part == "keys" or d == "H") else PARAMS["top_lane"][d]
+        for t0, dur in sorted((int(s[0]), int(s[1])) for s in spans):
+            t1 = t0 + max(1, dur)
+            inside = [g for g in child if t0 <= g[0] < t1]
+            if len(inside) >= min_gems[d] or any(g[1] >= tm.beat_len_at(g[0]) for g in inside):
+                continue
+            have = {g[0] for g in child}
+            cand = [g for g in parent if t0 <= g[0] < t1 and g[0] not in have]
+            cand.sort(key=lambda g: (-W.get(tm.metric_level(g[0]), 0), g[0]))
+            for g in cand:
+                if len([x for x in child if t0 <= x[0] < t1]) >= min_gems[d]:
+                    break
+                ts = sorted(x[0] for x in child)
+                k = int(np.searchsorted(ts, g[0]))
+                ok = True
+                for j in (k - 1, k):
+                    if 0 <= j < len(ts):
+                        dt = abs(ts[j] - g[0])
+                        ms = 1000 * abs(tm.tick_to_sec(ts[j]) - tm.tick_to_sec(g[0]))
+                        if dt < max(PARAMS["min_ioi_ticks"][d], 120) or ms < PARAMS["min_ioi_ms"][d]:
+                            ok = False
+                if not ok:
+                    continue
+                xl = xmap.get(g[0], g[2])
+                same = [x for x in child if xmap.get(x[0]) == xl]
+                if same:
+                    lanes = min(same, key=lambda x: abs(x[0] - g[0]))[2]
+                else:
+                    lanes = lanes_from([min(top, LIDX[c]) for c in canon(g[2])])
+                if d == "E":
+                    lanes = lanes[0]
+                child.append([g[0], 0, _fix_chord(lanes, d), "s" if d in "ME" and part != "keys" else ""])
+                child.sort(key=lambda x: x[0])
+        child = _sustains(as_lists(child), d, tm)
+        out[d] = as_lists(child)
+        parent = out[d]
+    return out
 
 
 def reduce_all(expert_gems: list, tempo_map, part: str, sections=None, _oracle=None) -> dict:

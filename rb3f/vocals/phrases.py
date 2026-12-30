@@ -54,8 +54,39 @@ def word_features(words: list[dict], mfcc: np.ndarray | None, midi: np.ndarray) 
     return out
 
 
+# Cost model (round 5; tuned on the 115 Harmonix charts' own word timing, see VOCALS_NOTES §12):
+# breaks follow rests first - a rest is worth REST_W cost units at REST_FULL s and more up to
+# REST_CAP - a break on a rest shorter than CUT_GAP cuts a sung line (CUT_COST), and the bar grid
+# is only a gentle prior on the phrase *period* (start to next start).
+PARAMS = {
+    "REST_W": 5.0, "REST_FULL": 0.8, "REST_MIN": 0.1, "REST_W2": 1.0, "REST_CAP": 1.6,
+    "CUT_GAP": 0.1, "CUT_COST": 3.0,
+    "LEN_W": 0.5, "SIGMA": 1.25,
+    "LINE_REWARD": 8.0, "STANZA_REWARD": 3.0, "INLINE_COST": 6.0, "INLINE_FREE_GAP": 1.5,
+    "SEG_REWARD": 1.0, "SENT_REWARD": 1.0, "QE_REWARD": 1.0,
+    "TINY_COST": 2.0, "TINY_SYL": 2,
+    "PHRASE_COST": 2.0,
+}
+
+
+def rest_reward(g: float, P: dict = PARAMS) -> float:
+    """Reward for a phrase break on a sung rest of g seconds (negative below CUT_GAP)."""
+    if g < P["CUT_GAP"]:
+        return -P["CUT_COST"]
+    r = P["REST_W"] * min(1.0, max(0.0, (g - P["REST_MIN"]) / (P["REST_FULL"] - P["REST_MIN"])))
+    r += P["REST_W2"] * min(1.0, max(0.0, (g - P["REST_FULL"]) / (P["REST_CAP"] - P["REST_FULL"])))
+    return r
+
+
+def _syl_count(w: dict) -> int:
+    return len(w["syllables"]) if w.get("syllables") else 1
+
+
 def group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
-          beats_per_bar: int = 4) -> list[list[int]]:
+          beats_per_bar: int = 4, params: dict | None = None, bias: dict | None = None) -> list[list[int]]:
+    """Breath-length phrases over the words (never mid-word). `bias` maps a word index i to an
+    extra reward for a break after word i (repetition consistency pass)."""
+    P = {**PARAMS, **(params or {})}
     n = len(words)
     if n == 0:
         return []
@@ -65,39 +96,59 @@ def group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
     starts = np.array([bp(w["t0"]) for w in words])
     ends = np.array([bp(w["t1"]) for w in words])
     gaps = np.array([words[i + 1]["t0"] - words[i]["t1"] for i in range(n - 1)] + [10.0])
+    syl = np.cumsum([0] + [_syl_count(w) for w in words])
+    has_lines = any(w.get("line") is not None for w in words)
 
     def break_reward(i):           # break after word i
+        if i + 1 >= n:
+            return 0.0
         g = gaps[i]
-        r = min(g, 1.2) / GAP_UNIT
-        if words[i + 1 if i + 1 < n else i].get("line") is not None and i + 1 < n:
-            if words[i + 1]["line"] != words[i]["line"]:
-                r += 4.0 + (3.0 if words[i + 1].get("stanza") else 0.0)
-            else:
-                r -= 3.0
-        if feats is not None and i + 1 < n and feats[i] is not None and feats[i + 1] is not None and g > 0.12:
+        r = rest_reward(g, P)
+        a, b = words[i], words[i + 1]
+        if has_lines and a.get("line") is not None and b.get("line") is not None:
+            if b["line"] != a["line"]:
+                r += P["LINE_REWARD"] + (P["STANZA_REWARD"] if b.get("stanza") else 0.0) + max(0.0, -r)
+            elif g < P["INLINE_FREE_GAP"]:
+                r -= P["INLINE_COST"]        # a supplied line is split only at a long pause
+        else:
+            if a.get("seg") is not None and b.get("seg") is not None and a["seg"] != b["seg"] and g > 0.05:
+                r += P["SEG_REWARD"]         # the recogniser started a new segment here
+            if b.get("sent_start") and g > 0.05:
+                r += P["SENT_REWARD"]
+        if feats is not None and feats[i] is not None and feats[i + 1] is not None and g > 0.12:
             d = float(np.linalg.norm(feats[i] - feats[i + 1]))
             if d > SINGER_D:
                 r += min(2.5, (d - SINGER_D) * 3)
-        if words[i].get("text", "").endswith(("?", "!")):
-            r += 1.0
+        if a.get("text", "").endswith(("?", "!")):
+            r += P["QE_REWARD"]
+        if (a.get("route") == "pitch") != (b.get("route") == "pitch"):
+            r += 3.0                # placeholder vocables and real words: separate phrases where possible
+        if bias:
+            r += bias.get(i, 0.0)
         return r
 
     rew = np.array([break_reward(i) for i in range(n)])
+    # duets: a phrase belongs to one singer (words carry "singer" only in duet songs)
+    sbreak = [words[i].get("singer") != words[i + 1].get("singer") for i in range(n - 1)] + [False]
 
     def len_cost(i, j):
-        """Phrase words[i:j]. Charted phrases are metrically regular: the *period* (first word
-        to the next phrase's first word) is mostly one or two bars - measured on Harmonix charts
-        (phrase p50 7.8 beats). Sung length is used for the last phrase before a long rest."""
+        """Phrase words[i:j]: a gentle prior on the period (first word to the next phrase's first
+        word; Harmonix p50 7.8 beats, mostly one or two bars), sung length for the last phrase
+        before a long rest."""
         sung = ends[j - 1] - starts[i]
         if j < n and gaps[j - 1] < HARD_GAP:
-            P = starts[j] - starts[i]
+            Pd = starts[j] - starts[i]
         else:
-            P = sung + 0.5
-        c = min(w + ((P - T) / SIGMA) ** 2 for T, w in PERIODS)
+            Pd = sung + 0.5
+        c = P["LEN_W"] * min(w + ((Pd - T) / P["SIGMA"]) ** 2 for T, w in PERIODS)
         if sung > MAX_BEATS:
             c += (sung - MAX_BEATS) * 1.5
         if sung < MIN_BEATS:
             c += (MIN_BEATS - sung) * 2.0
+        if syl[j] - syl[i] <= P["TINY_SYL"]:
+            before = gaps[i - 1] if i > 0 else 10.0
+            if not (before >= 1.0 and gaps[j - 1] >= 1.0):
+                c += P["TINY_COST"]          # one- or two-syllable phrase between other singing
         return c, sung
 
     INF = 1e18
@@ -106,7 +157,7 @@ def group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
     best[0] = 0.0
     for j in range(1, n + 1):                 # phrase = words[i:j]
         for i in range(j - 1, -1, -1):
-            if i < j - 1 and gaps[i] > HARD_GAP:          # a phrase cannot contain a hard gap
+            if i < j - 1 and (gaps[i] > HARD_GAP or sbreak[i]):   # no hard gap / singer change inside
                 break
             sec = words[j - 1]["t1"] - words[i]["t0"]
             c, sung = len_cost(i, j)
@@ -114,7 +165,7 @@ def group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
                 break
             if sec > MAX_SEC:
                 c += (sec - MAX_SEC) * 2.0
-            c += PHRASE_COST
+            c += P["PHRASE_COST"]
             c -= rew[j - 1]
             if best[i] + c < best[j]:
                 best[j] = best[i] + c
@@ -183,3 +234,83 @@ def singer_hints(phrases: list[dict], feats_by_phrase: list[np.ndarray | None],
     for ph in phrases:
         ph.pop("_voice", None)
     return {"k": best_k, "silhouette": round(best_s, 3)}
+
+
+# ----------------------------------------------------------------------------- repeated lines
+REPEAT_MIN = 6           # words in a repeated melodic-rhythmic run
+REPEAT_BIAS = 3.0        # reward / penalty that pulls every occurrence to the same boundaries
+
+
+def _word_pitch(w: dict) -> float | None:
+    if w.get("syllables"):
+        ps = [s.get("pitch") for s in w["syllables"] if s.get("pitch") is not None]
+        return float(ps[0]) if ps else None
+    return w.get("pitch")
+
+
+def repeats(words: list[dict], beat_times: np.ndarray, L: int = REPEAT_MIN) -> list[tuple[int, int, int]]:
+    """Repeated runs (i, j, k): words[i:i+k] and words[j:j+k] have the same pitch intervals (+-1 st)
+    and the same rhythm (inter-onset beats within 0.3 beat / 15 %), k >= L, non-overlapping."""
+    n = len(words)
+    if n < 2 * L:
+        return []
+    bp = beat_pos_fn(beat_times)
+    on = np.array([bp(w["t0"]) for w in words])
+    ioi = np.diff(on)
+    pit = [_word_pitch(w) for w in words]
+    iv = [None if (a is None or b is None) else b - a for a, b in zip(pit, pit[1:])]
+
+    def same(a, b):                      # step a vs step b (word a -> a+1, b -> b+1)
+        x, y = iv[a], iv[b]
+        if x is None or y is None:
+            ok_p = x is None and y is None
+        else:
+            ok_p = abs(x - y) <= 1.0
+        return ok_p and abs(ioi[a] - ioi[b]) <= max(0.3, 0.15 * max(ioi[a], ioi[b]))
+
+    out = []
+    used = set()
+    for i in range(n - L):
+        for j in range(i + L, n - L + 1):
+            if (i, j) in used:
+                continue
+            k = 0
+            while j + k < n - 1 and i + k < j - 1 and same(i + k, j + k):
+                k += 1
+            k += 1                           # k steps match -> k + 1 words
+            if k >= L and sum(1 for q in range(i, i + k - 1) if iv[q] not in (None, 0.0)) >= 2:
+                out.append((i, j, k))
+                for q in range(k):
+                    used.add((i + q, j + q))
+    return out
+
+
+def consistent_group(words: list[dict], beat_times: np.ndarray, feats: list | None = None,
+                     beats_per_bar: int = 4, params: dict | None = None) -> tuple[list[list[int]], dict]:
+    """group() twice: the second pass rewards, in every occurrence of a repeated line, the boundary
+    offsets that most occurrences (weighted by the rest found there) chose in the first pass, and
+    penalises the others - so a repeated line is segmented the same way each time it returns."""
+    g1 = group(words, beat_times, feats, beats_per_bar, params)
+    reps = repeats(words, beat_times)
+    if not reps:
+        return g1, {"repeats": 0, "biased_breaks": 0}
+    starts = {g[0] for g in g1 if g[0] > 0}
+    gaps = [words[i + 1]["t0"] - words[i]["t1"] for i in range(len(words) - 1)] + [10.0]
+    vote: dict = {}
+    for i, j, k in reps:
+        for o in range(1, k):
+            a, b = (i + o) in starts, (j + o) in starts
+            if a == b:
+                continue
+            # support for a break before offset o: the chosen side's rest vs the other side's
+            ga, gb = gaps[i + o - 1], gaps[j + o - 1]
+            s = (1.0 if a else -1.0) * (1 + ga) + (1.0 if b else -1.0) * (1 + gb)
+            for idx in (i + o - 1, j + o - 1):
+                vote[idx] = vote.get(idx, 0.0) + s
+        for o in range(1, k):                # agreeing boundaries are reinforced a little
+            if (i + o) in starts and (j + o) in starts:
+                for idx in (i + o - 1, j + o - 1):
+                    vote[idx] = vote.get(idx, 0.0) + 0.5
+    bias = {idx: REPEAT_BIAS * float(np.sign(v)) for idx, v in vote.items() if abs(v) > 1e-9}
+    g2 = group(words, beat_times, feats, beats_per_bar, params, bias=bias)
+    return g2, {"repeats": len(reps), "biased_breaks": len(bias)}
