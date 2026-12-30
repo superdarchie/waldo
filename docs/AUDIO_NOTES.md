@@ -68,8 +68,10 @@ Gotchas:
   - felt-pulse choice (halve above 180 BPM, double below 70 BPM; the alternatives are recorded under
     `tempo.alternatives`);
   - **metrical-level repair**: a span whose local beat rate is 4x/3x/2x/(3/2)/(2/3)/(1/2)/(1/3) of
-    the song pulse is re-gridded from the nearest stable stretch. Slower-than-pulse spans lock onto
-    the tracker's own beats, faster ones are extrapolated and snapped to onsets;
+    the song pulse is re-gridded from the nearest stable stretch. Half/third-rate spans subdivide
+    the tracker's own beats, 3/2 ones lock onto them, faster ones are extrapolated and snapped to
+    onsets; then junction beats are de-duplicated, gaps re-filled and half-beat phase slips
+    repaired (§7b);
   - **bars**: a Viterbi over bar positions, using as evidence the downbeat logit, chord-change
     novelty and the low-band onset. Regular meter is free, an irregular bar (2/4 to 5/4 only) costs
     a large penalty. Inside re-gridded spans the phase is frozen. Weak stretches are reported as
@@ -223,6 +225,57 @@ keys from `other` (orchestra; piano 8 %). Guitar was routed to the guitar stem e
   Spots I would check by ear: bar 60 (2/4 at 120.3 s) and bars 59-75 (118.2-152.2 s; re-gridded 122.3-152.2 s = bars 61-75).
 - Time base is **unchanged** vs the first production run: head trim 0.41 s, pad 3.710 s,
   source_offset 3.30 s, duration 212.44 s.
+
+## 7b. Odd-bar artefacts: what they were and what the builder does now (2026-12-30)
+
+Twelve production grids were checked with evidence that does not depend on the grid's bar labels:
+drum hits (`drums.json`), chord labels (`chords.json`), onsets of the raw stems at grid beats vs
+at their midpoints, inter-beat intervals and the raw beat_this output. Mechanisms found:
+
+| mechanism | songs | fix in `beats.py` |
+|---|---|---|
+| beat_this downbeat flips to the half bar in quiet verses and back (two 2/4 bars that cancel); chords keep the prevailing 2-bar cycle, drums are 2-beat symmetric | smells_like_teen_spirit (bars 54/61, 105/116) | `verify_irregular_bars` + `repetition_votes`: odd bars must be backed by repeated material (two-bar half-beat chroma contexts matched elsewhere in the song vote for a bar phase). Cancelling pairs revert unless repetition votes for the shift; single odd bars at a song edge revert only if repetition votes for regular meter |
+| extra beat where a re-gridded (2x) span meets the kept beats (interval 0.26-0.42 of a beat) | dont_stop_believin (bar 11), great_balls_of_fire_live (bar 31) | `fix_metric_level` runs `drop_close` on the merged beats |
+| tracker slides half a beat (1.5-beat interval) in 8th-note passages; `clean_beats` also dropped the *regular* one of 8th pairs | time (bars 23/27/30), test_mess (bar 62) | `drop_close` keeps the beat that leaves the grid regular; `repair_phase_slips` re-phases stretches < 48 beats onto their neighbours (blocked if the pitched stems' onsets favour the current phase, ratio >= 1.25); a slip between two long stretches gets an optional middle beat that the bar Viterbi keeps or drops |
+| global "every other beat" halving: one gained/lost beat flips the whole rest of the song onto the off-beats | shout_pts_1_2 (old grid: bass on midpoints 6-78 s, on beats after 108 s) | `halve_local`: DP over the tracked beats, parity follows the tracked downbeats, stretches already at the pulse are kept |
+| half-rate spans re-gridded by extrapolating a 120 BPM grid over 285 s | time (122-407 s) | ratio 2/3 spans are subdivided from the tracker's own beats (window +-20 %), not frozen for the bar logic; gaps re-filled after the repair |
+
+Kept: runaway's 3/4 at bar 8 (intervals regular, no inferred beats; the intro material recurs at
+bars 70-71 and 109-111 aligned with the current labels: votes 0.61 vs 0.12 for regular meter).
+
+Other changes: `confidence.overall` now uses a severity-weighted union of the flagged spans
+(`flagged_fraction`, `SPAN_SEVERITY`) instead of the plain sum of span lengths, which overlapping
+long flags drove to 0.0 (time, shout). `confidence.components` lists the parts. Re-running `beats`
+keeps the previous padding when the count-in can absorb it (synthetic beats within 15 % of the
+opening tempo), so the other padded-time files stay valid; `time_base` records the outcome.
+
+Reference songs: Starman and You're Welcome grids are bit-identical (11.4 / 12.9 ms median beat
+error, F1 1.000, 100 % downbeats). The twelve production songs: only the five suspects with
+artefacts changed beats (runaway: confidence only); the other six are bit-identical in beats and
+time signatures.
+
+Still uncertain after the fix (listen before arranging):
+- shout_pts_1_2 126-162 s source (stops / slow-down): bass on midpoints, many inferred beats, a
+  5/4 at bar 78. Song-wide the snare/kick sit on the 8th between bass notes (except 78-108 s); if
+  by ear the snare is the beat, shift the whole grid by half a beat (no bar changes needed).
+- time 34-60 s source (intro): no backbeat; the grid follows the pitched stems, the ticking sits
+  between beats. The band section (144-341 s) is half-time: kick on 1, snare on 3 in every bar.
+- dont_stop_believin 3-16 and 35-60 s source (piano intro, verse 1): piano accents favour the
+  midpoints (0.4-0.5) while the bass agrees with the grid; from 60 s the snare is on the beats.
+
+Beat-time jitter: beat_this runs at 50 fps, so a steady song alternates between two frame-quantised
+intervals (e.g. 0.46 / 0.48 s = 130.4 / 125.0 BPM). `smooth_beat_times` (default on in
+`build_grid`, recorded under `beatgrid.smoothing`) replaces each beat by a local linear fit over +-4
+beats when the whole window is steady (fit RMS < 12 ms), stays inside one tempo segment (local
+tempo step > 6 % ends a segment) and touches no gap-filled / rubato / free-time / phase-repair /
+re-gridded span, and the beat moves < 30 ms. Only times change, never the beat count, bars or
+time signatures. take_me_out's ritardando at ~52-60 s and shout's stop passage (8 of 103 beats
+moved in 120-165 s) are left as tracked. Reference error with smoothing: Starman median 11.4 ->
+10.2 ms, p95 30.2 -> 27.9; You're Welcome 12.9 -> 12.7, p95 32.8 -> 31.6 (F1 and downbeats
+unchanged). Parabolic sub-frame interpolation alone helps less (activations are often saturated).
+
+Hand-arranged songs: `rb3f beats` refuses to run when `chart/notes_*.md` or `chart/review.md`
+exists in the song folder (`arranged_markers`); `--force-arranged` overrides.
 
 ## 8. Known weaknesses / next steps
 

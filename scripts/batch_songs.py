@@ -47,13 +47,43 @@ def install(slug: str) -> str:
         n += 1
     out = ROOT / "dist" / f"{slug}_v{n}.pkg"
     shutil.copy2(pkg, out)
-    for attempt in range(3):
-        r = subprocess.run([sys.executable, "-I", "-u", str(ROOT / "scripts" / "ps3_install_folder.py"), "--pkg", str(out),
-                            "--reinstall", "--allow-running"], capture_output=True, text=True)
-        if r.returncode == 0 and "is on the console" in r.stdout:
-            return f"ok, installed {out.name}"
-        time.sleep(60)          # the console's FTP server handles one transfer at a time
-    return "built, install FAILED: " + (r.stdout + r.stderr)[-200:].replace(chr(10), " | ")
+    made_flag = claim_ftp()
+    try:
+        for attempt in range(3):
+            r = subprocess.run([sys.executable, "-I", "-u", str(ROOT / "scripts" / "ps3_install_folder.py"), "--pkg",
+                                str(out), "--reinstall", "--allow-running"], capture_output=True, text=True)
+            if r.returncode == 0 and "is on the console" in r.stdout:
+                return f"ok, installed {out.name}"
+            time.sleep(60)          # the console's FTP server handles one transfer at a time
+        return "built, install FAILED: " + (r.stdout + r.stderr)[-200:].replace(chr(10), " | ")
+    finally:
+        if made_flag:
+            FTP_PAUSE_FLAG.unlink(missing_ok=True)
+
+
+FTP_PAUSE_FLAG = ROOT / "tmp" / "ps3_ftp_pause.flag"
+SCAN_TMP = ROOT / "tmp" / "scan_moggs"
+
+
+def claim_ftp(quiet_seconds: int = 20, give_up_after: int = 600) -> bool:
+    """Ask long-running console readers (scripts/ps3_scan_endings.py) to let go of the FTP link.
+
+    The console serves one transfer at a time. Readers finish their current file, then stay off the
+    link while the flag file exists; their download folder staying empty for a while means they have.
+    Returns True when this call created the flag (and so should remove it afterwards).
+    """
+    made = not FTP_PAUSE_FLAG.exists()
+    FTP_PAUSE_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    FTP_PAUSE_FLAG.touch()
+    t0 = quiet_since = time.time()
+    while time.time() - t0 < give_up_after:
+        busy = SCAN_TMP.exists() and any(SCAN_TMP.iterdir())
+        if busy:
+            quiet_since = time.time()
+        elif time.time() - quiet_since >= quiet_seconds:
+            break
+        time.sleep(5)
+    return made
 
 
 def main():

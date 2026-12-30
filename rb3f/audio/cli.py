@@ -26,7 +26,7 @@ def cmd_beats(a):
         return "auto" if v == "auto" else float(v)
 
     beats(a.slug, checkpoint=a.checkpoint, reuse=a.reuse, trim_head=amount(a.trim_head, a.keep_intro),
-          trim_tail=amount(a.trim_tail, a.keep_outro))
+          trim_tail=amount(a.trim_tail, a.keep_outro), force_arranged=a.force_arranged)
 
 
 def analyze(slug: str, only: list[str] | None = None, drum_mode: str = "auto") -> None:
@@ -143,6 +143,8 @@ def register(sub):
     p.add_argument("--trim-head", metavar="auto|SECONDS",
                    help="cut the lead-in: 'auto' = to 1 s before the first musical event, or an exact source time")
     p.add_argument("--keep-outro", action="store_true", help="keep any non-silent lead-out (default)")
+    p.add_argument("--force-arranged", action="store_true",
+                   help="rebuild the grid even though chart/notes_*.md or chart/review.md show the song was hand-arranged")
     p.add_argument("--trim-tail", metavar="auto|SECONDS",
                    help="cut the lead-out: 'auto' = 1.5 s after the last musical event, or SECONDS from the end")
     p.set_defaults(func=cmd_beats)
