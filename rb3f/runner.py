@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import filecmp
 import importlib
 import io
 import sys
 import time
 import traceback
+from pathlib import Path
 
 STAGES = ["separate", "beats", "analyze", "vocals", "sections", "chart", "validate", "build"]
 OPTIONAL = {"vocals"}            # skipped (not failed) when its module is missing
@@ -162,7 +164,9 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
     from rb3f import config
     from rb3f.validate import qa_summary
 
+    genre = kw.get("genre")
     if isinstance(title, dict):
+        genre = title.get("genre")
         row = title
         title, artist = row.get("title"), row.get("artist")
         audio_path = row.get("audio_path")
@@ -181,13 +185,24 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
     res = {"ok": False, "slug": slug, "shortname": "", "qa_summary": ""}
     try:
         sd = config.song_dir(slug)
-        if not (sd / "song.json").exists():
+        existing = (sd / "song.json").exists()
+        if not existing:
             from rb3f.audio.ingest import new_song
 
-            slug = new_song(audio_path, title, artist, vocal_gender=vocal_gender or None) or slug
+            slug = new_song(audio_path, title, artist, genre=genre or None, vocal_gender=vocal_gender or None) or slug
             res["slug"] = slug
         song = config.load_song(slug)
+        if any((song.get(k) or "").casefold() != (v or "").casefold()
+               for k, v in (("title", title), ("artist", artist))):
+            raise ValueError(f"Name collision with another project in songs/{slug}. Choose a distinct title.")
+        if existing and song.get("source_file") and audio_path and Path(audio_path).is_file():
+            previous = sd / song["source_file"]
+            if previous.is_file() and not filecmp.cmp(previous, audio_path, shallow=False):
+                raise ValueError(f"songs/{slug} uses another recording. Choose a distinct title for a new version.")
         changed = False
+        if genre and not song.get("genre"):
+            song["genre"] = genre
+            changed = True
         if target_vocals:
             song["target_vocals"] = int(target_vocals)
             changed = True
@@ -205,7 +220,7 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
             if not done.get(st, {}).get("done"):
                 start = st
                 break
-        start = start or "chart"
+        start = start or "validate"  # never regenerate a finished chart on a duplicate request
         prog(STATUS_FOR.get(start, "Separating"), f"starting at {start}")
         out = run(slug, start=start, through="build", quiet=True,
                   progress=lambda st: prog(STATUS_FOR.get(st, "Charting"), st))
@@ -225,15 +240,14 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
                 res["qa_summary"] = (res["qa_summary"] + "; " if res["qa_summary"] else "") + f"{failed}: {note}"
                 prog("Error", res["qa_summary"])
             return res
-        bj = config.song_dir(slug) / "dist" / "build.json"
-        if bj.exists():
-            b = config.load_json(bj)
-            res.update({"shortname": b.get("shortname", ""), "folder": b.get("folder"),
-                        "song_id": b.get("song_id")})
-        song = config.load_song(slug)
-        res.update({"ok": True, "status": "QA Passed", "album": song.get("album"), "year": song.get("year"),
-                    "author": song.get("author")})
-        prog("QA Passed", res["qa_summary"] + " (built; deploy is a separate step)")
+        from rb3f.catalog import built_record
+
+        build = config.load_json(sd / "dist" / "build.json")
+        if not (sd / "dist" / build["pkg_file"]).is_file():
+            raise ValueError("Build did not produce a package")
+        res.update(built_record(slug, config.load_song(slug), build))
+        res.update(ok=True, status="Built")
+        prog("Built", res["qa_summary"] + " (deploy is a separate step)")
         return res
     except SystemExit as e:
         res["status"] = "Error"

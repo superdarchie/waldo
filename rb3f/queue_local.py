@@ -8,7 +8,7 @@
     write_rows(tab, first_row, rows)      overwrite/extend rows starting at 1-based row
     update_cells(tab, [(row, col, val)])  1-based row/col single-cell updates
 
-Files: queue tab -> R:\\queue.csv, library tab -> R:\\corpus\\library.csv. Both are UTF-8 with a
+Files: queue tab -> R:\\queue.csv, library tab -> R:\\corpus\\songbook.csv. Both are UTF-8 with a
 BOM so Excel opens the check marks correctly; you can edit queue.csv by hand (or with
 `sheets add`) exactly like the Google Sheet.
 """
@@ -31,6 +31,7 @@ class TabSpec:
     # conditional formats: (header or list of headers, exact text, background hex, text hex or None)
     cf_rules: list[tuple] = field(default_factory=list)
     frozen_rows: int = 1
+    dropdowns: dict = field(default_factory=dict)
 
 
 def _pad(row, n):

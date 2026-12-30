@@ -26,7 +26,7 @@ music_library:
   # - D:/Music/FLAC
 
 google_sheets:
-  enabled: false                     # false -> local queue.csv / corpus/library.csv are used
+  enabled: false                     # false -> local queue.csv / corpus/songbook.csv are used
   spreadsheet_id: ""                 # the long id in https://docs.google.com/spreadsheets/d/<ID>/edit
   credentials_file: credentials/google_service_account.json   # relative to R:\ (or absolute); a SECRET
   library_tab: Library

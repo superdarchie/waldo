@@ -25,27 +25,33 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
+import threading
 import time
 import unicodedata
 from datetime import date
+from functools import wraps
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+from rb3f import catalog, intake, references
 from rb3f import config as _cfg
+from rb3f.catalog import rank_to_tier  # re-export for callers of sheets.rank_to_tier
+from rb3f.intake import AUDIO_EXTS
 from rb3f.queue_local import LocalBackend, TabSpec
 
 # --------------------------------------------------------------------------- layout
 
 STATUSES = ["Queued", "Needs audio", "Separating", "Analyzing", "Charting", "QA Failed",
-            "QA Passed", "Building", "Deploying", "Installed", "Error"]
+            "QA Passed", "Building", "Deploying", "Installed", "Error", "Built", "Exported"]
 PENDING = {"", "Queued", "Needs audio"}
 
 LIBRARY_HEADERS = ["Song Title", "Artist", "Album", "Year", "Shortname", "Song ID", "Guitar", "Bass",
-                   "Drums", "Keys", "Vocals", "Diff Tiers (G/B/D/K/V)", "Origin", "Author", "Folder", "Added"]
+                   "Drums", "Keys", "Vocals", "Diff Tiers (G/B/D/K/V)", "Origin", "Author", "Folder", "Added",
+                   "Genre", "Harmony", "Busiest", "Solos", "Length", "State", "Sections",
+                   "Expert notes (G/B/D/K/V)", "Distinct (G/B/D/K/V)", "Notes/s (G/B/D/K/V)", "Lyrics"]
 QUEUE_HEADERS = ["Song Title", "Artist", "Audio File (optional)", "Target Vocals", "Notes", "Status",
-                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)"]
-# "Vocal Gender" is the last column so that `sheets setup` can add it to an existing queue tab
+                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)", "Genre", "Mode", "Studio reference"]
+# New columns go at the end so that `sheets setup` can upgrade an existing queue tab
 # without moving the data of older rows (the header row is rewritten in place).
 TARGET_VOCALS = ["Auto", "1", "2", "3"]
 VOCAL_GENDERS = ["", "male", "female"]
@@ -60,58 +66,47 @@ _GREEN, _RED, _AMBER, _BLUE, _GREY = "#d9ead3", "#f4cccc", "#fce5cd", "#cfe2f3",
 
 def library_spec(name="Library") -> TabSpec:
     return TabSpec(name, LIBRARY_HEADERS,
-                   widths=[240, 180, 180, 55, 150, 100, 60, 55, 60, 55, 60, 140, 110, 140, 230, 90],
+                   widths=[240, 180, 180, 55, 150, 100, 60, 55, 60, 55, 60, 140, 110, 140, 230, 90,
+                           115, 90, 120, 135, 80, 95, 85, 205, 180, 200, 80],
                    cf_rules=[(["Guitar", "Bass", "Drums", "Keys"], "✗", _GREY, "#999999"),
-                             ("Origin", "Factory", _BLUE, None)])
+                             ("Origin", "Factory", _BLUE, None), ("Harmony", "Yes", _GREEN, None)])
 
 
 def queue_spec(name="Request Queue") -> TabSpec:
-    rules = [("Status", "Installed", _GREEN, None), ("Status", "QA Passed", _GREEN, None),
+    rules = [("Status", "Built", _GREEN, None), ("Status", "Exported", _GREEN, None),
+             ("Status", "Installed", _GREEN, None), ("Status", "QA Passed", _GREEN, None),
              ("Status", "Needs audio", _AMBER, None), ("Status", "Error", _RED, None),
              ("Status", "QA Failed", _RED, None), ("Status", "Queued", _GREY, None)]
     rules += [("Status", s, _BLUE, None) for s in ("Separating", "Analyzing", "Charting", "Building", "Deploying")]
-    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120],
-                   dropdown_col="Status", dropdown_values=STATUSES, cf_rules=rules)
-
-
-# --------------------------------------------------------------------------- difficulty tiers
-# One place for the rank -> 0-6 tier conversion. Lower bounds of tiers 0..6 (Warmup ..
-# Impossible), from the [CUSTPROJ] table in research/rb3_authoring_reference.md section 8
-# (the two published sets conflict; this one was read directly from its page). Keys has no
-# published cutoffs, so it reuses the guitar table (documented approximation). Rank 0 = part absent.
-TIER_CUTOFFS = {
-    "guitar": [1, 145, 194, 247, 301, 354, 406],
-    "bass": [1, 166, 220, 259, 298, 349, 401],
-    "drum": [1, 133, 169, 208, 294, 349, 401],
-    "vocals": [1, 139, 180, 220, 259, 298, 373],
-    "keys": [1, 145, 194, 247, 301, 354, 406],
-}
-
-
-def rank_to_tier(rank, instrument: str) -> int | None:
-    """0-6 difficulty tier for a raw rank number, or None if the part is absent (rank 0)."""
-    try:
-        rank = int(rank or 0)
-    except (TypeError, ValueError):
-        return None
-    if rank <= 0:
-        return None
-    return sum(1 for c in TIER_CUTOFFS[instrument][1:] if rank >= c)
+    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120, 115, 120, 280],
+                   dropdown_col="Status", dropdown_values=STATUSES, cf_rules=rules,
+                   dropdowns={"Mode": intake.MODES, "Target Vocals": TARGET_VOCALS,
+                              "Vocal Gender (optional)": VOCAL_GENDERS[1:]})
 
 
 def library_row(rec: dict, origin: str, added: str) -> list:
     """Map a corpus/library.json-style record to Library columns."""
-    rank = rec.get("rank") or {}
-    tiers = [rank_to_tier(rank.get(k), k) for k in ("guitar", "bass", "drum", "keys", "vocals")]
-    mark = lambda t: "✓" if t is not None else "✗"
-    vp = rec.get("vocal_parts")
-    if vp is None:
-        vp = 0 if tiers[4] is None else 1
+    if "difficulty" not in rec:
+        rec = catalog.enrich(rec)
+    tiers = [rec["difficulty"][part] for part in catalog.PARTS]
+    stats = rec.get("stats", {})
+    vp = rec["vocal_parts"]
+    seconds = rec.get("seconds")
+    length = f"{seconds // 60}:{seconds % 60:02d}" if seconds else ""
+
+    def metric(key):
+        return "/".join(str(stats.get(p, {}).get(key, "-")) for p in catalog.PARTS) if stats else ""
+
+    def mark(i):
+        return "✓" if tiers[i] is not None or catalog.PARTS[i] in stats else "✗"
     return [rec.get("title") or "", rec.get("artist") or "", rec.get("album") or "", rec.get("year") or "",
             rec.get("shortname") or "", rec.get("song_id") or "",
-            mark(tiers[0]), mark(tiers[1]), mark(tiers[2]), mark(tiers[3]), vp,
+            mark(0), mark(1), mark(2), mark(3), vp,
             "/".join("-" if t is None else str(t) for t in tiers),
-            origin, rec.get("author") or "", rec.get("folder") or "", added]
+            origin, rec.get("author") or "", rec.get("folder") or "", added, rec.get("genre") or "",
+            "Yes" if rec["harmony"] else "No", ", ".join(rec["busiest"]), ", ".join(rec["solo_parts"]),
+            length, rec.get("state") or "", rec.get("sections", ""), metric("notes"), metric("unique"),
+            metric("nps"), rec.get("lyrics_source") or ""]
 
 
 # --------------------------------------------------------------------------- client
@@ -128,6 +123,14 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M")
 
 
+def _serialized(fn):
+    @wraps(fn)
+    def operation(self, *args, **kwargs):
+        with self.lock:
+            return fn(self, *args, **kwargs)
+    return operation
+
+
 class SheetClient:
     """High-level queue/library operations over any backend."""
 
@@ -136,8 +139,10 @@ class SheetClient:
         self.lib_spec = library_spec(library_tab)
         self.q_spec = queue_spec(queue_tab)
         self.mode = mode
+        self.lock = threading.RLock()
 
     # -- layout
+    @_serialized
     def ensure_layout(self) -> None:
         self.backend.ensure_tab(self.lib_spec)
         self.backend.ensure_tab(self.q_spec)
@@ -156,10 +161,11 @@ class SheetClient:
         raise SheetsError(f"column {name!r} missing - run `sheets setup`")
 
     # -- library
+    @_serialized
     def sync_library(self, rows: list[dict] | None = None, origin: str = "PS3-Existing", overwrite_factory=False) -> dict:
         """Upsert records by Shortname (else Song ID). Idempotent; one read + at most one write."""
         if rows is None:
-            rows = _cfg.load_json(_cfg.CORPUS / "library.json", default=[])
+            rows = catalog.records()
         headers, table = self._table(self.lib_spec)
         ncol = len(self.lib_spec.headers)
         table = [r + [""] * (ncol - len(r)) for r in table]
@@ -169,13 +175,14 @@ class SheetClient:
         added = updated = skipped = 0
         today = date.today().isoformat()
         for rec in rows:
+            source = "Factory" if rec.get("origin") == "rb3f" else origin
             key = _s(rec.get("shortname")).lower()
             sid = _s(rec.get("song_id"))
             idx = by_short.get(key) if key else None
             if idx is None and sid:
                 idx = by_id.get(sid)
             if idx is None:
-                table.append([_s(v) for v in library_row(rec, origin, today)])
+                table.append([_s(v) for v in library_row(rec, source, today)])
                 i = len(table) - 1
                 if key:
                     by_short[key] = i
@@ -184,10 +191,10 @@ class SheetClient:
                 added += 1
                 continue
             old = table[idx]
-            if old[c["Origin"]] == "Factory" and origin != "Factory" and not overwrite_factory:
+            if old[c["Origin"]] == "Factory" and source != "Factory" and not overwrite_factory:
                 skipped += 1
                 continue
-            new = [_s(v) for v in library_row(rec, origin, old[c["Added"]] or today)]
+            new = [_s(v) for v in library_row(rec, source, old[c["Added"]] or today)]
             if new != old:
                 table[idx] = new
                 updated += 1
@@ -195,8 +202,8 @@ class SheetClient:
             self.backend.write_rows(self.lib_spec.name, 2, table)
         return {"added": added, "updated": updated, "skipped": skipped, "unchanged": len(rows) - added - updated - skipped}
 
-    def archive_installed(self, row: dict) -> dict:
-        """Append (or refresh) a built song in Library with Origin=Factory."""
+    def archive_factory(self, row: dict) -> dict:
+        """Append (or refresh) a built or deployed song in Library with Origin=Factory."""
         rec = dict(row)
         slug = rec.get("slug")
         if slug:
@@ -211,23 +218,30 @@ class SheetClient:
         rec.setdefault("author", _cfg.load_config().get("author"))
         return self.sync_library([rec], origin="Factory", overwrite_factory=True)
 
+    def archive_installed(self, row: dict) -> dict:
+        return self.archive_factory({**row, "state": "Installed"})
+
     # -- queue
+    @_serialized
     def read_queue(self) -> list[dict]:
         headers, table = self._table(self.q_spec)
         idx = {k: self._col(headers, n) for k, n in (
             ("title", "Song Title"), ("artist", "Artist"), ("audio_file", "Audio File"),
             ("target_vocals", "Target Vocals"), ("notes", "Notes"), ("status", "Status"),
             ("qa_summary", "QA Summary"), ("shortname", "Shortname"), ("updated", "Updated"))}
-        try:                                   # optional column (older queue tabs lack it)
-            idx["vocal_gender"] = self._col(headers, "Vocal Gender")
-        except SheetsError:
-            pass
+        for key, label in (("vocal_gender", "Vocal Gender"), ("genre", "Genre"), ("mode", "Mode"),
+                           ("reference", "Studio reference")):
+            if any(h.startswith(label) for h in headers):
+                idx[key] = self._col(headers, label)
         out = []
         for n, r in enumerate(table, start=2):
             rec = {k: (r[i].strip() if i < len(r) else "") for k, i in idx.items()}
             if not rec["title"]:
                 continue
             rec.setdefault("vocal_gender", "")
+            rec.setdefault("genre", "")
+            rec.setdefault("reference", "")
+            rec["mode"] = rec.get("mode") or "Song"
             rec["row_id"] = n
             out.append(rec)
         return out
@@ -235,27 +249,66 @@ class SheetClient:
     def pending(self) -> list[dict]:
         return [r for r in self.read_queue() if r["status"] in PENDING]
 
-    def set_status(self, row_id: int, status: str, qa_summary: str | None = None, shortname: str | None = None) -> None:
+    @_serialized
+    def set_status(self, row_id: int, status: str, qa_summary: str | None = None, shortname: str | None = None,
+                   *, expected=None, reference: str | None = None) -> None:
         if status not in STATUSES:
             raise ValueError(f"unknown status {status!r}")
-        headers, _ = self._table(self.q_spec)
+        headers, table = self._table(self.q_spec)
+        if expected is not None:
+            cells = table[row_id - 2] if 2 <= row_id <= len(table) + 1 else []
+            for field, label in (("title", "Song Title"), ("artist", "Artist"), ("audio_file", "Audio File")):
+                i = self._col(headers, label)
+                if (cells[i].strip() if i < len(cells) else "") != expected[field]:
+                    raise SheetsError("Request changed while processing. Refresh the queue before retrying.")
         ups = [(row_id, self._col(headers, "Status") + 1, status),
                (row_id, self._col(headers, "Updated") + 1, _now())]
         if qa_summary is not None:
             ups.append((row_id, self._col(headers, "QA Summary") + 1, qa_summary))
+        if reference is not None:
+            ups.append((row_id, self._col(headers, "Studio reference") + 1, reference))
         if shortname is not None:
             ups.append((row_id, self._col(headers, "Shortname") + 1, shortname))
         self.backend.update_cells(self.q_spec.name, ups)
 
     def add_request(self, title: str, artist: str, audio_file: str = "", target_vocals: str = "Auto",
-                    vocal_gender: str = "") -> int:
-        rows = self.backend.read_all(self.q_spec.name)
-        n = len(rows) + 1
-        row = {"Song Title": title, "Artist": artist, "Audio File (optional)": audio_file,
-               "Target Vocals": target_vocals, "Status": "Queued", "Updated": _now(),
-               "Vocal Gender (optional)": _parse_gender(vocal_gender) or ""}
-        self.backend.write_rows(self.q_spec.name, n, [[row.get(h, "") for h in self.q_spec.headers]])
-        return n
+                    vocal_gender: str = "", genre: str = "", mode: str = "Song") -> int:
+        return self.add_requests([dict(title=title, artist=artist, audio_file=audio_file,
+                                       target_vocals=target_vocals, vocal_gender=vocal_gender,
+                                       genre=genre, mode=mode)])
+
+    def add_requests(self, requests: list[dict]) -> int:
+        """One append per batch. In Google mode append_rows handles simultaneous phone edits."""
+        rows = []
+        for item in requests:
+            if not item["title"].strip() or item.get("mode", "Song") not in intake.MODES:
+                raise ValueError("Each request needs a title and a valid mode")
+            row = {"Song Title": item["title"], "Artist": item.get("artist", ""),
+                   "Audio File (optional)": item.get("audio_file", ""), "Target Vocals": item.get("target_vocals", "Auto"),
+                   "Status": "Queued", "Updated": _now(), "Notes": item.get("notes", ""),
+                   "Vocal Gender (optional)": _parse_gender(item.get("vocal_gender")) or "",
+                   "Mode": item.get("mode", "Song"), "Genre": item.get("genre", "")}
+            rows.append([row.get(h, "") for h in self.q_spec.headers])
+        with self.lock:
+            tab = self.q_spec.name
+            n = len(self.backend.read_all(tab)) + 1
+            if self.mode == "google":
+                self.backend.append_rows(tab, rows)
+            else:
+                self.backend.write_rows(tab, n, rows)
+            return n
+
+    def retry(self, row_id, title, artist, audio_file=None):
+        with self.lock:
+            old = next((r for r in self.read_queue() if r["row_id"] == row_id), None)
+            if not old or (old["title"], old["artist"]) != (title, artist) or old["status"] not in {
+                    "Needs audio", "Error", "QA Failed"}:
+                raise ValueError("This request changed. Refresh the queue and try again.")
+            updates = {"Status": "Queued", "QA Summary": "", "Updated": _now()}
+            if audio_file:
+                updates["Audio File"] = audio_file
+            self.backend.update_cells(self.q_spec.name, [
+                (row_id, self._col(self.q_spec.headers, k) + 1, v) for k, v in updates.items()])
 
 
 # --------------------------------------------------------------------------- gspread backend
@@ -337,11 +390,14 @@ class GspreadBackend:
             reqs.append({"updateDimensionProperties": {
                 "range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
                 "properties": {"pixelSize": w}, "fields": "pixelSize"}})
+        dropdowns = dict(spec.dropdowns)
         if spec.dropdown_col:
-            ci = spec.headers.index(spec.dropdown_col)
+            dropdowns[spec.dropdown_col] = spec.dropdown_values
+        for label, options in dropdowns.items():
+            ci = spec.headers.index(label)
             reqs.append({"setDataValidation": {
-                "range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 2000, "startColumnIndex": ci, "endColumnIndex": ci + 1},
-                "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in spec.dropdown_values]},
+                "range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": ci, "endColumnIndex": ci + 1},
+                "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in options]},
                          "showCustomUi": True, "strict": True}}})
         reqs += [{"deleteConditionalFormatRule": {"sheetId": sid, "index": 0}} for _ in range(n_old)]
         for i, (cols, text, bg, fg) in enumerate(spec.cf_rules):
@@ -349,7 +405,7 @@ class GspreadBackend:
             ranges = []
             for cname in cols:
                 ci = spec.headers.index(cname)
-                ranges.append({"sheetId": sid, "startRowIndex": 1, "endRowIndex": 2000, "startColumnIndex": ci, "endColumnIndex": ci + 1})
+                ranges.append({"sheetId": sid, "startRowIndex": 1, "startColumnIndex": ci, "endColumnIndex": ci + 1})
             fmt = {"backgroundColor": _rgb(bg)}
             if fg:
                 fmt["textFormat"] = {"foregroundColor": _rgb(fg)}
@@ -360,6 +416,9 @@ class GspreadBackend:
 
     def read_all(self, tab: str) -> list[list[str]]:
         return self._retry(self._worksheet(tab).get_all_values)
+
+    def append_rows(self, tab, rows):
+        self._worksheet(tab).append_rows(rows, value_input_option="RAW")
 
     def write_rows(self, tab: str, first_row: int, rows: list[list]) -> None:
         if not rows:
@@ -407,15 +466,22 @@ def make_client(cfg: dict | None = None, force_local: bool = False, quiet: bool 
             reason = "gspread is not installed"
     if reason:
         if not quiet:
-            print(f"[sheets] Using local files queue.csv + corpus/library.csv instead of Google Sheets ({reason}).")
-        backend = LocalBackend({lib_tab: _cfg.CORPUS / "library.csv", q_tab: _cfg.ROOT / "queue.csv"})
-        return SheetClient(backend, lib_tab, q_tab, mode="local")
+            print(f"[sheets] Using local files queue.csv + corpus/songbook.csv instead of Google Sheets ({reason}).")
+        backend = LocalBackend({lib_tab: _cfg.CORPUS / "songbook.csv", q_tab: _cfg.ROOT / "queue.csv"})
+        # Older releases shared a filename with the console scanner. Import only a Sheets layout.
+        if not backend.paths[lib_tab].exists():
+            legacy = LocalBackend({lib_tab: _cfg.CORPUS / "library.csv"}).read_all(lib_tab)
+            if legacy and legacy[0][:3] == LIBRARY_HEADERS[:3]:
+                backend.write_rows(lib_tab, 1, legacy)
+        from filelock import FileLock
+        client = SheetClient(backend, lib_tab, q_tab, mode="local")
+        client.lock = FileLock(str(_cfg.ROOT / "queue.csv.lock"), timeout=15)
+        return client
     return SheetClient(GspreadBackend(gs["spreadsheet_id"], cred), lib_tab, q_tab, mode="google")
 
 
 # --------------------------------------------------------------------------- audio matching
 
-AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".mp4", ".mkv", ".mov", ".webm"}
 _EXT_PREF = {e: i for i, e in enumerate([".flac", ".wav", ".aiff", ".m4a", ".mp3", ".ogg", ".opus", ".aac", ".wma",
                                          ".mp4", ".mkv", ".mov", ".webm"])}
 MIN_TITLE, MIN_ARTIST = 88, 75      # per-field minimum similarity (0-100)
@@ -429,9 +495,9 @@ class AudioMatch(NamedTuple):
 
 
 def _norm(s) -> str:
-    s = unicodedata.normalize("NFKD", _s(s)).encode("ascii", "ignore").decode().lower()
+    s = "".join(c for c in unicodedata.normalize("NFKD", _s(s)).casefold() if not unicodedata.combining(c))
     s = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", s).replace("&", " and ")
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+    return " ".join(re.sub(r"[\W_]+", " ", s).split())
 
 
 def _contains(tokens: list[str], sub: list[str]) -> bool:
@@ -479,6 +545,13 @@ def score_candidate(path: Path, title: str, artist: str) -> tuple[float, str]:
     tq, aq = _norm(title), _norm(artist)
     best = (0.0, "")
     ttl, art = _tags(path)
+    # Do this before normalization removes bracketed version labels.
+    variants = r"\b(?:live|cover|karaoke|remix|reaction|instrumental|acoustic|sped up|slowed|nightcore|demo|concert)\b"
+    labels = set(re.findall(variants, f"{ttl} {path.stem}".lower()))
+    if labels - set(re.findall(variants, f"{title} {artist}".lower())):
+        return 0.0, "alternate version"
+    if not tq:
+        return 0.0, "use an explicit file"
     if ttl:
         t = fuzz.ratio(tq, _norm(ttl))
         a = fuzz.token_set_ratio(aq, _norm(art)) if (aq and art) else None
@@ -536,35 +609,40 @@ def find_audio(title: str, artist: str, hint: str | None = None, dirs: list[Path
     """Find the user's own audio/video file for a request. Returns AudioMatch(path, explanation, score)
     (path is None if nothing qualifies; the explanation says what was searched).
 
-    1. `hint` (the Audio File cell) wins: an existing absolute path, a path relative to a search
-       folder, or a bare filename found anywhere under them. A hint that cannot be resolved is a
+    1. `hint` (the Audio File cell) wins: an absolute path, a relative path or a bare filename
+       inside one of the configured search folders. A hint that cannot be resolved is a
        failure - there is no fuzzy fallback for an explicit choice.
     2. Otherwise every audio file under the search folders is scored with `score_candidate`;
        the best score wins, ties go to lossless/larger files.
     """
     dirs = search_dirs() if dirs is None else [Path(d) for d in dirs]
+    roots = [d.resolve() for d in dirs]
     where = ", ".join(str(d) for d in dirs) or "(no folders)"
-    files = None
+
+    def allowed(f):
+        return (f.suffix.lower() in AUDIO_EXTS and any(f.resolve().is_relative_to(d) for d in roots)
+                and f.is_file())
+
     if hint and hint.strip():
         h = hint.strip().strip('"')
-        p = Path(os.path.expanduser(h))
-        cands = [p] if p.is_absolute() else [d / h for d in dirs]
-        for c in cands:
-            if c.is_file():
-                return AudioMatch(c, f"explicit Audio File: {c}", 100.0)
-        files = list(_walk_audio(dirs))
-        base = os.path.basename(h).lower()
-        for f in files:
-            if f.name.lower() == base:
-                return AudioMatch(f, f"explicit Audio File name found: {f}", 100.0)
-        return AudioMatch(None, f"Audio File '{h}' not found in: {where}")
-    if files is None:
-        files = list(_walk_audio(dirs))
+        p = Path(h)
+        if ".." in p.parts or h.startswith(("//", "\\\\")) or "://" in h:
+            return AudioMatch(None, "Choose a media file inside input or music_library.")
+        for candidate in ([p] if p.is_absolute() else [d / p for d in dirs]):
+            if allowed(candidate):
+                return AudioMatch(candidate, f"explicit Audio File: {candidate.name}", 100.0)
+        if p.name == h:
+            for f in _walk_audio(dirs):
+                if f.name.lower() == h.lower() and allowed(f):
+                    return AudioMatch(f, f"explicit Audio File name found: {f.name}", 100.0)
+        return AudioMatch(None, "Audio File not found. Choose a media file inside input or music_library.")
+    files = list(_walk_audio(dirs))
     scored = []
-    near = (0.0, None)
     for f in files:
+        if f.is_symlink():
+            continue
         sc, why = score_candidate(f, title, artist)
-        if sc > 0:
+        if sc > 0 and allowed(f):
             try:
                 size = f.stat().st_size
             except OSError:
@@ -603,31 +681,50 @@ def _parse_vocals(s: str):
 def process_pending(client: SheetClient, process_request: Callable | None = None, say=print, dirs=None) -> dict:
     """One poll pass. Returns counts. Rows whose audio is missing become `Needs audio`."""
     process_request = process_request or default_process_request
-    counts = {"pending": 0, "needs_audio": 0, "installed": 0, "failed": 0, "skipped": 0}
+    counts = dict.fromkeys(("pending", "needs_audio", "installed", "built", "exported", "failed", "skipped"), 0)
     runner_ok = True
     for row in client.pending():
         counts["pending"] += 1
         rid = row["row_id"]
+
+        def update(status, **kwargs):
+            client.set_status(rid, status, expected=row, **kwargs)
+
+        if row["mode"] not in intake.MODES:
+            update("Error", qa_summary="Choose Song, Song + MP3 or Media.")
+            counts["failed"] += 1
+            continue
         m = find_audio(row["title"], row["artist"], row["audio_file"], dirs=dirs)
         if m.path is None:
             counts["needs_audio"] += 1
-            note = m.explanation
-            if row["status"] != "Needs audio" or row["qa_summary"] != note:
-                client.set_status(rid, "Needs audio", qa_summary=note)
+            note = (m.explanation if row["audio_file"] else
+                    f'No studio match for {row["title"]} by {row["artist"]}. Add a file in Waldo or your library.')
+            link = ""
+            if row["mode"] != "Media" and not row["reference"] and not row["audio_file"]:
+                link = references.lookup(row["title"], row["artist"])
+            if row["status"] != "Needs audio" or row["qa_summary"] != note or link:
+                update("Needs audio", qa_summary=note, reference=link or None)
             say(f"  row {rid}: {row['title']} - needs audio")
             continue
-        if not runner_ok:
+        if not runner_ok and row["mode"] != "Media":
             counts["skipped"] += 1
             continue
         say(f"  row {rid}: {row['title']} - {m.explanation}")
 
-        def progress(status, note="", _rid=rid):
-            client.set_status(_rid, status, qa_summary=note or None)
+        def progress(status, note=""):
+            update(status, qa_summary=note or None)
 
         req = {"row_id": rid, "title": row["title"], "artist": row["artist"], "audio_path": str(m.path),
                "target_vocals": _parse_vocals(row["target_vocals"]), "notes": row["notes"], "progress": progress,
-               "vocal_gender": _parse_gender(row.get("vocal_gender"))}
+               "vocal_gender": _parse_gender(row.get("vocal_gender")), "genre": row["genre"]}
         try:
+            if row["mode"] in ("Media", "Song + MP3"):
+                progress("Building", "Exporting MP3")
+                mp3 = intake.export_mp3(m.path, row["title"], row["artist"])
+                if row["mode"] == "Media":
+                    update("Exported", qa_summary=f"dist/media/{mp3.name}")
+                    counts["exported"] += 1
+                    continue
             res = process_request(req)
         except RunnerUnavailable as e:
             say(f"  pipeline runner unavailable ({e}); audio was found for the remaining rows but nothing was started "
@@ -636,19 +733,22 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
             counts["skipped"] += 1
             continue
         except Exception as e:  # noqa: BLE001 - surfaced in the sheet
-            client.set_status(rid, "Error", qa_summary=f"{type(e).__name__}: {e}"[:500])
+            update("Error", qa_summary=f"{type(e).__name__}: {e}"[:500])
             counts["failed"] += 1
             continue
         res = res or {}
         if res.get("ok"):
-            client.set_status(rid, "Installed", qa_summary=res.get("qa_summary") or "", shortname=res.get("shortname") or "")
-            client.archive_installed({**{k: v for k, v in res.items() if k not in ("ok", "qa_summary")},
-                                      "title": row["title"], "artist": row["artist"]})
-            counts["installed"] += 1
+            status = "Installed" if res.get("status") == "Installed" else "Built"
+            summary = res.get("qa_summary") or ""
+            if row["mode"] == "Song + MP3":
+                summary += f" · dist/media/{mp3.name}"
+            update(status, qa_summary=summary, shortname=res.get("shortname") or "")
+            client.archive_factory({**res, "state": status, "title": row["title"], "artist": row["artist"]})
+            counts[status.lower()] += 1
         else:
             st = res.get("status")
-            client.set_status(rid, st if st in STATUSES else "Error", qa_summary=res.get("qa_summary") or "failed",
-                              shortname=res.get("shortname"))
+            update(st if st in STATUSES else "Error", qa_summary=res.get("qa_summary") or "failed",
+                   shortname=res.get("shortname"))
             counts["failed"] += 1
     return counts
 
@@ -690,15 +790,36 @@ def _cmd_add(args):
     c = _client(args)
     c.ensure_layout()
     print("[sheets] added row", c.add_request(args.title, args.artist, args.audio or "", args.vocals,
-                                              args.vocal_gender or ""))
+                                              args.vocal_gender or "", args.genre, args.mode))
 
 
 def _cmd_poll(args):
+    from filelock import FileLock, Timeout
+
     c = _client(args)
-    c.ensure_layout()
+    try:
+        with FileLock(str(_cfg.ROOT / "queue.worker.lock"), timeout=0):
+            c.ensure_layout()
+            if not getattr(args, "no_worker", False):
+                for row in c.read_queue():
+                    if row["status"] in ("Separating", "Analyzing", "Charting", "Building"):
+                        c.set_status(row["row_id"], "Queued", "Resuming interrupted build", expected=row)
+            if args.sheets_cmd == "serve":
+                from rb3f.mobile import serve
+                return serve(c, args)
+            return poll(c, args)
+    except Timeout:
+        raise SystemExit("Queue locked. Run just one worker per factory.")
+
+
+def poll(c, args):
+    last_sync = None
     while True:
         try:
             print(f"[sheets] {time.strftime('%H:%M:%S')} checking queue ({c.mode})")
+            if last_sync is None or time.monotonic() - last_sync >= 300:
+                c.sync_library()
+                last_sync = time.monotonic()
             print("[sheets]", process_pending(c))
         except Exception as e:  # noqa: BLE001 - keep a long-running poller alive
             if args.once:
@@ -716,7 +837,8 @@ def register(subparsers) -> None:
                             ("sync-library", _cmd_sync, "upsert corpus/library.json into the Library tab"),
                             ("queue", _cmd_queue, "print pending queue rows"),
                             ("add", _cmd_add, "append a request row"),
-                            ("poll", _cmd_poll, "process queued requests")):
+                            ("poll", _cmd_poll, "process queued requests"),
+                            ("serve", _cmd_poll, "mobile song library and queue worker")):
         sp = sub.add_parser(name, help=help_)
         sp.add_argument("--local", action="store_true", help="force the local CSV files")
         sp.set_defaults(func=fn)
@@ -726,9 +848,17 @@ def register(subparsers) -> None:
             sp.add_argument("title")
             sp.add_argument("artist")
             sp.add_argument("--audio")
+            sp.add_argument("--genre", default="")
+            sp.add_argument("--mode", choices=intake.MODES, default="Song")
             sp.add_argument("--vocals", default="Auto", choices=TARGET_VOCALS)
             sp.add_argument("--vocal-gender", choices=["male", "female"],
                             help="lead singer (otherwise guessed from pitch by `rb3f vocals`)")
-        if name == "poll":
-            sp.add_argument("--once", action="store_true")
+        if name in ("poll", "serve"):
             sp.add_argument("--interval", type=int, default=60)
+            if name == "poll":
+                sp.add_argument("--once", action="store_true")
+            else:
+                sp.set_defaults(once=False)
+                sp.add_argument("--port", type=int, default=8765)
+                sp.add_argument("--lan", action="store_true", help="allow phones on trusted private Wi-Fi (HTTP)")
+                sp.add_argument("--no-worker", action="store_true", help="browse and queue without starting builds")

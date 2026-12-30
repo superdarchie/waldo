@@ -4,6 +4,7 @@ corpus/ps3_raw/
 corpus/mid/
 corpus/library.json
 corpus/library.csv
+corpus/songbook.csv
 corpus/ps3_inventory.json
 # per-song working folders: source audio, stems, analysis, charts, built packages
 songs/
@@ -53,3 +54,5 @@ build/
 # audio-stage evaluation outputs derived from console songs
 corpus/audio_tests/
 corpus/friend/
+queue.csv.lock
+queue.worker.lock

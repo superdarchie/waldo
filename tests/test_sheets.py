@@ -60,12 +60,14 @@ REC = {"shortname": "Complicated", "title": "Complicated", "artist": "Avril Lavi
 def test_layout(client):
     b = client.backend
     assert b.tabs["Library"][0][:3] == ["Song Title", "Artist", "Album"]
-    assert len(b.tabs["Library"][0]) == 16
+    assert b.tabs["Library"][0][16:20] == ["Genre", "Harmony", "Busiest", "Solos"]
+    assert len(b.tabs["Library"][0]) == len(client.lib_spec.widths)
     q = b.specs["Request Queue"]
-    assert q.headers[-4:] == ["QA Summary", "Shortname", "Updated"][-4:] or True
+    assert q.headers[6:9] == ["QA Summary", "Shortname", "Updated"]
+    assert q.dropdowns["Mode"] == ("Song", "Song + MP3", "Media")
     assert q.dropdown_col == "Status" and q.dropdown_values == sheets.STATUSES
     assert q.frozen_rows == 1 and q.widths and q.cf_rules
-    assert len(sheets.STATUSES) == 11
+    assert {"Installed", "Built", "Exported"} <= set(sheets.STATUSES)
     # repair: damaged header is rewritten, data untouched
     b.tabs["Request Queue"][0][0] = "wrong"
     b.tabs["Request Queue"].append(["x"] + [""] * 8)
@@ -175,9 +177,9 @@ def test_poll_flow(client, tmp_path):
         return {"ok": True, "slug": "bohemian", "shortname": "bohemian", "qa_summary": "all good"}
 
     c = sheets.process_pending(client, proc, say=lambda *_: None, dirs=[lib])
-    assert c["installed"] == 1 and c["needs_audio"] == 1
+    assert c["built"] == 1 and c["needs_audio"] == 1 and c["installed"] == 0
     q = {r["title"]: r for r in client.read_queue()}
-    assert q["Bohemian Rhapsody"]["status"] == "Installed" and q["Bohemian Rhapsody"]["shortname"] == "bohemian"
+    assert q["Bohemian Rhapsody"]["status"] == "Built" and q["Bohemian Rhapsody"]["shortname"] == "bohemian"
     assert q["Missing Song"]["status"] == "Needs audio" and "Nobody" in q["Missing Song"]["qa_summary"]
     assert seen[0]["target_vocals"] is None and seen[0]["audio_path"].endswith("Bohemian Rhapsody.wav")
     assert client.backend.tabs["Library"][1][12] == "Factory"
@@ -187,7 +189,7 @@ def test_poll_flow(client, tmp_path):
     assert client.backend.calls == before
     _tone(lib / "Missing Song - Nobody.wav")
     sheets.process_pending(client, proc, say=lambda *_: None, dirs=[lib])
-    assert {r["title"]: r["status"] for r in client.read_queue()}["Missing Song"] == "Installed"
+    assert {r["title"]: r["status"] for r in client.read_queue()}["Missing Song"] == "Built"
 
 
 def test_poll_runner_missing_and_errors(client, tmp_path):
@@ -195,10 +197,11 @@ def test_poll_runner_missing_and_errors(client, tmp_path):
     _tone(lib / "A - B.wav")
     _add(client, "A", "B")
     msgs = []
-    sheets.process_pending(client, None, say=msgs.append, dirs=[lib])   # rb3f.runner may not exist yet
+    def unavailable(req):
+        raise sheets.RunnerUnavailable("not available")
+    sheets.process_pending(client, unavailable, say=msgs.append, dirs=[lib])
     st = client.read_queue()[0]["status"]
-    if not any("unavailable" in m for m in msgs):
-        pytest.skip("rb3f.runner exists; default callback would really run")
+    assert any("unavailable" in m for m in msgs)
     assert st == "Queued"
     def boom(req): raise RuntimeError("kaput")
     sheets.process_pending(client, boom, say=lambda *_: None, dirs=[lib])
