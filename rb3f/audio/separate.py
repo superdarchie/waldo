@@ -12,6 +12,8 @@ this command, or by `rb3f beats`).
 """
 from __future__ import annotations
 
+import shutil
+
 import json
 import os
 import subprocess
@@ -137,6 +139,7 @@ def separate(slug: str, model: str = "roformer", karaoke: bool = True, drumsep: 
     for f in list((work / "six").glob("*.wav")) + [work / "voc_in.wav", work / "drums_in.wav"]:
         f.unlink(missing_ok=True)
     inp.unlink(missing_ok=True)
+    shutil.rmtree(work, ignore_errors=True)      # separator scratch: about 1 GB per song, never read again
     config.save_json(p.raw / "separation.json", {"six_model": six_model, **summary})
     if p.beatgrid.exists():
         materialize(slug)

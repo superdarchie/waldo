@@ -796,6 +796,17 @@ def resolve_crossovers(gems: dict[int, str], tm: TempoMap) -> int:
 
 
 # ============================================================================ main
+def cut_after_music_end(hits: list[dict], music_end) -> tuple[list[dict], int]:
+    """Nothing is charted after the music has ended: a click or pop in the dead air after a fade
+    is detected as a drum hit like any other. Hits within the validator's grace period after the
+    beat grid's music_end are kept (a real final hit just past the estimate; it gets a warning)."""
+    if not music_end:
+        return hits, 0
+    from rb3f.chart.five_qa import MUSIC_END_GRACE_S
+    kept = [h for h in hits if h["t"] <= float(music_end) + MUSIC_END_GRACE_S]
+    return kept, len(hits) - len(kept)
+
+
 def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=None, sections_json=None,
                  beatgrid=None, stem_onsets=None, song_dir=None) -> dict:
     """Drums Expert for a song. Analysis dicts may be passed directly (tests).
@@ -832,6 +843,11 @@ def build_expert(slug: str, tempo_map: TempoMap, analysis_dir=None, drums_json=N
             hits = sorted(new, key=lambda h: h["t"])
             report["refine"] = rinfo
     report["stem_evidence"] = bool(ev and ev.ok)
+
+    hits, dropped = cut_after_music_end(hits, bg.get("music_end"))
+    report["after_music_end_dropped"] = dropped
+    if not hits:
+        return {"X": [], "report": {**report, "error": "no drum hits"}}
 
     last_sec = max(h["t"] for h in hits) + 2.0
     end_tick = tm.bar_start_tick(tm.bar_of(tm.sec_to_tick(last_sec)) + 2)
