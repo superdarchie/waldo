@@ -1,0 +1,80 @@
+// Run only in a signed-in desktop tab paired to the local factory. The private
+// loopback credential stays in this tab and never travels to the hosted API.
+window.songbook = (() => {
+  const marker = location.hash.match(/^#factory=(\d{1,5})\.([\w-]{32})$/);
+  if (marker) {
+    sessionStorage.setItem("pairedFactory",marker[1]+"."+marker[2]);
+    history.replaceState(null,"",location.pathname);
+  }
+  const pairing = sessionStorage.getItem("pairedFactory");
+  let linked = false, canInstall = false, lastLibrary = 0;
+  const headers = {"X-Songbook":"1"};
+  async function bridge(path, body) {
+    const [port,token] = pairing.split(".");
+    const r = await fetch("http://127.0.0.1:"+Number(port)+"/api/link"+path, {
+      method:body?"POST":"GET",body,headers:{Authorization:"Bearer "+token},redirect:"error"});
+    if (!r.ok) throw Error((await r.json()).error || "Local request failed.");
+    return r.json();
+  }
+  async function exchange() {
+    const el = document.getElementById("paired");
+    el.hidden = false;
+    try {
+      const pending = await fetch("/api/factory");
+      if (!pending.ok) throw Error("Sign in as the Songbook owner.");
+      let problem = "";
+      for (const job of await pending.json()) {
+        try {
+          if (job.install) {
+            await bridge("/install/"+job.attempt, new FormData());
+            continue;
+          }
+          const form = new FormData();
+          if (job.upload) {
+            const r = await fetch("/api/upload/"+job.attempt);
+            if (!r.ok) throw Error("Cannot retrieve this upload.");
+            for (const [k,v] of await r.formData()) if (["audio","lyrics","cover"].includes(k)) form.set(k,v);
+          }
+          form.set("items",JSON.stringify([job.item]));
+          form.set("cloud_id",job.attempt);
+          if (job.previous) form.set("previous",job.previous);
+          await bridge("/import",form);
+        } catch (e) { problem = e.message; }
+      }
+      const full = Date.now()-lastLibrary > 120000;
+      const snapshot = await bridge(full?"?library=1":"");
+      const report = await fetch("/api/report",{method:"POST",headers:{...headers,"Content-Type":"application/json"},
+        body:JSON.stringify(snapshot)});
+      if (!report.ok) throw Error("Cannot send status updates.");
+      if (full) lastLibrary = Date.now();
+      el.textContent = problem || "This tab connects the factory. Leave it open while processing songs.";
+    } catch (e) {
+      el.textContent = "Factory sync paused. Open the current pairing link on the home computer and allow local network access. " + e.message;
+    } finally { setTimeout(exchange,15000); }
+  }
+  return {
+    status(info) {
+      canInstall = info.canInstall;
+      const el = document.getElementById("connection");
+      el.hidden = false;
+      el.replaceChildren();
+      const strong=document.createElement("strong"), text=document.createElement("small");
+      strong.textContent = info.worker ? "Factory online" : "Factory offline";
+      text.textContent = info.worker ? "PS3 · "+info.console+" · Requests sync automatically" :
+        "You can still add songs. Processing starts when the home computer connects.";
+      el.append(strong,text);
+      document.getElementById("source").textContent = info.worker?"Shared queue · Factory connected":"Shared queue · Saved until the factory reconnects";
+      if (pairing && info.owner && !linked) { linked=true; exchange(); }
+    },
+    actions(row) {
+      if (!canInstall || !["Built","Install failed"].includes(row.status) || !/^[0-9a-f-]{36}$/.test(row.attempt)) return "";
+      return '<button data-install="'+row.attempt+'">Install on PS3</button>';
+    },
+    async install(id,refresh) {
+      if (!confirm("Install this validated package on the home PS3 now? Leave the console at the XMB.")) return;
+      const r = await fetch("/api/install/"+id,{method:"POST",headers});
+      if (!r.ok) alert((await r.json()).error);
+      await refresh();
+    }
+  };
+})();

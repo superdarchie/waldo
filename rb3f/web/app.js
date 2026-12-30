@@ -3,7 +3,8 @@ const $ = id => document.getElementById(id);
 const parts = ["guitar", "bass", "drums", "keys", "vocals"];
 const filters = ["genre", "part", "focus", "vocals", "state"];
 const form = $("form"), fields = form.elements;
-const key = location.hash.slice(1) || sessionStorage.getItem("waldo");
+const hosted = Boolean(window.songbook);
+const key = !hosted && (location.hash.slice(1) || sessionStorage.getItem("waldo"));
 if (key) {
   sessionStorage.setItem("waldo", key);
   history.replaceState(null, "", location.pathname);
@@ -19,7 +20,7 @@ const label = s => s[0].toUpperCase() + s.slice(1);
 const count = (n, word) => n + " " + word + (n === 1 ? "" : "s");
 
 async function api(path, body, blob = false) {
-  const r = await fetch("/api/" + path, {headers:{Authorization:"Bearer " + key}, body, method:body ? "POST" : "GET"});
+  const r = await fetch("/api/" + path, {headers:hosted ? {"X-Songbook":"1"} : {Authorization:"Bearer " + key}, body, method:body ? "POST" : "GET"});
   if (!r.ok) {
     const problem = await r.json().catch(() => ({}));
     throw Error(problem.error || "Waldo could not finish this request. Refresh to check the queue.");
@@ -36,6 +37,7 @@ async function refresh() {
     queue = requests;
     $("source").textContent = (library.mode === "google" ? "Google Sheets" : "Local queue") +
       (library.worker ? " · Auto-processing on" : " · Worker paused");
+    if (hosted) window.songbook.status(library);
     $("waiting").textContent = queue.filter(r => !["Installed","Built","Exported"].includes(r.status)).length || "";
     const genre = $("genre").value;
     $("genre").length = 1;
@@ -123,7 +125,7 @@ function renderSongs() {
   if (!selected.length) {
     $("songs").innerHTML = songs.length ?
       empty("No matches", "Try a different title or clear your filters.", "Clear filters", "reset") :
-      empty("Your first track starts here", "Request a song or sync your PS3 library on the factory computer.", "Request a song", "new");
+      empty("Your first track starts here", "Add a title to the queue or upload a recording to start a new chart.", "Request a song", "new");
     return;
   }
   $("songs").innerHTML = '<div class="head row"><span>Song / Artist</span><span>Genre</span><span>Difficulty</span><span>Vocals</span></div>' +
@@ -167,6 +169,7 @@ function renderQueue() {
       <span class="badge ${needs || failed ? "warn" : complete ? "good" : ""}">${escapeHTML(r.status || "Queued")}</span></div>
       <p>${join(r.artist,r.mode,r.updated)}</p><p>${escapeHTML(r.qa_summary)}</p>
       ${reference ? `<p><a href="${escapeHTML(r.reference)}" target="_blank" rel="noreferrer">Check suggested studio version ↗</a></p>` : ""}
+      ${hosted ? window.songbook.actions(r) : ""}
       ${needs || failed ? `<button data-retry="${queue.length-1-i}">${needs ? "Attach file" : "Retry request"}</button>` : ""}</article>`;
   }).join("") || empty("The queue is empty", "Add a song here or paste a list of requests.", "New request", "new");
 }
@@ -178,7 +181,7 @@ function formState() {
   $("single").hidden = batch;
   fields.title.readOnly = fields.artist.readOnly = Boolean(retry);
   fields.title.required = !batch;
-  fields.artist.required = !batch && !media;
+  fields.artist.required = false;
   fields.lines.required = batch;
   $("extras").hidden = media;
   $("files").hidden = batch || (retry && retry.status !== "Needs audio");
@@ -186,8 +189,9 @@ function formState() {
   $("sidecars").hidden = media || !fields.audio.files.length;
   $("hint").textContent = batch ? "Up to 50 songs. Waldo searches your music folders." :
     retry && !fields.audio.required ? "Resume from the first unfinished factory stage." :
-    fields.audio.required || fields.audio.files.length ? "Upload files you own, up to 300 MB total." :
-    "Leave the file blank to search your music folders.";
+    fields.audio.required || fields.audio.files.length ?
+      (hosted ? "Up to 24 MB. Uploads stay private until the factory receives them." : "Upload files you own, up to 300 MB total.") :
+    "Waldo searches your music folders and connected Drive for the recording. Attach a file to choose a specific version.";
 }
 function openEntry(row = null) {
   form.reset();
@@ -231,6 +235,7 @@ form.addEventListener("submit", async event => {
         if (!$("sidecars").hidden && fields[name].files[0]) data.set(name, fields[name].files[0]);
       }
     }
+    if (retry && hosted) data.set("attempt",retry.attempt);
     await api(retry ? "queue/" + retry.row_id + "/retry" : "queue", data);
     $("entry").close();
     go(true);
@@ -260,9 +265,10 @@ document.addEventListener("click", e => {
   if (btn.dataset.action === "new") openEntry();
   if (btn.dataset.action === "reset") clearFilters();
   if (btn.dataset.index != null) detail(songs[btn.dataset.index]);
+  if (btn.dataset.install && hosted) window.songbook.install(btn.dataset.install, refresh);
   if (btn.dataset.retry != null) openEntry(queue[btn.dataset.retry]);
 });
 refresh();
 setInterval(() => {
-  if (showingQueue && !document.hidden && !$("entry").open) refresh();
+  if ((hosted || showingQueue) && !document.hidden && !$("entry").open) refresh();
 }, 20000);

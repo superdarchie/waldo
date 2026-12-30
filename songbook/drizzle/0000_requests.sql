@@ -1,0 +1,11 @@
+CREATE TABLE requests (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, attempt TEXT NOT NULL UNIQUE, previous TEXT,
+ payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Queued', updated TEXT NOT NULL,
+ qa_summary TEXT NOT NULL DEFAULT '', shortname TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '',
+ attachment INTEGER NOT NULL DEFAULT 0, received INTEGER NOT NULL DEFAULT 0,
+ install_until INTEGER NOT NULL DEFAULT 0
+);
+--> statement-breakpoint
+CREATE TABLE factory (
+ id INTEGER PRIMARY KEY, seen INTEGER NOT NULL, console TEXT NOT NULL, installs INTEGER NOT NULL
+);

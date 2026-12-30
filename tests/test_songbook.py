@@ -177,7 +177,7 @@ def test_phone_api(client, phone):
     assert "private" not in phone.get("/api/queue", headers=AUTH).text
 
 
-@pytest.mark.parametrize("bad", [{"title": "missing artist"}, {"title": "=1", "artist": "B"},
+@pytest.mark.parametrize("bad", [{"title": " "}, {"title": "=1", "artist": "B"},
                                 {"title": "Track", "artist": "B", "audio_file": "bad.wav"}])
 def test_phone_rejects_bad_batches(client, phone, bad):
     items = json.dumps([dict(title="First", artist="Me"), bad])

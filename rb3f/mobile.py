@@ -1,4 +1,4 @@
-"""Phone-friendly access to the existing queue. No deployment or general file server."""
+"""Phone-friendly access to the existing queue. Optional owner link to hosted Songbook."""
 from __future__ import annotations
 
 import hmac
@@ -39,8 +39,9 @@ def _items():
             row[key] = value.strip()
             if row[key].startswith(("=", "+", "-", "@")):
                 abort(400, "Spreadsheet formula prefixes are not allowed.")
-        if not row.get("title") or (row.get("mode", "Song") != "Media" and not row.get("artist")):
-            abort(400, "Enter a title and artist for every song.")
+        if not row.get("title"):
+            abort(400, "Enter a title for every request.")
+        row.setdefault("artist", "")
         if (row.get("mode", "Song") not in intake.MODES or row.get("target_vocals", "Auto") not in sheets.TARGET_VOCALS
                 or row.get("vocal_gender", "") not in sheets.VOCAL_GENDERS):
             abort(400, "Check the mode and vocal settings.")
@@ -87,12 +88,14 @@ def _upload(row, folder):
     return destination
 
 
-def create_app(client, token: str, worker: bool):
+def create_app(client, token: str, worker: bool, connect=False, allow_install=False):
     app = Flask(__name__, static_folder="web", static_url_path="/assets")
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD
 
     @app.before_request
     def check_key():
+        if request.method == "OPTIONS":
+            return "", 204
         if request.path.startswith("/api/") and not hmac.compare_digest(
                 request.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
             abort(401, "Open the private link or scan the current QR code on the factory computer.")
@@ -116,8 +119,7 @@ def create_app(client, token: str, worker: bool):
     def index():
         return app.send_static_file("index.html")
 
-    @app.get("/api/library")
-    def library():
+    def songs_for_phone():
         songs = []
         for record in catalog.records():
             item = {key: record.get(key) for key in PUBLIC_FIELDS}
@@ -125,7 +127,11 @@ def create_app(client, token: str, worker: bool):
             if slug and Path(slug).name == slug and slug != ".." and (config.song_dir(slug) / "onyx/cover.png").is_file():
                 item["cover"] = slug
             songs.append(item)
-        return jsonify(songs=songs, mode=client.mode, worker=worker)
+        return songs
+
+    @app.get("/api/library")
+    def library():
+        return jsonify(songs=songs_for_phone(), mode=client.mode, worker=worker)
 
     @app.get("/api/cover/<slug>")
     def artwork(slug):
@@ -144,13 +150,33 @@ def create_app(client, token: str, worker: bool):
     def queue():
         return jsonify([{k: r[k] for k in QUEUE_FIELDS} for r in client.read_queue()])
 
+    if connect:
+        from rb3f import connected
+
+        connected.register(app, client, allow_install, songs_for_phone)
+
+        @app.post("/api/link/import")
+        def receive():
+            cloud_id = request.form.get("cloud_id", "")
+            if not connected.ID.fullmatch(cloud_id):
+                abort(400, "Invalid request identifier.")
+            with client.lock:
+                existing = {r["cloud_id"]: r for r in client.read_queue() if r["cloud_id"]}
+                if cloud_id in existing:
+                    return jsonify(added=0)
+                return submit(cloud_id=cloud_id, previous=existing.get(request.form.get("previous")))
+
     @app.post("/api/queue")
     @app.post("/api/queue/<int:row_id>/retry")
-    def submit(row_id=None):
+    def submit(row_id=None, cloud_id=None, previous=None):
         rows = _items()
-        if len(rows) > 1 and (row_id is not None or request.files):
+        if len(rows) > 1 and (row_id is not None or request.files or cloud_id):
             abort(400, "Attach files to one request at a time.")
         row = rows[0]
+        if cloud_id:
+            row["cloud_id"] = cloud_id
+            if previous:
+                row_id = previous["row_id"]
         upload = None
         if request.files:
             staging = config.ROOT / "tmp"
@@ -163,7 +189,7 @@ def create_app(client, token: str, worker: bool):
             if row_id is None:
                 client.add_requests(rows)
             else:
-                client.retry(row_id, row["title"], row.get("artist", ""), row.get("audio_file"))
+                client.retry(row_id, row["title"], row.get("artist", ""), row.get("audio_file"), cloud_id=cloud_id)
         except ValueError as e:
             if upload:
                 shutil.rmtree(upload)
@@ -178,10 +204,25 @@ def serve(client, args):
     import waitress
 
     token = secrets.token_urlsafe(24)
-    app = create_app(client, token, worker=not args.no_worker)
+    if (args.allow_install or args.open_browser) and not args.connect:
+        raise SystemExit("--allow-install and --open-browser require --connect")
+    if args.connect and (args.lan or args.no_worker):
+        raise SystemExit("--connect needs the local worker and runs on loopback only")
+    app = create_app(client, token, worker=not args.no_worker, connect=args.connect, allow_install=args.allow_install)
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = waitress.create_server(app, host=host, port=args.port, max_request_body_size=MAX_UPLOAD)
     print(f"Open Waldo on this computer: http://127.0.0.1:{args.port}/#{token}")
+    if args.connect:
+        from rb3f.connected import ORIGIN
+        if not config.ONYX.is_file():
+            print("Onyx wasn't found. Install it before building PS3 packages. See docs/BUILD_NOTES.md.")
+        print("Open this private pairing link on this computer only, sign in and leave the tab open:")
+        link = f"{ORIGIN}/#factory={args.port}.{token}"
+        print(link, flush=True)
+        if args.open_browser:
+            import webbrowser
+
+            webbrowser.open_new_tab(link)
     if args.lan:
         print("Private link grants queue and upload access. Use only on trusted Wi-Fi (HTTP).")
         try:

@@ -188,12 +188,14 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
         existing = (sd / "song.json").exists()
         if not existing:
             from rb3f.audio.ingest import new_song
+            from rb3f.sheets import inferred_artist
 
-            slug = new_song(audio_path, title, artist, genre=genre or None, vocal_gender=vocal_gender or None) or slug
+            credit = artist or inferred_artist(Path(audio_path), title)
+            slug = new_song(audio_path, title, credit, slug=slug, genre=genre or None, vocal_gender=vocal_gender or None) or slug
             res["slug"] = slug
         song = config.load_song(slug)
         if any((song.get(k) or "").casefold() != (v or "").casefold()
-               for k, v in (("title", title), ("artist", artist))):
+               for k, v in (("title", title), ("artist", artist)) if v):
             raise ValueError(f"Name collision with another project in songs/{slug}. Choose a distinct title.")
         if existing and song.get("source_file") and audio_path and Path(audio_path).is_file():
             previous = sd / song["source_file"]

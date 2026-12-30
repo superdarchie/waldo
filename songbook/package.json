@@ -1,0 +1,1 @@
+{"name":"waldo-songbook","private":true,"type":"module","scripts":{"dev":"node build.mjs && node dev.mjs","test":"node --test test.mjs","build":"node build.mjs"}}

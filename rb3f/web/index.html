@@ -27,6 +27,8 @@
     <button id="library" aria-pressed="true">Library</button>
     <button id="requests" aria-pressed="false">Requests <small id="waiting"></small></button>
   </nav><button id="reload" class="icon" aria-label="Refresh"><svg><use href="#refresh"/></svg></button></div>
+  <div id="connection" hidden></div>
+  <div id="paired" hidden></div>
   <div id="alert" role="alert" hidden></div>
   <section id="browse">
     <h1>Song library</h1>
@@ -60,7 +62,7 @@
     <label id="many"><input type="checkbox" id="batch">Add several songs</label>
     <div id="single">
       <label>Title<input name="title" required maxlength="180" autocomplete="off"></label>
-      <label>Artist<input name="artist" required maxlength="180" autocomplete="off"></label>
+      <label>Artist · optional<input name="artist" maxlength="180" autocomplete="off"></label>
     </div>
     <label id="lines" hidden>One per line, artist first
       <textarea rows="5" name="lines" placeholder="Artist - Title"></textarea>

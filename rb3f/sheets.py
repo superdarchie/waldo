@@ -2,7 +2,7 @@
 
 Flow: the user types a song (title, artist) on the *Request Queue* tab. `sheets poll` looks
 for an audio file the user already owns (see `find_audio`), runs the pipeline and advances the
-Status column. The factory never downloads recordings or lyrics; no audio -> `Needs audio`.
+Status column. Optionally import from the owner's shared Drive folder. No audio -> `Needs audio`.
 
 Storage is abstracted behind a tiny backend interface (see `rb3f.queue_local`), implemented by
 `GspreadBackend` (Google) and `LocalBackend` (CSV files). Tests inject an in-memory fake.
@@ -42,7 +42,7 @@ from rb3f.queue_local import LocalBackend, TabSpec
 # --------------------------------------------------------------------------- layout
 
 STATUSES = ["Queued", "Needs audio", "Separating", "Analyzing", "Charting", "QA Failed",
-            "QA Passed", "Building", "Deploying", "Installed", "Error", "Built", "Exported"]
+            "QA Passed", "Building", "Deploying", "Installed", "Error", "Built", "Exported", "Install failed"]
 PENDING = {"", "Queued", "Needs audio"}
 
 LIBRARY_HEADERS = ["Song Title", "Artist", "Album", "Year", "Shortname", "Song ID", "Guitar", "Bass",
@@ -50,7 +50,7 @@ LIBRARY_HEADERS = ["Song Title", "Artist", "Album", "Year", "Shortname", "Song I
                    "Genre", "Harmony", "Busiest", "Solos", "Length", "State", "Sections",
                    "Expert notes (G/B/D/K/V)", "Distinct (G/B/D/K/V)", "Notes/s (G/B/D/K/V)", "Lyrics"]
 QUEUE_HEADERS = ["Song Title", "Artist", "Audio File (optional)", "Target Vocals", "Notes", "Status",
-                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)", "Genre", "Mode", "Studio reference"]
+                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)", "Genre", "Mode", "Studio reference", "Cloud request"]
 # New columns go at the end so that `sheets setup` can upgrade an existing queue tab
 # without moving the data of older rows (the header row is rewritten in place).
 TARGET_VOCALS = ["Auto", "1", "2", "3"]
@@ -78,7 +78,7 @@ def queue_spec(name="Request Queue") -> TabSpec:
              ("Status", "Needs audio", _AMBER, None), ("Status", "Error", _RED, None),
              ("Status", "QA Failed", _RED, None), ("Status", "Queued", _GREY, None)]
     rules += [("Status", s, _BLUE, None) for s in ("Separating", "Analyzing", "Charting", "Building", "Deploying")]
-    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120, 115, 120, 280],
+    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120, 115, 120, 280, 220],
                    dropdown_col="Status", dropdown_values=STATUSES, cf_rules=rules,
                    dropdowns={"Mode": intake.MODES, "Target Vocals": TARGET_VOCALS,
                               "Vocal Gender (optional)": VOCAL_GENDERS[1:]})
@@ -230,7 +230,7 @@ class SheetClient:
             ("target_vocals", "Target Vocals"), ("notes", "Notes"), ("status", "Status"),
             ("qa_summary", "QA Summary"), ("shortname", "Shortname"), ("updated", "Updated"))}
         for key, label in (("vocal_gender", "Vocal Gender"), ("genre", "Genre"), ("mode", "Mode"),
-                           ("reference", "Studio reference")):
+                           ("reference", "Studio reference"), ("cloud_id", "Cloud request")):
             if any(h.startswith(label) for h in headers):
                 idx[key] = self._col(headers, label)
         out = []
@@ -241,6 +241,7 @@ class SheetClient:
             rec.setdefault("vocal_gender", "")
             rec.setdefault("genre", "")
             rec.setdefault("reference", "")
+            rec.setdefault("cloud_id", "")
             rec["mode"] = rec.get("mode") or "Song"
             rec["row_id"] = n
             out.append(rec)
@@ -257,7 +258,10 @@ class SheetClient:
         headers, table = self._table(self.q_spec)
         if expected is not None:
             cells = table[row_id - 2] if 2 <= row_id <= len(table) + 1 else []
-            for field, label in (("title", "Song Title"), ("artist", "Artist"), ("audio_file", "Audio File")):
+            checks = [("title", "Song Title"), ("artist", "Artist"), ("audio_file", "Audio File")]
+            if expected.get("cloud_id"):
+                checks.append(("cloud_id", "Cloud request"))
+            for field, label in checks:
                 i = self._col(headers, label)
                 if (cells[i].strip() if i < len(cells) else "") != expected[field]:
                     raise SheetsError("Request changed while processing. Refresh the queue before retrying.")
@@ -287,7 +291,8 @@ class SheetClient:
                    "Audio File (optional)": item.get("audio_file", ""), "Target Vocals": item.get("target_vocals", "Auto"),
                    "Status": "Queued", "Updated": _now(), "Notes": item.get("notes", ""),
                    "Vocal Gender (optional)": _parse_gender(item.get("vocal_gender")) or "",
-                   "Mode": item.get("mode", "Song"), "Genre": item.get("genre", "")}
+                   "Mode": item.get("mode", "Song"), "Genre": item.get("genre", ""),
+                   "Cloud request": item.get("cloud_id", "")}
             rows.append([row.get(h, "") for h in self.q_spec.headers])
         with self.lock:
             tab = self.q_spec.name
@@ -298,7 +303,7 @@ class SheetClient:
                 self.backend.write_rows(tab, n, rows)
             return n
 
-    def retry(self, row_id, title, artist, audio_file=None):
+    def retry(self, row_id, title, artist, audio_file=None, *, cloud_id=None):
         with self.lock:
             old = next((r for r in self.read_queue() if r["row_id"] == row_id), None)
             if not old or (old["title"], old["artist"]) != (title, artist) or old["status"] not in {
@@ -307,6 +312,9 @@ class SheetClient:
             updates = {"Status": "Queued", "QA Summary": "", "Updated": _now()}
             if audio_file:
                 updates["Audio File"] = audio_file
+            if cloud_id:
+                updates["Cloud request"] = cloud_id
+                updates["Shortname"] = ""
             self.backend.update_cells(self.q_spec.name, [
                 (row_id, self._col(self.q_spec.headers, k) + 1, v) for k, v in updates.items()])
 
@@ -642,12 +650,19 @@ def find_audio(title: str, artist: str, hint: str | None = None, dirs: list[Path
         if f.is_symlink():
             continue
         sc, why = score_candidate(f, title, artist)
+        if sc > 0 and not artist:
+            tag, _ = _tags(f)
+            name = (tag or f.stem.split(" - ", 1)[-1]).strip().casefold()
+            if name != title.strip().casefold():
+                continue
         if sc > 0 and allowed(f):
             try:
                 size = f.stat().st_size
             except OSError:
                 size = 0
             scored.append((sc, -_EXT_PREF.get(f.suffix.lower(), 99), size, f, why))
+    if not artist and len(scored) > 1:
+        return AudioMatch(None, "Multiple matches. Attach the recording or specify the artist.")
     if scored:
         scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
         sc, _, _, f, why = scored[0]
@@ -674,6 +689,19 @@ def default_process_request(row: dict):
     return run_request(row)
 
 
+def inferred_artist(src: Path, title: str) -> str:
+    """The builder requires an artist even for title-only requests."""
+    _, artist = _tags(src)
+    if not artist:
+        name = src.stem
+        if src.parent.parent == _cfg.INPUT / "drive":
+            name = Path(_cfg.load_json(src.with_name("drive.json"), {}).get("name", "")).stem
+        prefix, separator, track = name.partition(" - ")
+        if separator and _norm(track) == _norm(title):
+            artist = prefix
+    return artist.strip() or "Unknown Artist"
+
+
 def _parse_vocals(s: str):
     return int(s) if s.strip() in ("1", "2", "3") else None
 
@@ -695,10 +723,23 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
             counts["failed"] += 1
             continue
         m = find_audio(row["title"], row["artist"], row["audio_file"], dirs=dirs)
+        if (m.path is None and not row["audio_file"] and dirs is None
+                and not m.explanation.startswith("Multiple")):
+            from rb3f.drive import fetch
+
+            try:
+                src = fetch(row["title"], row["artist"], _cfg.load_config())
+            except Exception as e:
+                update("Error", qa_summary=f"Google Drive import failed ({type(e).__name__}). Check folder access.")
+                counts["failed"] += 1
+                continue
+            if src:
+                m = AudioMatch(src, "imported from shared Google Drive", 100)
         if m.path is None:
             counts["needs_audio"] += 1
-            note = (m.explanation if row["audio_file"] else
-                    f'No studio match for {row["title"]} by {row["artist"]}. Add a file in Waldo or your library.')
+            name = row["title"] + (" by " + row["artist"] if row["artist"] else "")
+            note = (m.explanation if row["audio_file"] or m.explanation.startswith("Multiple") else
+                    f"No unique recording found for {name}. Attach your file or add it to your library.")
             link = ""
             if row["mode"] != "Media" and not row["reference"] and not row["audio_file"]:
                 link = references.lookup(row["title"], row["artist"])
@@ -743,7 +784,8 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
             if row["mode"] == "Song + MP3":
                 summary += f" · dist/media/{mp3.name}"
             update(status, qa_summary=summary, shortname=res.get("shortname") or "")
-            client.archive_factory({**res, "state": status, "title": row["title"], "artist": row["artist"]})
+            client.archive_factory({**res, "state": status, "title": row["title"],
+                                    "artist": row["artist"] or res.get("artist", "")})
             counts[status.lower()] += 1
         else:
             st = res.get("status")
@@ -804,6 +846,9 @@ def _cmd_poll(args):
                 for row in c.read_queue():
                     if row["status"] in ("Separating", "Analyzing", "Charting", "Building"):
                         c.set_status(row["row_id"], "Queued", "Resuming interrupted build", expected=row)
+                    if row["cloud_id"] and row["status"] == "Deploying":
+                        c.set_status(row["row_id"], "Install failed",
+                                     "Installation interrupted. Check the PS3 before retrying.", expected=row)
             if args.sheets_cmd == "serve":
                 from rb3f.mobile import serve
                 return serve(c, args)
@@ -861,4 +906,7 @@ def register(subparsers) -> None:
                 sp.set_defaults(once=False)
                 sp.add_argument("--port", type=int, default=8765)
                 sp.add_argument("--lan", action="store_true", help="allow phones on trusted private Wi-Fi (HTTP)")
+                sp.add_argument("--connect", action="store_true", help="link this computer to private hosted Songbook")
+                sp.add_argument("--open-browser", action="store_true", help="open the --connect pairing link on this PC")
+                sp.add_argument("--allow-install", action="store_true", help="allow owner-confirmed PS3 installs with --connect")
                 sp.add_argument("--no-worker", action="store_true", help="browse and queue without starting builds")
