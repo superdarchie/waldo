@@ -22,7 +22,8 @@ in `research/rb3_authoring_reference.md`; measured norms from 115 Harmonix chart
    motion ever conflict, motion wins.
 4. **The chart has an arc.** Verses breathe, pre-choruses lean in, choruses are the densest and
    widest, bridges change the hand shape, the last chorus peaks. Check per-section density with
-   `tab show --stats`: if every section has the same notes-per-second the arc is missing.
+   `python -m rb3f stats <slug> --part <p>`: if every section has the same notes-per-second the
+   arc is missing.
 5. **Hands stay comfortable.** No awkward stretches below Expert, no jumps across the neck at
    speed without a reason, drums always playable by two hands and one foot without crossing.
 6. **Moments are marked.** Big hits get chords or crashes, held notes get sustains, a featured lick
