@@ -90,8 +90,8 @@ body:has(dialog[open]) {overflow:hidden}
 label {font-weight:600;font-size:14px;display:block;margin:16px 0 0;min-width:0}
 label input,label select,textarea {background:var(--base);display:block;width:100%;margin-top:6px;font-size:16px;font-weight:400}
 textarea {padding:12px;resize:vertical}
-#many {gap:10px}
-#many input {width:20px;min-height:20px;accent-color:var(--mint);margin:0}
+#many,#approve {display:flex;align-items:center;gap:10px}
+#many input,#approve input {width:20px;min-height:20px;accent-color:var(--mint);margin:0}
 .pair {gap:10px}
 .pair label {flex:1}
 details {margin-top:16px}

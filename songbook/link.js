@@ -7,7 +7,7 @@ window.songbook = (() => {
     history.replaceState(null,"",location.pathname);
   }
   const pairing = sessionStorage.getItem("pairedFactory");
-  let linked = false, canInstall = false, lastLibrary = 0;
+  let linked = false, owner = false, canInstall = false, lastLibrary = 0;
   const headers = {"X-Songbook":"1"};
   async function bridge(path, body) {
     const [port,token] = pairing.split(".");
@@ -54,21 +54,33 @@ window.songbook = (() => {
   }
   return {
     status(info) {
+      owner = info.owner;
       canInstall = info.canInstall;
       const el = document.getElementById("connection");
       el.hidden = false;
       el.replaceChildren();
       const strong=document.createElement("strong"), text=document.createElement("small");
       strong.textContent = info.worker ? "Factory online" : "Factory offline";
-      text.textContent = info.worker ? "PS3 · "+info.console+" · Requests sync automatically" :
+      text.textContent = info.worker ? "PS3 · "+info.console+(info.console==="At XMB" && info.inventory ? " · "+info.inventory : "") :
         "You can still add songs. Processing starts when the home computer connects.";
       el.append(strong,text);
       document.getElementById("source").textContent = info.worker?"Shared queue · Factory connected":"Shared queue · Saved until the factory reconnects";
       if (pairing && info.owner && !linked) { linked=true; exchange(); }
     },
     actions(row) {
-      if (!canInstall || !["Built","Install failed"].includes(row.status) || !/^[0-9a-f-]{36}$/.test(row.attempt)) return "";
+      if (!/^[0-9a-f-]{36}$/.test(row.attempt)) return "";
+      if (row.approvedUntil) {
+        const time = new Date(row.approvedUntil).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
+        return "<p>PS3 installation approved until "+time+"</p>" +
+          (owner ? '<button data-cancel-install="'+row.attempt+'">Cancel approval</button>' : "");
+      }
+      if (!canInstall || !["Built","Install failed"].includes(row.status)) return "";
       return '<button data-install="'+row.attempt+'">Install on PS3</button>';
+    },
+    async cancel(id,refresh) {
+      const r = await fetch("/api/cancel-install/"+id,{method:"POST",headers});
+      if (!r.ok) alert((await r.json()).error);
+      await refresh();
     },
     async install(id,refresh) {
       if (!confirm("Install this validated package on the home PS3 now? Leave the console at the XMB.")) return;

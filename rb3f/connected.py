@@ -68,6 +68,29 @@ def register(app, client, allow_install, library):
     lock = threading.Lock()
     checked, state = float("-inf"), "Checking"
     cursor = 0
+    scan_due = 0
+    scanning = threading.Event()
+    refreshed = threading.Event()
+    scan_status = ""
+
+    def scan():
+        nonlocal scan_due, scan_status
+        con = None
+        try:
+            con = console()
+            ps3.refresh_songbook(con)
+            scan_status = "Library synced"
+            scan_due = time.monotonic() + 1800
+            refreshed.set()
+        except Exception as exc:
+            scan_status = "Check webMAN FTP and the RB3 game folder. Retrying in two minutes."
+            print(f"[songbook] PS3 scan: {exc}. Keeping the saved library.", flush=True)
+            scan_due = time.monotonic() + 120
+        finally:
+            if con:
+                con.close()
+            scanning.clear()
+            lock.release()
 
     @app.after_request
     def cors(response):
@@ -80,10 +103,17 @@ def register(app, client, allow_install, library):
 
     @app.get("/api/link")
     def report():
-        nonlocal checked, state, cursor
+        nonlocal checked, state, cursor, scan_due
         if not lock.locked() and time.monotonic() - checked > 45:
             state = probe()
             checked = time.monotonic()
+            if state != "At XMB":
+                scan_due = 0
+        # A large console scan can take minutes. Keep reporting the cached library
+        # and serialize FTP with package deployment, including the inventory write.
+        if state == "At XMB" and time.monotonic() >= scan_due and lock.acquire(blocking=False):
+            scanning.set()
+            threading.Thread(target=scan, name="ps3-library", daemon=False).start()
         rows = []
         for row in client.read_queue():
             if ID.fullmatch(row["cloud_id"]):
@@ -97,11 +127,16 @@ def register(app, client, allow_install, library):
             cursor = 0
         batch = rows[cursor:cursor + 500]
         cursor += len(batch)
-        result = {"rows": batch, "console": state, "allow_install": allow_install}
-        if request.args.get("library"):
-            result["songs"] = library()
-            for item in result["songs"]:
+        result = {"rows": batch, "console": state, "allow_install": allow_install, "busy": lock.locked(),
+                  "inventory": "Reading PS3 song metadata…" if scanning.is_set() else scan_status}
+        if request.args.get("library") or refreshed.is_set():
+            refreshed.clear()
+            songs = library()
+            for item in songs:
                 item.pop("cover", None)
+            # A fresh checkout or offline console is not an authoritative empty library.
+            if songs:
+                result["songs"] = songs
         return jsonify(result)
 
     @app.post("/api/link/install/<cloud_id>")
@@ -117,6 +152,7 @@ def register(app, client, allow_install, library):
                 try:
                     install(client, row)
                 finally:
+                    refreshed.set()
                     lock.release()
             threading.Thread(target=run, name="ps3-install", daemon=False).start()
         except Exception:

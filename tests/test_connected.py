@@ -203,3 +203,74 @@ def test_let_it_grow_to_simulated_console(home, monkeypatch, scenario):
     else:
         assert status == "Install failed"
         assert not any("/install.ps3/" in path for path in console.http_log)
+
+
+def test_pairing_imports_installed_songs_and_keeps_cache_on_failure(home, monkeypatch):
+    tab, _, console = home
+    base = console.root / "dev_hdd0/game/BLUS30463/USRDIR"
+    for n in range(3):
+        folder = base / f"PACK{n}" / "songs"
+        folder.mkdir(parents=True)
+        (folder / "songs.dta").write_bytes(
+            f'(track{n} (name "Track {n}") (artist "Band") (song_id {500+n}) (rank (guitar 150)))'.encode())
+    reads = []
+    read = console.read
+
+    def record(path):
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(console, "read", record)
+    path = config.CORPUS / "library.json"
+    cached = [{"folder": "PACK0", "shortname": "track0", "title": "Old", "mid": "track0.mid"}]
+    config.save_json(path, cached)
+    for _ in range(200):
+        snapshot = tab.get("/api/link?library=1", headers=AUTH).json
+        if len(snapshot.get("songs", [])) == 3:
+            break
+        time.sleep(0.01)
+    assert sorted(r["title"] for r in snapshot["songs"]) == ["Track 0", "Track 1", "Track 2"]
+    assert all(r["state"] == "Installed" for r in snapshot["songs"])
+    assert len(reads) == 3 and all(p.endswith("/songs/songs.dta") for p in reads)
+    assert config.load_json(path)[0]["mid"] == "track0.mid"
+    assert console.http_log == ["/cpursx.ps3"]
+    previous = path.read_bytes()
+    monkeypatch.setattr(console, "read", lambda p: b"")
+    with pytest.raises(ps3.DeployError):
+        ps3.refresh_songbook(console)
+    assert path.read_bytes() == previous
+    monkeypatch.setattr(console, "read", lambda p: read(p) if "PACK1" in p else b"")
+    assert ps3.refresh_songbook(console) == 1
+    assert len(config.load_json(path)) == 3
+
+
+def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
+    tab, client, console = home
+    clock = SimpleNamespace(monotonic=lambda: 1000)
+    monkeypatch.setattr(connected, "time", clock)
+    page = console.root / "cpursx.html"
+    page.write_text("[ Exit ] BLUS30463 Rock Band 3 CPU: 60C")
+    report = tab.get("/api/link?library=1", headers=AUTH).json
+    assert report["console"] == "Game running" and not report.get("songs")
+    assert not (config.CORPUS / "library.json").exists()
+    page.write_text(console.XMB_PAGE)
+    clock.monotonic = lambda: 1050
+    import threading
+    started = threading.Event()
+    finish = threading.Event()
+
+    def scan(con):
+        started.set()
+        assert finish.wait(5)
+        return 3
+
+    monkeypatch.setattr(ps3, "refresh_songbook", scan)
+    try:
+        snapshot = tab.get("/api/link", headers=AUTH).json
+        assert started.wait(2)
+        assert "Reading PS3" in snapshot["inventory"]
+        submit(tab)
+        client.set_status(2, "Built")
+        assert tab.post("/api/link/install/" + JOB, headers=AUTH).status_code == 409
+    finally:
+        finish.set()

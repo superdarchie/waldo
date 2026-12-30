@@ -1,9 +1,10 @@
 // In-memory equivalents of the Worker bindings for local tests and preview only.
 import {DatabaseSync} from "node:sqlite";
-import {readFileSync} from "node:fs";
+import {readFileSync, readdirSync} from "node:fs";
 export function local() {
   const db = new DatabaseSync(":memory:"), files = new Map();
-  db.exec(readFileSync("drizzle/0000_requests.sql","utf8"));
+  for (const file of readdirSync("drizzle").filter(f=>f.endsWith(".sql")).sort())
+    db.exec(readFileSync("drizzle/"+file,"utf8"));
   const env = {
     FACTORY_OWNER: "owner@example.test",
     DB:{

@@ -493,6 +493,25 @@ def scan_library(con, usrdir: str) -> tuple[list[dict], list[str]]:
     return rows, errors
 
 
+def refresh_songbook(con) -> int:
+    """Import console metadata only. Background scans must never prune cached songs.
+
+    webMAN may return an empty LIST or a missing SIZE during a connection fault.
+    Leave explicit removal of stale entries to a manual full scan.
+    """
+    usrdir = f"{config.load_config()['ps3']['game_dir']}/USRDIR"
+    rows, errors = scan_library(con, usrdir)
+    if errors or not rows:
+        raise DeployError(f"PS3 scan returned {len(rows)} songs and {len(errors)} read errors")
+    path = config.CORPUS / "library.json"
+    old = config.load_json(path, default=[])
+    merged = merge_library(old, rows, replace_all=False)
+    if merged != old:
+        write_library(merged, path, path.with_suffix(".csv"))
+    log(f"Songbook read {len(rows)} songs from the PS3. Inventory now has {len(merged)} songs.")
+    return len(rows)
+
+
 def _library_paths(args) -> tuple[Path, Path]:
     j = Path(getattr(args, "library_json", None) or (config.CORPUS / "library.json"))
     return j, j.with_suffix(".csv")

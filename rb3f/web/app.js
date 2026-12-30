@@ -10,6 +10,7 @@ if (key) {
   history.replaceState(null, "", location.pathname);
 }
 let songs = [], queue = [], retry = null, showingQueue = false;
+let factory = {};
 const covers = new Map();
 const escapeHTML = s => String(s ?? "").replace(/[&<>"']/g, c =>
   ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
@@ -34,6 +35,7 @@ async function refresh() {
   try {
     const [library, requests] = await Promise.all([api("library"), api("queue")]);
     songs = library.songs;
+    factory = library;
     queue = requests;
     $("source").textContent = (library.mode === "google" ? "Google Sheets" : "Local queue") +
       (library.worker ? " · Auto-processing on" : " · Worker paused");
@@ -122,6 +124,16 @@ function renderSongs() {
     `${count(songs.length,"song")} · ${count(new Set(songs.map(s=>s.artist).filter(Boolean)).size,"artist")} · ${songs.filter(s=>s.harmony).length} with harmony` :
     `${selected.length} of ${count(songs.length, "song")} match`;
   lazyArt.disconnect();
+  if (hosted && !songs.length) {
+    $("summary").textContent = "Waiting for the first library sync";
+    const help = !factory.worker ?
+      "Run Start Songbook.cmd on the home computer. Sign in as the site owner, allow local network access and leave the pairing tab open." :
+      factory.console !== "At XMB" ?
+        "Turn on the PS3, check webMAN and return to the home screen. Waldo will check again automatically." :
+        "Keep the paired tab open. Waldo reads installed song metadata from webMAN. If the scan does not start, update the home factory and restart Songbook.";
+    $("songs").innerHTML = empty(factory.worker ? "Syncing your PS3 library" : "Connect your home factory",help,"Request a song","new");
+    return;
+  }
   if (!selected.length) {
     $("songs").innerHTML = songs.length ?
       empty("No matches", "Try a different title or clear your filters.", "Clear filters", "reset") :
@@ -185,6 +197,9 @@ function formState() {
   fields.lines.required = batch;
   $("extras").hidden = media;
   $("files").hidden = batch || (retry && retry.status !== "Needs audio");
+  $("approve").hidden = !factory.canApprove || batch || media || Boolean(retry);
+  if ($("approve").hidden) fields.install.checked = false;
+  $("approval-note").hidden = !fields.install.checked;
   fields.audio.required = retry?.status === "Needs audio";
   $("sidecars").hidden = media || !fields.audio.files.length;
   $("hint").textContent = batch ? "Up to 50 songs. Waldo searches your music folders." :
@@ -229,6 +244,10 @@ form.addEventListener("submit", async event => {
     }
     const data = new FormData();
     data.set("items", JSON.stringify(rows));
+    if (!$("approve").hidden && fields.install.checked) {
+      if (!confirm("Approve installation of “"+rows[0].title+"” on the home PS3 as soon as it passes validation and the console is at the XMB?")) return;
+      data.set("install","yes");
+    }
     if (!batch && fields.audio.files.length) {
       data.set("audio", fields.audio.files[0]);
       for (const name of ["lyrics","cover"]) {
@@ -266,6 +285,7 @@ document.addEventListener("click", e => {
   if (btn.dataset.action === "reset") clearFilters();
   if (btn.dataset.index != null) detail(songs[btn.dataset.index]);
   if (btn.dataset.install && hosted) window.songbook.install(btn.dataset.install, refresh);
+  if (btn.dataset.cancelInstall && hosted) window.songbook.cancel(btn.dataset.cancelInstall, refresh);
   if (btn.dataset.retry != null) openEntry(queue[btn.dataset.retry]);
 });
 refresh();
