@@ -188,7 +188,9 @@ def decide_spoken(phrases: list[dict], trk: dict) -> None:
         score = (FLAT_MID - flat) / 0.06 + (rate - RATE_MID) / 0.6
         spoken = (hinted or score > 1.0 or flat < FLAT_SPOKEN or (unst > 0.75 and flat < 0.5)
                   or voiced < 0.3)
-        if spoken and not hinted and rate < SPOKEN_MIN_RATE:
+        if spoken and not hinted and rate < SPOKEN_MIN_RATE and unst < 0.6:
+            # (a phrase whose pitch never settles - unstable >= 0.6 - stays a talky however slow:
+            # You're Welcome's slow spoken lines)
             # slow, held singing with heavy vibrato / scoops reads as "unheld"; speech and rap are
             # fast (reference talky phrases ~5.3 syl/s) - below SPOKEN_MIN_RATE it stays sung
             spoken = False
@@ -331,6 +333,15 @@ def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
                     st["silence_cut_s"] = st.get("silence_cut_s", 0.0) + (s["t1"] - s["t0"]) - (cut[1] - cut[0])
                     s["t0"], s["t1"] = cut
                 v = _voiced_idx(trk, s["t0"], s["t1"])
+                if VOWEL_ONSET and len(v) and _starts_unvoiced(s.get("text", "")):
+                    # RBN: the tube starts at the vowel, not the leading consonant. The aligner
+                    # starts a syllable at its first consonant; an unvoiced one (s, t, k, f, sh,
+                    # ch, h...) has no pitch, so the voice's first pitched frame is the vowel
+                    t_v = v[0] * HOP
+                    if 0.0 < t_v - s["t0"] <= VOWEL_MAX and s["t1"] - t_v >= MIN_SYL:
+                        st["vowel_shift_s"] = st.get("vowel_shift_s", 0.0) + (t_v - s["t0"])
+                        st["vowel_shifted"] = st.get("vowel_shifted", 0) + 1
+                        s["t0"] = t_v
                 if len(v):
                     end = max(s["t0"] + MIN_SYL, min(s["t1"], (v[-1] + 1) * HOP + TAIL_PAD))
                     st["trimmed_s"] += max(0.0, s["t1"] - end)
@@ -365,7 +376,20 @@ def trim_to_voicing(phrases: list[dict], trk: dict) -> dict:
     phrases[:] = keep_ph
     st["trimmed_s"] = round(st["trimmed_s"], 2)
     st["silence_cut_s"] = round(st.get("silence_cut_s", 0.0), 2)
+    if "vowel_shift_s" in st:
+        st["vowel_shift_s"] = round(st["vowel_shift_s"], 2)
     return st
+
+
+VOWEL_ONSET = True
+VOWEL_MAX = 0.15         # s: the longest leading unvoiced consonant moved off a tube
+
+
+def _starts_unvoiced(text: str) -> bool:
+    """Does the syllable's spelling start with a (possibly) unvoiced consonant? Vowels and voiced
+    consonants are pitched from their first frame, so for them the shift finds nothing to move."""
+    c = next((ch for ch in (text or "").lower() if ch.isalpha()), "")
+    return bool(c) and c not in "aeiouy"
 
 
 def fix_octaves(phrases: list[dict]) -> int:

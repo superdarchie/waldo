@@ -949,7 +949,7 @@ def test_slow_held_phrase_is_never_a_talky():
 
     trk["midi_s"] = trk["midi"].copy()
     w = {"text": "la", "t0": 1.0, "t1": 6.0, "syllables": [{"text": "la", "join": "", "t0": 1.0, "t1": 6.0, "voiced": True,
-                                                            "stable_frac": 0.1, "pitch_spread": 1.0}]}
+                                                            "stable_frac": 0.7, "pitch_spread": 1.0}]}
     ph = [{"t0": 1.0, "t1": 6.0, "words": [w]}]
     N.decide_spoken(ph, trk)
     assert ph[0]["spoken"] is False                      # 0.2 syllables/s: singing, however wobbly
@@ -1013,6 +1013,54 @@ def test_rbn_overdrive_rules():
     assert "vocal_od_harm1" in _rules(ch)
 
 
+def test_rbn_round9_lyric_rules():
+    # capitals inside phrases on a word that is lower case elsewhere (3 or more)
+    ph = [(1.0, 3.0), (3.2, 5.2)]
+    ns = [(1.1, 1.4, 60, "La", ""), (1.5, 1.8, 60, "Lo", ""), (1.9, 2.2, 60, "Lo", ""), (2.3, 2.6, 60, "Lo", ""),
+          (3.3, 3.6, 60, "Lo", ""), (3.7, 4.0, 60, "lo", ""), (4.1, 4.4, 60, "I", ""), (4.5, 4.8, 60, "Nu", "")]
+    assert "vocal_capital_mid" in _rules(_vchart(ph, ns))
+    ok = [(a, b, p, (l if k in (0, 4, 6, 7) else l.lower()), f) for k, (a, b, p, l, f) in enumerate(ns)]
+    assert "vocal_capital_mid" not in _rules(_vchart(ph, ok))       # I and a proper noun keep capitals
+    # ? / ! on most phrases
+    ph, ns = _lines(10)
+    ns = [(a, b, p, (l + "!" if k % 4 == 3 else l), f) for k, (a, b, p, l, f) in enumerate(ns)]
+    assert "vocal_exclaim_many" in _rules(_vchart(ph, ns))
+    ph, ns = _lines(10)
+    assert "vocal_exclaim_many" not in _rules(_vchart(ph, ns))
+    # a talky phrase of one syllable
+    ph, ns = _lines(2)
+    ch = _vchart(ph + [(6.0, 7.0)], ns + [(6.1, 6.5, None, "Hey", "#")])
+    assert "vocal_talky_short" in _rules(ch)
+
+
+def test_rbn_round9_harmony_rules():
+    ph, ns = _lines(2)
+    h2 = [(1.1, 1.4, 64, "La", ""), (1.5, 1.8, 64, "la", "")]
+    same = _vchart(ph, ns, harm2=h2, harm3=[(1.1, 1.4, 67, "la$", "")], harm1=ns)
+    diff = _vchart(ph, ns, harm2=h2, harm3=[(1.1, 1.4, 67, "nu$", "")], harm1=ns)
+    assert "harm_hidden_same" in _rules(same) and "harm_hidden_same" not in _rules(diff)
+    # HARM2 markers (its own, else HARM1's as the writer copies them) must hold every harmony note
+    out = _vchart(ph, ns, harm2=h2 + [(9.0, 9.3, 64, "ah", "")], harm1=ns)
+    assert "harm2_markers" in _rules(out)
+    assert "harm2_markers" not in _rules(same)
+
+
+def test_conversion_lowers_mid_phrase_capitals_merges_single_talkies_and_hides_only_different_words():
+    notes = [[0, 100, 60, "La", ""], [200, 100, 60, "Lo", ""], [400, 100, 60, "I'm", ""], [600, 100, 60, "Nu", ""],
+             [800, 100, 60, "lo", ""], [1000, 100, 60, "Hey!", ""], [1200, 100, 60, "Lo", ""]]
+    assert TC.decap_mid_phrase(notes, [[0, 1, 2, 3], [4, 5, 6]]) == 1
+    assert [n[3] for n in notes] == ["La", "lo", "I'm", "Nu", "lo", "Hey!", "Lo"]   # Nu: never lower case
+    # a lone talky syllable joins the nearer phrase of the same singer within a bar
+    notes = [[0, 200, 60, "La", ""], [300, 200, 60, "la", ""], [800, 200, None, "Hey", "#"], [5000, 200, 60, "Lo", ""]]
+    g = [[0, 1], [2], [3]]
+    assert TC.merge_single_talkies(notes, g, [None, None, None], 480) == 1 and g == [[0, 1, 2], [3]]
+    g = [[0, 1], [2], [3]]
+    assert TC.merge_single_talkies(notes, g, ["A", "B", "A"], 480) == 0          # other singer: kept apart
+    h2 = [[0, 200, 64, "La", ""], [300, 200, 64, "lo", ""]]
+    h3 = [[0, 200, 67, "la$", ""], [300, 200, 67, "nu", ""], [900, 200, 67, "ah$", ""]]
+    assert TC.hide_harm3(h2, h3) == 1 and [n[3] for n in h3] == ["la", "nu$", "ah"]
+
+
 def test_rbn_overdrive_placement_respects_first_deploy_gap():
     from rb3f.chart.overdrive import place_vocal_overdrive
 
@@ -1072,6 +1120,37 @@ def test_response_spans_keep_backing_voices_and_build_follows_entry_order():
     assert [e["pitch"] for e in h2] == [55] and [e["pitch"] for e in h3] == [67]
     h2, h3, _i = S.assign(st, [(0.5, 7.5)])                         # no build: higher stream on HARM2
     assert [e["pitch"] for e in h2] == [67]
+    # build span, but the voices are heard one after another (no held chord): rank by pitch
+    ev, _ = S.prepare_events([_bk(1.0, 0.5, 55), _bk(3.0, 0.5, 64)], [])
+    st, _ = S.form_streams(ev, max_jump=5.0)
+    h2, h3, _i = S.assign(st, [(0.5, 7.5)], entry_order=[(0.9, 7.0)])
+    assert [e["pitch"] for e in h2] == [64] and [e["pitch"] for e in h3] == [55]
+
+
+def test_held_note_keeps_its_response_part_when_it_starts_under_the_lead():
+    from rb3f.vocals import streams as S
+
+    lead = [{"t0": 1.0, "t1": 2.0, "pitch": 60.0}]
+    ev, _ = S.prepare_events([_bk(1.0, 2.0, 72)], lead, exempt=[[2.0, 3.2, 2]])
+    # 1.0-2.0 doubles the lead (octave): cut; 2.0-3.0 lies in the response span: kept
+    assert [(round(e["t0"], 2), round(e["t1"], 2)) for e in ev] == [(2.0, 3.0)]
+
+
+def test_harmony_note_across_touching_phrases_moves_the_boundary_or_is_trimmed():
+    G = TC.GAP
+    # boundary at 1000; next lead note starts at 1600: the boundary moves past the note (ends 1300)
+    ph = [[0, 1000], [1000, 1000]]
+    lead = [[100, 300, 60, "la", ""], [1600, 200, 62, "lo", ""]]
+    h = [[800, 500, 64, "ah", ""]]
+    assert TC.fit_boundaries(ph, lead, h) == (1, 0)
+    assert ph[0][0] + ph[0][1] >= 1300 + G // 2 - 1 and ph[1][0] == ph[0][0] + ph[0][1]
+    assert sum(ph[1]) == 2000
+    # the lead sings on both sides of the boundary: the note is trimmed to its larger side
+    ph = [[0, 1000], [1000, 1000]]
+    lead = [[700, 300, 60, "la", ""], [1000, 200, 62, "lo", ""]]
+    h = [[600, 600, 64, "ah", ""]]
+    assert TC.fit_boundaries(ph, lead, h) == (0, 1)
+    assert ph == [[0, 1000], [1000, 1000]] and h[0][0] == 600 and h[0][0] + h[0][1] == 1000 - G
 
 
 def test_lyrics_reader_marks_responses_written_after_the_line(tmp_path):
@@ -1079,3 +1158,10 @@ def test_lyrics_reader_marks_responses_written_after_the_line(tmp_path):
     f.write_text("la la (lo lo)\n(nu) le le\n", encoding="utf-8")
     ln = L.read_lyrics_txt(f)
     assert ln[0]["backing_after"] == [True] and ln[1]["backing_after"] == [False]
+
+
+def test_harm3_above_harm2_in_a_phrase_swaps_parts():
+    h2 = [[0, 100, 60, "la", ""], [1000, 100, 70, "lo", ""]]
+    h3 = [[200, 100, 67, "la", ""], [1200, 100, 65, "lo", ""]]
+    assert TC.order_harmonies(h2, h3, [(0, 900), (900, 1900)]) == 1
+    assert [n[2] for n in h2] == [67, 70] and [n[2] for n in h3] == [60, 65]

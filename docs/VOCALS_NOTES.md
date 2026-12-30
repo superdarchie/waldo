@@ -1067,4 +1067,147 @@ Not checked:
   already there. Vocals are not part of instrument unisons.
 * **Duets:** no octave plan (each singer in their own octave).
 * **Talkies:** a phrase slower than 3.5 syllables/s is never a talky (sung phrases run 2.4-2.8,
-  rap ~5.3).
+  rap ~5.3). Round 9: only when its pitch settles (instability < 0.6); a slow phrase whose pitch
+  never settles (slow rap) stays a talky (You're Welcome talky recall 0.721 -> 0.779 again).
+
+## 16. Round 9 — Twist and Shout gaps, the rest of the RBN rules, vowel onsets, duets, where_you_are
+
+### 16.1 Twist and Shout: responses and HARM3-above-HARM2
+
+* **Harmony notes across touching phrases** (`tochart.fit_boundaries`). Nine harmony notes (most of
+  them responses sung across the lead's next entry) straddled the boundary of two touching HARM1
+  phrases and were removed (every harmony note must sit inside one phrase). The boundary now moves
+  past the note when no lead note crosses the new boundary, else the note is trimmed to its larger
+  side (when that piece is >= 1/64). Twist: 2 boundaries moved, 8 notes trimmed, 0 removed (was 9).
+* **Held notes that start under the lead** (`streams._minus`). The doubling cut (a backing note in
+  unison / octave with the lead is bleed) no longer cuts the part of a note that lies inside a
+  response span; before, a note was exempt only when >= 50 % of it was inside.
+* **Build entry order only for held chords** (`streams._held_together`). The two `harm_order`
+  warnings were the two build phrases: the build spans are short (the alignment marks only a
+  fragment of each build) and the voices there are heard one after another (basic-pitch), so entry
+  order put the lower, earlier voice on HARM2. Entry order now applies only when two streams in the
+  phrase sound together for >= 0.2 s; otherwise the higher stream is HARM2 as everywhere else.
+
+| Twist and Shout | before | after |
+|---|---|---|
+| HARM2 / HARM3 notes | 60 / 24 | 70 / 28 |
+| responses with harmony notes (of 31) | 27 | 29 |
+| ... with recognised words | 23 | 28 |
+| validate warnings | 13 (harm_order x2) | 11 (no harm_order) |
+
+Left: one response whose only backing note is a third stream (dropped; 0.2 s), and one build
+fragment whose note was trimmed to the other side of the phrase boundary.
+
+### 16.2 The rest of the RBN authoring rules
+
+Each rule was run over the 115 Harmonix charts (`rbn_rules.corpus_rates()`) before it was trusted.
+Rules already in `validate.check_vocals` were not duplicated: punctuation (`vocal_punct`), overlaps
+and the 1/64 gap (`vocal_overlap`, `vocal_gap`), harmony notes outside HARM1 phrases
+(`harm_outside_lead_phrase`, an error), phrases under a quarter note (`phrase_short`), lowercase
+phrase starts (`vocal_capital`), OD on a phrase marker (`vocal_od_align`). Numbers are spelled out
+by `lyrics.expand_numbers` (and `vocal_digits` checks it).
+
+| new rule | what | Harmonix charts hit |
+|---|---|---|
+| `harm2_markers` | HARM2 / HARM3 notes starting outside the HARM2 markers (its own, else HARM1's, which is what the MIDI writer copies) | 3.5 % |
+| `harm_hidden_same` | `$` on HARM3 while HARM2 sings the same word | 9.6 % |
+| `vocal_capital_mid` | >= 3 capitals inside phrases on words the song writes in lower case elsewhere (not I / I'm..., not after `?` `!`) | 1.7 % |
+| `vocal_exclaim_many` | `?` / `!` in > 30 % of phrases (and >= 6) | 4.3 % |
+| `vocal_talky_short` | a talky phrase of one syllable (not scoreable) | 5.2 % |
+
+Measured, and left out as rules:
+* **Phrase ends on a strong beat:** only 40.5 % of Harmonix phrase markers end on a beat and 53.5 %
+  on an 8th, so it is no rule Harmonix follows.
+* **`$` usage in numbers:** HARM3 with HARM2's same word is shown 97 % of the time (4499 of 4622
+  notes), with a different word hidden 63 % (167 of 266), alone shown 80 % (638 of 797). HARM2 is
+  shown 77 % even with a different word. So: HARM3 hidden exactly where HARM2 sings other words,
+  HARM2 always shown — what the conversion does (`tochart.hide_harm3`).
+* **HARM1 coverage in Harmonix charts:** 99 % of 20177 harmony notes sit fully inside a HARM1
+  phrase; 22 notes in 10 charts start outside one. Ours: 0 (enforced, an error in validate).
+
+**Encoded in the conversion (`tochart`):**
+* `hide_harm3`: one final pass over every harmony path (streams, lines slot merge, old pairing),
+  after the removals, so `$` follows what is left. The old slot merge hid every lead-timed HARM3
+  note, and string comparison treated a case difference as "other words".
+* `decap_mid_phrase`: a capital inside a written phrase is lowered when the song writes that word
+  in lower case elsewhere (proper nouns keep theirs; I-forms and the word after `?` / `!` too). The
+  lyrics file and ASR capitalise line / sentence starts, which land mid-phrase when a phrase holds
+  two short lines or a one-note group sits inside a grown neighbour.
+* `merge_single_talkies`: a one-syllable talky phrase joins the nearer phrase of the same singer
+  within a bar (a talky first / last word is allowed).
+* `order_harmonies`: in a final phrase where HARM3's median sits above HARM2's, the two swap that
+  phrase (stream ranking happens before boundary moves and slot merges). Builds are exempt.
+* `%` is re-checked after PART VOCALS moves to the top voice of a promoted stack (that widened
+  one song past 30 st without a divider).
+
+Rule hits on the 25 distinct songs in the library (stored charts, built by earlier rounds -> parts
+regenerated in memory with round 9; nothing written): `vocal_capital_mid` 6 -> 0,
+`harm_hidden_same` 3 -> 0, `harm_hidden_alone` 3 -> 0, `harm_order` 2 -> 0, `vocal_od_before_gap`
+2 -> 0, `vocal_range_split` 2 -> 0, `vocal_talky_short` 2 -> 1 (its neighbour is more than a bar
+away), `vocal_split_inconsistent` 4 -> 4, `vocal_phrase_long` 4 -> 5, `vocal_talky_mix` 1 -> 1.
+The split inconsistencies are all a different syllable count (a syllable merged away by the
+voicing trim in one place), which needs a note split, not a respelling — left.
+
+### 16.3 Note starts at the vowel (`notes.trim_to_voicing`, `VOWEL_ONSET`)
+
+The aligner starts a syllable at its first consonant. A syllable spelt with a leading consonant
+now starts at the lead's first pitched frame when that is within 0.15 s (an unvoiced consonant has
+no pitch; vowels and voiced consonants are pitched from the start, so nothing moves). On the two
+reference songs syllable starts sat a median 20 ms (p25 50 ms) before voicing.
+
+| | Starman before -> after | You're Welcome before -> after |
+|---|---|---|
+| onset F1 50 ms | 0.593 -> 0.639 | 0.675 -> 0.692 |
+| onset F1 100 ms | 0.771 -> 0.779 | 0.882 -> 0.892 |
+| align test onset F1 50 ms | 0.660 -> 0.693 | 0.672 -> 0.683 |
+| exact semitone (onset-matched) | 0.774 -> 0.776 | 0.698 -> 0.700 |
+| phrase boundary F1 | 0.505 = | 0.835 = |
+| talky recall (ref talky unpitched) | - | 0.849 -> 0.843 |
+
+### 16.4 Duets: octave verdicts and talkies (Baby It's Cold Outside)
+
+Judged on our vocal stem with torchcrepe (friendcmp; PART VOCALS pitched notes):
+
+| | ok | octave | wrong | talkies |
+|---|---|---|---|---|
+| friend (version with talkies) | 381 of 517 (74 %) | 10 | 82 | 35 |
+| ours round 7 | 220 of 341 (65 %) | 51 | 52 | 57 |
+| ours round 8 (no octave plan for duets) | 240 of 344 (70 %) | 32 | - | 54 |
+| ours round 9 | 237 of 342 (69 %) | 32 | 52 | 55 |
+
+What the remaining 32 are: all but 3 are the pitch as analysed (no conversion move). Judged on each
+singer's own stem instead of the mixed vocal stem, 10 of the 32 octave verdicts and 20 of the 52
+wrong verdicts are fine. In those notes the other singer is louder in the mix, so the judge is
+wrong, not the chart. The rest are scattered single notes (1-4 per phrase), not whole phrases.
+
+Tried and rejected: folding notes toward each singer's register median. At thresholds of 7-12 st it
+turned 11-46 correct notes into octave errors for every 1-8 it fixed; the singers really do range
+that widely.
+
+Talkies: the 8 talky phrases are fast patter (4.2-6.2 syllables/s, held share 0.36-0.59) with
+stable syllable pitch (instability 0-0.27). Tokyo Drift's rap phrases have the same rate, held
+share, instability, tuning deviation and range, so no feature tells them apart and nothing was
+changed. The friend's two versions disagree too: one has 35 talkies, the other 0. An owner switch
+would settle it (for example song.json `talkies: off`, or a mark in lyrics.txt); not built.
+
+### 16.5 where_you_are with its lyrics file, `--voices on` vs `off`
+
+This was run on a scratch copy with the owner's lyrics.txt and round-9 code. The checks are
+`vocals-check` (torchcrepe on the lead stem) and the coverage figures. Installed = the song as the
+coordinator applied it (`--voices off`, round 8 code).
+
+| | installed | voices on | voices off |
+|---|---|---|---|
+| PART VOCALS notes / phrases | - | 536 / 63 | 561 / 64 |
+| uncovered confident singing | 0.0 s | **4.35 s** | 0.04 s |
+| pitched: ok / octave / wrong / silent | 455 / 12 / 48 / 15 | 433 / 12 / 41 / 16 | 456 / 12 / 46 / 16 |
+| bad share | 0.142 | 0.137 | 0.140 |
+| talkies | 31 | 34 | 31 |
+| HARM2 / HARM3 notes | - | 116 / 32 | 101 / 37 |
+| backing singing without a harmony note | 14.0 s | 13.3 s | 13.0 s |
+
+`--voices on` keeps one voice per overlap. It drops 16 unattributable words and blanks 1513
+frames, which leaves 4.35 s of sung lead without notes; that is the "missing notes" the owner
+saw. `--voices off` charts all of it with the same pitch accuracy, so off stays right for this
+song. The OD kept from the old chart trips `vocal_od_before_gap` once in the off run;
+`rb3f chart --only-overdrive vocals` re-places it.

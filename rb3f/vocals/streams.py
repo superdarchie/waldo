@@ -39,6 +39,24 @@ MERGE_GAP = 0.05
 MIN_PIECE = 0.15         # s: shortest remainder of a held note after its doubled stretch is removed
 
 
+def _minus(iv: tuple[float, float], spans: list) -> list[tuple[float, float]]:
+    """Interval `iv` with the response spans removed (the part of a held note inside a response
+    is the response, not doubling, even when the note started under the lead)."""
+    out = [iv]
+    for a_, b_, *_r in spans:
+        nxt = []
+        for a, b in out:
+            if b <= a_ or b_ <= a:
+                nxt.append((a, b))
+                continue
+            if a < a_:
+                nxt.append((a, a_))
+            if b_ < b:
+                nxt.append((b_, b))
+        out = nxt
+    return out
+
+
 def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CONF,
                    exempt: list | None = None) -> tuple[list[dict], dict]:
     """Backing notes -> events {t0, t1, pitch, conf}; merged duplicates, lead doubling removed.
@@ -60,10 +78,7 @@ def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CON
     exempt = exempt or []
     for e in merged:
         # inside a response span (lyrics: a parenthesised response) the backing voices ARE the
-        # response, whatever the lead line did there: never cut as doubling
-        if any(min(e["t1"], b_) - max(e["t0"], a_) >= 0.5 * (e["t1"] - e["t0"]) for a_, b_, *_r in exempt):
-            out.append(e)
-            continue
+        # response, whatever the lead line did there: never cut as doubling (`_minus` below)
         i0 = int(np.searchsorted(starts, e["t0"] - 10.0))
         cuts = []                                  # stretches where the event doubles a lead note
         for x in ln[i0:]:
@@ -73,7 +88,7 @@ def prepare_events(back: list[dict], lead: list[dict], min_conf: float = MIN_CON
                 continue
             d = abs(e["pitch"] - x["pitch"])
             if d < 1.0 or abs(d - 12) < 1.0 or abs(d - 24) < 1.0:
-                cuts.append((max(e["t0"], x["t0"]), min(e["t1"], x["t1"])))
+                cuts.extend(_minus((max(e["t0"], x["t0"]), min(e["t1"], x["t1"])), exempt))
         if not cuts:
             out.append(e)
             continue
@@ -124,6 +139,15 @@ def form_streams(events: list[dict], max_voices: int = MAX_VOICES, max_jump: flo
     return streams, {"streams": len(streams), "dropped_4th_voice": dropped}
 
 
+def _held_together(groups: list[list[dict]], min_overlap: float = 0.2) -> bool:
+    """Do at least two of these streams sound at the same time (>= min_overlap s)?"""
+    for i, g in enumerate(groups):
+        for h in groups[i + 1:]:
+            if any(min(e["t1"], f["t1"]) - max(e["t0"], f["t0"]) >= min_overlap for e in g for f in h):
+                return True
+    return False
+
+
 def assign(streams: list[list[dict]], spans: list[tuple[float, float]],
            entry_order: list[tuple[float, float]] | None = None) -> tuple[list[dict], list[dict], dict]:
     """Per span (a HARM1 phrase, seconds), rank the streams sounding in it by median pitch: the
@@ -139,8 +163,10 @@ def assign(streams: list[list[dict]], spans: list[tuple[float, float]],
                 by_span.setdefault(k, {}).setdefault(e["stream"], []).append(e)
     for k, per in by_span.items():
         a_, b_ = spans[k]
-        if entry_order and any(x < b_ and a_ < y for x, y in entry_order):
+        if (entry_order and any(x < b_ and a_ < y for x, y in entry_order)
+                and _held_together(list(per.values()))):
             # a stacked build: voices enter one at a time and hold - parts follow the order of entry
+            # (only where they do hold together: voices heard one after another rank by pitch)
             ranked = sorted(per, key=lambda sid: min(e["t0"] for e in per[sid]))
         else:
             ranked = sorted(per, key=lambda sid: -float(np.median([e["pitch"] for e in per[sid]])))

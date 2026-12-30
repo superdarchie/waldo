@@ -24,6 +24,9 @@ PHRASE_MAX_BEATS = 24.0          # 6 bars at 4/4 (Harmonix: 39 % of charts have 
 PHRASE_MAX_SYL = 32
 RANGE_SPLIT_ST = 30              # > 2.5 octaves on PART VOCALS without a `%` divider
 TALKY_MIX_OK = 1                 # talky words allowed at a phrase's first / last word only
+CAPITAL_MID_MIN = 3              # mid-phrase capitals on words written lower case elsewhere (Harmonix: 1-2 slip through)
+EXCLAIM_SHARE, EXCLAIM_MIN = 0.3, 6   # ? / ! on more than 30 % of phrases (Harmonix 95th pct: 0.3 per phrase)
+_ALWAYS_CAP = {"i", "i'm", "i'll", "i've", "i'd", "o"}
 
 
 def _sec(tm, t):
@@ -44,6 +47,20 @@ def _is_talky(n) -> bool:
 
 def _core(lyr: str) -> str:
     return (lyr or "").rstrip("$%#^").rstrip("-=")
+
+
+def _word(lyr: str) -> str:
+    return re.sub(r"[^a-z']", "", _core(lyr).lower())
+
+
+def _eff_h2_markers(chart):
+    """The HARM2 phrase markers as written: its own, else HARM1's (else PART VOCALS'), which is
+    what rb3f.midi_io writes when chart.json leaves HARM2's markers empty."""
+    for k in ("harm2", "harm1", "vocals"):
+        p = chart.parts.get(k)
+        if p is not None and p.phrases:
+            return p.phrases
+    return []
 
 
 def issues(chart, tm) -> list[tuple[str, str, str | None, int | None]]:
@@ -136,6 +153,31 @@ def issues(chart, tm) -> list[tuple[str, str, str | None, int | None]]:
     for n in notes:
         if re.search(r"\d", n.lyric or ""):
             out.append(("vocal_digits", "lyric contains a digit (spell numbers out)", "vocals", n.tick))
+    # capitals: only the first syllable of a phrase, proper nouns (never lower case in the song),
+    # I and its contractions, and the word after a mid-phrase ? or !
+    lower_words = {_word(n.lyric) for n in notes if (n.lyric or "")[:1].islower()}
+    n_mid = 0
+    first_mid = None
+    q_phr = 0
+    for s in ph:
+        ins = [n for n in notes if s.tick <= n.tick < s.tick + s.dur and n.lyric and n.lyric != "+"
+               and "+" not in (n.flags or "")]
+        q_phr += any(re.search(r"[?!]", n.lyric) for n in ins)
+        for prev, n in zip(ins, ins[1:]):
+            c = next((x for x in n.lyric if x.isalpha()), "")
+            pl = prev.lyric.rstrip("$%#^")
+            if (c.isupper() and _word(n.lyric) in lower_words and _word(n.lyric) not in _ALWAYS_CAP
+                    and not pl.endswith(("?", "!", "-", "="))):
+                n_mid += 1
+                first_mid = n.tick if first_mid is None else first_mid
+        talky = [n for n in ins if _is_talky(n)]
+        if len(ins) == 1 and talky:
+            out.append(("vocal_talky_short", "a talky phrase of one syllable (too little to score)", "vocals", s.tick))
+    if n_mid >= CAPITAL_MID_MIN:
+        out.append(("vocal_capital_mid", f"{n_mid} capitalised syllables inside phrases (words written in lower "
+                    "case elsewhere in the song)", "vocals", first_mid))
+    if ph and q_phr >= EXCLAIM_MIN and q_phr > EXCLAIM_SHARE * len(ph):
+        out.append(("vocal_exclaim_many", f"? or ! in {q_phr} of {len(ph)} phrases (use them sparingly)", "vocals", None))
 
     # ---------------------------------------------------------------- harmonies
     h2, h3 = chart.parts.get("harm2"), chart.parts.get("harm3")
@@ -150,9 +192,21 @@ def issues(chart, tm) -> list[tuple[str, str, str | None, int | None]]:
         on = _notes(other)
         for n in _notes(p):
             if (n.lyric or "").endswith("$"):
-                sings = any(m.tick < n.tick + max(1, n.dur) and n.tick < m.tick + max(1, m.dur) for m in on)
-                if not sings:
+                at = [m for m in on if m.tick < n.tick + max(1, n.dur) and n.tick < m.tick + max(1, m.dur)]
+                if not at:
                     out.append(("harm_hidden_alone", "lyric hidden ($) on a harmony part singing alone", name, n.tick))
+                elif (name == "harm3" and _core(n.lyric) != "+" and
+                      any(_word(m.lyric) == _word(n.lyric) and _core(m.lyric) != "+" for m in at)):
+                    # the docs: `$` only where HARM2 and HARM3 sing different words at once
+                    out.append(("harm_hidden_same", "HARM3 lyric hidden ($) while HARM2 sings the same word",
+                                name, n.tick))
+    marks = _eff_h2_markers(chart)
+    for name, p in (("harm2", h2), ("harm3", h3)):
+        if p is not None and p.notes and marks:
+            k = sum(1 for n in p.notes if not any(s.tick <= n.tick < s.tick + s.dur for s in marks))
+            if k:
+                out.append(("harm2_markers", f"{k} {name.upper()} notes start outside the HARM2 phrase markers "
+                            "(they shift the harmony lyrics)", name, None))
     if h2 is not None and h3 is not None and h2.notes and h3.notes:
         for s in ph:
             a = [n.pitch for n in h2.notes if s.tick <= n.tick < s.tick + s.dur and n.pitch is not None]

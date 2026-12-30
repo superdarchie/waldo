@@ -17,6 +17,8 @@ Also suggests `vocal_parts` and `vocal_gender` in song.json.
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from rb3f import config
@@ -355,14 +357,21 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
     for i, m in enumerate(meta):
         groups.setdefault(m["phrase"], []).append(i)
     glist = [groups[k] for k in sorted(groups, key=lambda k: notes[groups[k][0]][0])]
+    sing = [ph.get("singer") for ph in vj["lead"]["phrases"]]
+    n_talky1 = merge_single_talkies(notes, glist, [sing[meta[g[0]]["phrase"]] if meta[g[0]]["phrase"] < len(sing)
+                                                   else None for g in glist], tm.tpq)
     spans = _phrase_spans(notes, glist, tm)
-    # capitalise the first sung syllable of each phrase
+    # capitalise the first sung syllable of each phrase; inside a phrase only proper nouns, I, and
+    # the word after ? / ! keep a capital (RBN Lyrics_and_Spelling)
     for g in glist:
         for i in g:
             if notes[i][4] != "+":
                 notes[i][3] = capitalize_first(notes[i][3])
                 break
     phr_json = [[s, e - s] for s, e in spans]
+    # (by the phrase markers as written: a one-note group can sit inside a grown neighbour)
+    n_decap = decap_mid_phrase(notes, [[i for i, n in enumerate(notes) if a_ <= n[0] < a_ + d_]
+                                       for a_, d_ in phr_json])
     n_div = add_range_dividers(notes, glist)
     tagged = [n + [i] for i, n in enumerate(notes)]
     n_orphan = fix_continuations(tagged, phr_json)
@@ -374,8 +383,110 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
             "notes": [[int(n[0]), int(n[1]), n[2], n[3], n[4]] for n in notes],
             "overdrive": [], "percussion": []}
     info = {"octave_shifts": {int(k): v for k, v in shift.items()}, "lenient_phrases": sorted(lenient),
-            "folded_notes": n_fold, "range_dividers": n_div}
+            "folded_notes": n_fold, "range_dividers": n_div, "single_talky_phrases_merged": n_talky1,
+            "mid_phrase_capitals_lowered": n_decap}
     return part, meta, info
+
+
+_ALWAYS_CAP = {"i", "i'm", "i'll", "i've", "i'd", "o"}
+
+
+def _wkey(tok: str) -> str:
+    return re.sub(r"[^a-z']", "", (tok or "").rstrip("$%#^").rstrip("-=").lower())
+
+
+def decap_mid_phrase(notes: list[list], glist: list[list[int]]) -> int:
+    """Lower-case a capitalised word inside a phrase when the song writes the same word in lower
+    case elsewhere (so it is no proper noun), except I and its contractions and the word after a
+    ? or !. In place; returns the count. (A lyrics.txt line start lands mid-phrase when a phrase
+    holds two short lines.)"""
+    lower = {_wkey(n[3]) for n in notes if (n[3] or "")[:1].islower()}
+    k = 0
+    for g in glist:
+        sung = [i for i in g if notes[i][4] != "+" and notes[i][3] != "+"]
+        for a, b in zip(sung, sung[1:]):
+            prev, tok = notes[a][3].rstrip("$%#^"), notes[b][3]
+            c = next((x for x in tok if x.isalpha()), "")
+            w = _wkey(tok)
+            if c.isupper() and w in lower and w not in _ALWAYS_CAP and not prev.endswith(("?", "!", "-", "=")):
+                j = tok.index(c)
+                notes[b][3] = tok[:j] + c.lower() + tok[j + 1:]
+                k += 1
+    return k
+
+
+def order_harmonies(h2: list[list], h3: list[list], spans: list[tuple[int, int]]) -> int:
+    """HARM2 is the high part: in a phrase (as finally written) where HARM3's median pitch sits
+    above HARM2's, the two swap that phrase's notes (streams rank per phrase too, but boundary
+    moves and slot merges come later). In place (lists re-sorted); returns phrases swapped."""
+    import statistics as _st
+
+    k = 0
+    for a, b in spans:
+        i2 = [n for n in h2 if a <= n[0] < b]
+        i3 = [n for n in h3 if a <= n[0] < b]
+        p2 = [n[2] for n in i2 if n[2] is not None]
+        p3 = [n[2] for n in i3 if n[2] is not None]
+        if p2 and p3 and _st.median(p2) < _st.median(p3) - 1:
+            for n in i2:
+                h2.remove(n)
+            for n in i3:
+                h3.remove(n)
+            h2.extend(i3)
+            h3.extend(i2)
+            k += 1
+    h2.sort(key=lambda n: n[0])
+    h3.sort(key=lambda n: n[0])
+    return k
+
+
+def hide_harm3(h2: list[list], h3: list[list]) -> int:
+    """`$` (hidden lyric) on HARM3 exactly where HARM2 sings different words at the same time; a
+    HARM3 note singing alone or with HARM2's same word shows its lyric (Harmonix: HARM3 with
+    HARM2's word shown 97 %, with a different word hidden 63 %, alone shown 80 %). HARM2 always
+    shows. In place; returns the number hidden."""
+    k = 0
+    for n in h2:
+        n[3] = n[3].rstrip("$") or n[3]
+    for n in h3:
+        base = n[3].rstrip("$") or n[3]
+        n[3] = base
+        if base == "+" or "+" in (n[4] or ""):
+            continue
+        o = [m for m in h2 if m[0] < n[0] + max(1, n[1]) and n[0] < m[0] + max(1, m[1])]
+        if o and not any(m[3] != "+" and _wkey(m[3]) == _wkey(base) for m in o):
+            n[3] = base + "$"
+            k += 1
+    return k
+
+
+def merge_single_talkies(notes: list[list], glist: list[list[int]], singers: list, tpq: int) -> int:
+    """A phrase of one talky syllable is too little to score (RBN: every talky phrase must be
+    scoreable; Harmonix has 7 such phrases in 115 charts). Join it to the nearer neighbouring phrase
+    of the same singer when that is within a bar; a talky first / last word is allowed. In place."""
+    k = 0
+    i = 0
+    while i < len(glist):
+        g = glist[i]
+        if len(g) == 1 and notes[g[0]][2] is None and len(glist) > 1:
+            n = notes[g[0]]
+            opts = []
+            if i > 0 and singers[i - 1] == singers[i]:
+                p = glist[i - 1]
+                opts.append((n[0] - max(notes[j][0] + notes[j][1] for j in p), i - 1))
+            if i + 1 < len(glist) and singers[i + 1] == singers[i]:
+                q = glist[i + 1]
+                opts.append((min(notes[j][0] for j in q) - (n[0] + n[1]), i + 1))
+            opts = [o for o in opts if o[0] <= 4 * tpq]
+            if opts:
+                _gap, j = min(opts)
+                glist[j] = sorted(glist[j] + g, key=lambda x: notes[x][0])
+                del glist[i]
+                del singers[i]
+                k += 1
+                continue
+        i += 1
+    return k
 
 
 def build_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict) -> tuple[dict | None, dict | None]:
@@ -550,11 +661,7 @@ def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, 
             keep.append(n)
         return keep
     n2, n3 = part(h2e), part(h3e)
-    # HARM3's lyric is hidden where HARM2 sings different words at the same time ($)
-    for n in n3:
-        o = [m for m in n2 if m[0] < n[0] + n[1] and n[0] < m[0] + m[1]]
-        if n[3] != "+" and o and any(m[3].rstrip("$") != n[3] for m in o):
-            n[3] += "$"
+    hide_harm3(n2, n3)
     pitched = sum(1 for n in notes if n[2] is not None)
     need = max(12, 0.03 * pitched)
     info.update(harm2_stream_notes=len(n2), harm3_stream_notes=len(n3))
@@ -640,6 +747,46 @@ def extend_phrases(phrases: list[list[int]], notes: list[list], max_grow: int = 
     return len(changed)
 
 
+def fit_boundaries(phrases: list[list[int]], lead_notes: list[list], harm: list[list]) -> tuple[int, int]:
+    """A harmony note that straddles the boundary of two touching phrases (a response sung across
+    the lead's next entry) would be dropped: every harmony note must sit inside one phrase. Move the
+    boundary past the note where the lead allows it (no lead note crosses the new boundary), else
+    trim the note to the side holding most of it (when that piece is >= MIN_NOTE). In place;
+    returns (boundaries moved, notes trimmed)."""
+    phrases.sort(key=lambda p: p[0])
+    moved = trimmed = 0
+    for n in sorted(harm, key=lambda n: n[0]):
+        a, b = n[0], n[0] + max(1, n[1])
+        for i in range(len(phrases) - 1):
+            p, q = phrases[i], phrases[i + 1]
+            x = p[0] + p[1]                               # boundary
+            if not (p[0] <= a < x < b <= q[0] + q[1]) or q[0] - x > GAP:
+                continue
+            ends_p = max((m[0] + max(1, m[1]) for m in lead_notes if p[0] <= m[0] < x), default=p[0])
+            starts_q = min((m[0] for m in lead_notes if q[0] <= m[0] < q[0] + q[1]), default=q[0] + q[1])
+            if b + GAP <= starts_q and b + GAP < q[0] + q[1]:       # move it after the note
+                nb = b + GAP // 2
+            elif a - GAP >= ends_p and a - GAP > p[0]:              # or before it
+                nb = a - GAP // 2
+            else:
+                nb = None
+            if nb is not None:
+                gap = q[0] - x
+                p[1] = nb - p[0]
+                q[1] = q[0] + q[1] - (nb + gap)
+                q[0] = nb + gap
+                moved += 1
+            elif x - GAP - a >= MIN_NOTE and x - a >= b - x:
+                n[1] = x - GAP - a
+                trimmed += 1
+            elif b - (x + GAP) >= MIN_NOTE:
+                n[1] = b - (x + GAP)
+                n[0] = x + GAP
+                trimmed += 1
+            break
+    return moved, trimmed
+
+
 def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     """Pure conversion (no file access): vocals.json dict -> ({vocals, harm2, harm3}, info)."""
     lead, meta, info = build_lead(vj, tempo_map)
@@ -649,6 +796,11 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
         moved_list: list = []
         extra, moved = top_voice_in_promoted(vj, lead, meta, moved_list)
         info["pv_top_voice_moves"] = moved
+        if moved and not any("%" in n[3] for n in lead["notes"]):
+            # the top voice can widen PART VOCALS' range past the divider limit
+            info["range_dividers"] += add_range_dividers(
+                lead["notes"], [[i for i, n in enumerate(lead["notes"]) if a_ <= n[0] < a_ + d_]
+                                for a_, d_ in lead["phrases"]])
         if moved_list:
             # PART VOCALS took the top voice of a stack; HARM1 keeps the voice it left (the first
             # voice of a build), so that voice is not added again as a harmony candidate
@@ -686,6 +838,8 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
         # over its notes where the neighbours leave room (HARM1 = PART VOCALS phrases, so overdrive
         # stays identical on both)
         info["phrases_extended"] = extend_phrases(lead["phrases"], h2["notes"])
+    info["phrase_boundaries_moved"], info["harmony_notes_trimmed"] = fit_boundaries(
+        lead["phrases"], lead["notes"], [n for h in (h2, h3) if h is not None for n in h["notes"]])
     spans = [(s, s + d) for s, d in lead["phrases"]]
     info["harmony_outside_phrase_removed"] = 0
     for h in (h2, h3):
@@ -698,6 +852,14 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     for k, h in (("h2", h2), ("h3", h3)):
         if h is not None:
             info["orphan_continuations_removed"] += fix_continuations(h["notes"], cover)
+    if h2 is not None and h3 is not None:
+        builds = [(tempo_map.sec_to_tick(r_[0]), tempo_map.sec_to_tick(r_[1]))
+                  for r_ in (vj.get("backing") or {}).get("response_spans") or [] if r_[3:4] == [True]]
+        # a stacked build keeps its order of entry (streams.assign)
+        info["harmony_phrases_swapped"] = order_harmonies(
+            h2["notes"], h3["notes"], [(a, b) for a, b in spans if not any(x < b and a < y for x, y in builds)])
+    if h3 is not None:                       # after the slot merge / removals: `$` from what is left
+        info["harm3_hidden"] = hide_harm3(h2["notes"] if h2 is not None else [], h3["notes"])
     if h2 is not None and not h2["notes"]:
         h2 = None
     if h3 is not None and not h3["notes"]:
