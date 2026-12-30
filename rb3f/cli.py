@@ -22,6 +22,7 @@ MODULES = [
     "rb3f.corpus_profile",   # corpus-profile
     "rb3f.runner",           # run (whole pipeline)
     "rb3f.sheets",           # sheets
+    "rb3f.covers",           # cover (AI album art, SDXL-Turbo)
 ]
 
 
