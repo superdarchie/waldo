@@ -4,6 +4,36 @@ How an arranging round is run, what the tools and the analysis get wrong, and wh
 arranged songs taught us. Read this after `CHARTER_GUIDE.md`. Where the two disagree on a tool
 detail, this file is newer.
 
+## Every role plays (the owner's rule)
+
+No role may be bored. This overrides the guide's "never keep a gem that has no audible cause" and
+"where the stem is silent, the part rests" wherever they would leave a player with little to do.
+Working out what is really on the record is the first step; the goal is a part that is interesting
+and fun for the person holding that instrument, for the whole song.
+
+- A part that plays only a few short passages, or sits out long stretches while the band plays, is
+  a failed arrangement, however accurate it is. As a guide: once the band is in, no more than
+  about eight bars of rest at a time, and the part plays through most of the song. Rests that the
+  music makes are fine: a stop the whole band observes, a short break, a few bars of intro.
+- Where your instrument is absent or thin, write the role a part from the song itself, in this
+  order of preference:
+  1. another audible line that no other part is charting (second guitar, synth, strings, horn
+     stabs, a backing-vocal line, a percussion pattern);
+  2. doubling or answering a line another part plays (a unison riff is fun in co-op; the bass riff
+     an octave up; call-and-response with the vocal);
+  3. comping built from the song's chord progression (`analysis/chords.json`) and the groove's
+     accents (kick and snare pattern, the rhythm guitar's strum pattern), voiced so the lanes
+     follow the harmony.
+- An orchestrated passage must still feel like playing with the record: it fits the chords, locks
+  to the groove, uses one consistent figure per section, and respects the arc (lighter in verses,
+  bigger in choruses, something new for the bridge). Not random notes, and not detector noise:
+  notes the pitch detector produced on a silent stem are still garbage and still get removed
+  before a deliberate figure is written in their place.
+- Nothing is charted after the music has ended.
+- In your notes, mark which bars follow the instrument's own stem and which are orchestrated, and
+  from what. Reviewers check that an orchestrated part does not simply duplicate another part for
+  the whole song and that it is fun in its own right.
+
 ## How a round runs
 
 - Each instrument is arranged in its own light copy of the song, `songs/<prefix>_<part>` (chart,
@@ -55,7 +85,8 @@ detail, this file is newer.
   does. The validator's per-section warnings (`fun_flat_arc`, motif consistency) inherit this.
 - **Notes on a silent stem.** The pitch detector produces notes from noise or bleed when the stem
   is silent; one baseline had about 230 guitar gems where the guitar stem was digital silence.
-  Check the stem's level before trusting gems in a section; silence means the part rests.
+  Check the stem's level before trusting gems in a section; on silence, remove the noise gems and
+  apply "Every role plays" above (a short musical rest, or a deliberate orchestrated figure).
 - **The timekeeping pulse on drums.** The detector misses most hi-hat or ride hits and labels some
   as crashes; kick and snare bleed can appear as toms. Check the cymbal and tom stems. If the
   pulse is clearly present in part of a section, stamp it through the section; if there is no

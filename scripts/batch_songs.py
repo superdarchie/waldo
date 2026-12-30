@@ -47,8 +47,11 @@ def install(slug: str) -> str:
         n += 1
     out = ROOT / "dist" / f"{slug}_v{n}.pkg"
     shutil.copy2(pkg, out)
-    made_flag = claim_ftp()
+    if not take_install_lock():
+        return "built, NOT installed (another install held the console link for too long)"
+    made_flag = False
     try:
+        made_flag = claim_ftp()
         for attempt in range(3):
             r = subprocess.run([sys.executable, "-I", "-u", str(ROOT / "scripts" / "ps3_install_folder.py"), "--pkg",
                                 str(out), "--reinstall", "--allow-running"], capture_output=True, text=True)
@@ -59,10 +62,39 @@ def install(slug: str) -> str:
     finally:
         if made_flag:
             FTP_PAUSE_FLAG.unlink(missing_ok=True)
+        try:
+            INSTALL_LOCK.rmdir()
+        except OSError:
+            pass
 
 
 FTP_PAUSE_FLAG = ROOT / "tmp" / "ps3_ftp_pause.flag"
 SCAN_TMP = ROOT / "tmp" / "scan_moggs"
+INSTALL_LOCK = ROOT / "tmp" / "ps3_install.lock"
+
+
+def take_install_lock(give_up_after: int = 1800, stale_after: int = 1200) -> bool:
+    """One install at a time: the console's FTP server serves a single transfer.
+
+    The lock is a directory (creating one is atomic). A lock older than `stale_after` seconds is
+    taken to be left over from a crashed run and is taken over.
+    """
+    INSTALL_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    while True:
+        try:
+            INSTALL_LOCK.mkdir()
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - INSTALL_LOCK.stat().st_mtime > stale_after:
+                    INSTALL_LOCK.rmdir()
+                    continue
+            except OSError:
+                pass
+            if time.time() - t0 > give_up_after:
+                return False
+            time.sleep(5)
 
 
 def claim_ftp(quiet_seconds: int = 20, give_up_after: int = 600) -> bool:
