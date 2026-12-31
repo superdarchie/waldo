@@ -234,11 +234,16 @@ def test_promotion_cannot_turn_a_solo_reply_into_a_unison(monkeypatch):
 
 
 def test_compare_changes_one_factor_at_a_time_and_shares_the_judge(tmp_path, monkeypatch):
+    import csv
+    from rb3f import playtests
     from rb3f.cli import main
     from rb3f.vocals import pipeline
 
     monkeypatch.setattr(config, "SONGS", tmp_path)
     song = tmp_path / "fixture"
+    monkeypatch.setattr(config, "CORPUS", tmp_path / "private")
+    key = playtests.identity(dict(shortname="fixture", folder=None))
+    playtests.add([dict(song=key, revision="", at_s=1, issue="late", part=p) for p in ("vocals", "harm3")])
     cp = song / "chart" / "chart.json"
     cp.parent.mkdir(parents=True)
     _chart([VocalNote(960, 960, 60, "la")]).save(cp)
@@ -270,3 +275,9 @@ def test_compare_changes_one_factor_at_a_time_and_shares_the_judge(tmp_path, mon
     lines = (song / "qa" / "vocals_compare" / "summary.csv").read_text().splitlines()
     assert "harm1_silent_notes" in lines[0] and "harm2_missed_s" in lines[0]
     assert [line.split(",")[0] for line in lines[1:]] == ["current", "default", "range", "conservative"]
+    with (song / "qa/vocals_compare/playtests.csv").open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 8
+    current = next(r for r in rows if r["part"] == "vocals" and r["variant"] == "current")
+    assert float(current["voiced_without_note_s"]) == 1 and float(current["target_s"]) == 1
+    assert all(r["voiced_s"] == "" for r in rows if r["part"] == "harm3")

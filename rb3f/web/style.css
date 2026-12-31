@@ -138,3 +138,19 @@ a {color:var(--mint)}
 #connection strong {color:var(--mint)}
 #connection small {display:block;font-size:14px;font-weight:400;color:var(--dim)}
 #paired {color:var(--mint)}
+
+.playtest {border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+.playtest h3 {font-size:1.125rem;margin:0}
+.playtest .quality {display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
+.playtest .quality div {background:var(--base);border-radius:12px;padding:10px 4px;text-align:center;color:var(--dim);font-size:.875rem}
+.playtest strong {display:block;color:var(--mint);font-size:1.25rem;font-variant-numeric:tabular-nums}
+.playtest .moments {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:12px;font-size:.875rem}
+.playtest .moments button {min-height:44px;padding:0 11px}
+.playtest select {appearance:none;padding-right:30px;background:
+  linear-gradient(45deg,transparent 50%,var(--dim) 50%) right 18px center / 6px 6px no-repeat,
+  linear-gradient(135deg,var(--dim) 50%,transparent 50%) right 12px center / 6px 6px no-repeat var(--base)}
+.playtest .primary {margin-top:16px;width:100%;font-size:1rem}
+.playtest ul {list-style:none;padding:0;margin:12px 0;max-height:11rem;overflow:auto;font-size:.875rem}
+.playtest li {border-top:1px solid var(--line);padding:9px 0}
+.playtest [role=status]:empty,.playtest ul:empty {display:none}
+#info .playtest p {font-size:.875rem;color:var(--dim);line-height:1.45}

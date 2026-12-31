@@ -7,7 +7,7 @@ import time
 
 from flask import abort, jsonify, request
 
-from rb3f import build, config, ps3
+from rb3f import build, config, playtests, ps3
 
 ORIGIN = "https://waldo-songbook.unhurriedheron2048.chatgpt.site"
 ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
@@ -101,6 +101,14 @@ def register(app, client, allow_install, library):
                                      "Access-Control-Allow-Private-Network": "true"})
         return response
 
+    @app.post("/api/link/playtests")
+    def import_flags():
+        try:
+            playtests.add(request.get_json(force=True, silent=True), remote=True)
+        except ValueError:
+            abort(400, "Invalid playtest batch.")
+        return jsonify(ok=True)
+
     @app.get("/api/link")
     def report():
         nonlocal checked, state, cursor, scan_due
@@ -130,6 +138,7 @@ def register(app, client, allow_install, library):
         result = {"rows": batch, "console": state, "allow_install": allow_install, "busy": lock.locked(),
                   "inventory": "Reading PS3 song metadata…" if scanning.is_set() else scan_status}
         if request.args.get("library") or refreshed.is_set():
+            result["playtest_cursor"] = playtests.cursor()
             refreshed.clear()
             songs = library()
             for item in songs:

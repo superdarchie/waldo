@@ -67,8 +67,30 @@ async function enqueue(req, env, id, owner, online) {
   return json({added:rows.length},201);
 }
 
+async function playtest(req, env, key) {
+  if (req.method==="POST") {
+    const flag=await req.json().catch(()=>null);
+    const parts=["vocals","harm1","harm2","harm3"];
+    const issues=["great","early","late","pitch","missing","talky","handoff","harmony","breath"];
+    if (!flag || Object.keys(flag).length!==5 || flag.song!==key ||
+        !Number.isInteger(flag.at_s) || flag.at_s<0 || flag.at_s>86400 ||
+        !parts.includes(flag.part) || !issues.includes(flag.issue) ||
+        typeof flag.revision!=="string" || !/^(?:[0-9a-f]{16})?$/.test(flag.revision))
+      return fail("Check the time and vocal part.");
+    const snapshot=await env.BUCKET.get("library");
+    const song=snapshot && (await snapshot.json()).find(s=>s.play_id===key);
+    if (!song || flag.at_s>(song.seconds || 86400)) return fail("Check the song and time.");
+    if (flag.revision!==(song.revision||"")) return fail("Chart changed. Refresh the library.",409);
+    await env.DB.prepare("INSERT INTO playtests(song,at_s,part,issue,revision) VALUES(?,?,?,?,?)")
+      .bind(key,flag.at_s,flag.part,flag.issue,flag.revision).run();
+  }
+  const {results}=await env.DB.prepare(
+    "SELECT at_s,part,issue,revision FROM playtests WHERE song=? ORDER BY id DESC LIMIT 100").bind(key).all();
+  return json(results);
+}
+
 async function report(req, env) {
-  const {rows,console:state,allow_install,songs,inventory="",busy=false} = await req.json();
+  const {rows,console:state,allow_install,songs,inventory="",busy=false,playtest_cursor} = await req.json();
   if (!Array.isArray(rows) || rows.length > 500 || typeof state !== "string") return fail("Invalid factory snapshot.");
   if (Array.isArray(songs) && songs.length) await env.BUCKET.put("library",JSON.stringify(songs));
   const statements = [env.DB.prepare("INSERT OR REPLACE INTO factory(id,seen,console,installs,inventory) VALUES(1,?,?,?,?)")
@@ -95,6 +117,12 @@ async function report(req, env) {
   if (consumed.results.length) {
     await env.BUCKET.delete(consumed.results.map(r=>"upload/"+r.attempt));
     await env.DB.batch(consumed.results.map(r=>env.DB.prepare("UPDATE requests SET attachment=0 WHERE attempt=?").bind(r.attempt)));
+  }
+  if (Number.isSafeInteger(playtest_cursor) && playtest_cursor>=0) {
+    const {results}=await env.DB.prepare(
+      "SELECT id,song,at_s,part,issue,revision FROM playtests WHERE id>? ORDER BY id LIMIT 100")
+      .bind(playtest_cursor).all();
+    return json({ok:true,playtests:results});
   }
   return json({ok:true});
 }
@@ -129,6 +157,8 @@ export async function handle(req, env, assets) {
         qa_summary:received?qa_summary:"Waiting for the factory computer to pick up this request.",shortname,reference})));
   }
   if (post && path==="/api/queue") return enqueue(req,env,null,owner,online);
+  const marker = path.match(/^\/api\/playtests\/([a-f0-9]{24})$/);
+  if ((get || post) && marker) return playtest(req,env,marker[1]);
   const retry = path.match(/^\/api\/queue\/(\d+)\/retry$/);
   if (post && retry) return enqueue(req,env,Number(retry[1]),owner,online);
   if (!owner) return fail("Only the owner can connect the factory or install.",403);

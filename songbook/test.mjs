@@ -121,3 +121,23 @@ test("single-song approval is owner-only, expires and is consumed just once",asy
   await report(expired,"Built",true);
   assert.equal(await pending(expired),undefined);
 });
+
+test("household playtests link to the local chart and only the owner can sync", async () => {
+  const song="a".repeat(24), revision="b".repeat(16);
+  const snapshot={console:"Offline",songs:[{play_id:song,revision,seconds:202}],rows:[]};
+  const path="playtests/"+song;
+  const flag={song,at_s:83,revision,part:"harm2",issue:"handoff"};
+  const post=(overrides={},role="guest")=>call(path,JSON.stringify({...flag,...overrides}),role);
+  assert.equal((await call("report", JSON.stringify(snapshot))).status,200);
+  assert.equal((await post({},null)).status,401);
+  assert.equal((await post({revision:""})).status,409);
+  for (const fields of [{at_s:203},{at_s:-1},{at_s:5.2},{part:"other"},{issue:"text"},{lyrics:"private"}])
+    assert.equal((await post(fields)).status,400);
+  assert.equal((await post()).status,200);
+  assert.deepEqual(await (await call(path)).json(),[{at_s:83,revision,part:"harm2",issue:"handoff"}]);
+  const pull=(cursor, role)=>call("report", JSON.stringify({...snapshot,playtest_cursor:cursor}),role);
+  assert.equal((await pull(0,"guest")).status,403);
+  const result=await (await pull(0,"owner")).json();
+  assert.deepEqual(result.playtests,[{...flag,id:1}]);
+  assert.deepEqual((await (await pull(1,"owner")).json()).playtests,[]);
+});

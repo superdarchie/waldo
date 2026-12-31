@@ -154,6 +154,83 @@ function renderSongs() {
     </button>`).join("");
   $("songs").querySelectorAll("[data-cover]").forEach(img => lazyArt.observe(img));
 }
+const vocalParts = {vocals:"Solo", harm1:"Harmony 1", harm2:"Harmony 2", harm3:"Harmony 3"};
+const issues = {pitch:"Wrong pitch", early:"Notes early", late:"Notes late", missing:"Missing line",
+  talky:"Speech or singing", handoff:"Singer handoff", harmony:"Harmony clash", breath:"No breath", great:"Felt right"};
+const clock = t => duration(t) || "0:00";
+
+function addPlaytest(s) {
+  if (!s.vocal_parts && !s.quality && !s.stats?.vocals) return;
+  const panel = document.createElement("section");
+  panel.className = "playtest";
+  $("vocalReview").append(panel);
+  panel.innerHTML = "<h3>Vocal playtest</h3>";
+  if (!/^[0-9a-f]{24}$/.test(s.play_id)) {
+    panel.insertAdjacentHTML("beforeend","<p>Reconnect the updated factory to enable shared playtests.</p>");
+    return;
+  }
+  const q = s.quality;
+  const options = items => Object.entries(items).map(([k,v])=>`<option value="${k}">${v}</option>`).join("");
+  const recall = q?.octave_folded_voiced_recall;
+  const parts = Object.fromEntries(Object.entries(vocalParts).slice(0, s.vocal_parts>1 ? s.vocal_parts+1 : 1));
+  const moments = q?.review_times?.filter(t=>Number.isInteger(t) && t>=0 && t<=(s.seconds||86400)) || [];
+  panel.insertAdjacentHTML("beforeend", `
+    ${q ? `<div class="quality">
+      <div><strong>${recall==null?"—":Math.round(recall*100)+"%"}</strong>Pitch match</div>
+      <div><strong>${Number(q.voiced_without_note_s).toFixed(1)}s</strong>Missing</div>
+      <div><strong>${Number(q.talky_s).toFixed(1)}s</strong>Talkies</div></div>
+      <p>Local chart estimate. Pitch match credits octaves across all sung time. Missing means singing with no note.</p>`
+      : "<p>No current audio check. You can still mark a moment to revisit.</p>"}
+    <form>
+      ${moments.length ? `<div class="moments">Check near ${moments.map(t=>`<button type="button" data-at="${t}">${clock(t)}</button>`).join("")}</div>` : ""}
+      <div class="pair">
+        <label>Part<select name="part">${options(parts)}</select></label>
+        <label>Song time<input name="at" placeholder="1:23" required autocomplete="off" maxlength="7" aria-label="Song time in minutes and seconds"></label>
+      </div>
+      <label>What happened?<select name="issue">${options(issues)}</select></label>
+      <button class="primary" type="submit">Save moment</button>
+    </form>
+    <p role="status"></p><ul aria-label="Recent playtests"></ul>`);
+  const form = panel.querySelector("form"), fields = form.elements;
+  const button = form.querySelector("[type=submit]"), status = panel.querySelector("[role=status]");
+  const history = panel.querySelector("ul"), path = "playtests/"+s.play_id;
+  let submitted = false;
+  function show(rows) {
+    history.replaceChildren();
+    for (const row of rows) {
+      const li=document.createElement("li");
+      const old = row.revision && row.revision!==s.revision ? " · Other chart" : "";
+      li.textContent = [clock(row.at_s),vocalParts[row.part],issues[row.issue]].join(" · ")+old;
+      history.append(li);
+    }
+  }
+  for (const chip of panel.querySelectorAll("[data-at]")) chip.onclick=()=>{
+    fields.at.value=clock(Number(chip.dataset.at));
+    fields.issue.focus();
+  };
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    const match=fields.at.value.trim().match(/^(\d{1,4}):([0-5]\d)$/);
+    const time=match ? 60*Number(match[1])+Number(match[2]) : -1;
+    if (time<0 || time>Math.min(s.seconds||86400,86400)) {
+      status.textContent="Use minutes and seconds within this song, like 1:23.";
+      fields.at.focus();
+      return;
+    }
+    const data = {at_s:time,song:s.play_id,revision:s.revision||"",part:fields.part.value,issue:fields.issue.value};
+    submitted=true;
+    button.disabled=true;
+    try {
+      show(await api(path,JSON.stringify(data)));
+      status.textContent="Saved at "+clock(time)+".";
+      fields.at.value="";
+    } catch (e) { status.textContent=e.message; }
+    finally { button.disabled=false; }
+  };
+  api(path).then(rows=>{if (!submitted) show(rows);})
+    .catch(e=>{if (!submitted) status.textContent=e.message;});
+}
+
 function detail(s) {
   const rows = parts.map((p,i) => {
     const stat = s.stats?.[p];
@@ -164,10 +241,13 @@ function detail(s) {
     <p>${join(s.state,s.genre,duration(s.seconds),count(s.vocal_parts,"voice"), s.sections && count(s.sections,"section"))}</p>
     ${s.busiest.length ? `<p>Busiest · ${s.busiest.map(label).join(", ")}</p>` : ""}
     ${s.solo_parts.length ? `<p>Solos · ${s.solo_parts.map(label).join(", ")}</p>` : ""}
+    <div id="vocalReview"></div>
     <table><thead><tr><th>Part</th><th>Tier</th><th>Notes</th><th>Distinct</th><th>Notes/s</th></tr></thead><tbody>${rows.join("")}</tbody></table>
     <p>Tiers run from 0 to 6. ${s.stats ? "Expert counts use one note per chord. Distinct counts lane combinations or sung pitches. Busiest means most notes." : "Note counts need a local chart."}</p>
     <p>${join(s.author,s.lyrics_source && "Lyrics · " + s.lyrics_source)}</p>`;
+  addPlaytest(s);
   $("details").showModal();
+  $("details").scrollTop = 0;
   const img = $("info").querySelector("img");
   if (img) lazyArt.observe(img);
 }

@@ -15,7 +15,7 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_file
 from PIL import Image
 
-from rb3f import catalog, config, intake, sheets
+from rb3f import catalog, config, intake, playtests, sheets
 
 MAX_UPLOAD = 300 * 1024 * 1024
 PUBLIC_FIELDS = ("title", "artist", "album", "year", "genre", "state", "author", "vocal_parts", "harmony",
@@ -123,6 +123,7 @@ def create_app(client, token: str, worker: bool, connect=False, allow_install=Fa
         songs = []
         for record in catalog.records():
             item = {key: record.get(key) for key in PUBLIC_FIELDS}
+            item.update(playtests.phone_fields(record))
             slug = record.get("slug")
             if slug and Path(slug).name == slug and slug != ".." and (config.song_dir(slug) / "onyx/cover.png").is_file():
                 item["cover"] = slug
@@ -132,6 +133,21 @@ def create_app(client, token: str, worker: bool, connect=False, allow_install=Fa
     @app.get("/api/library")
     def library():
         return jsonify(songs=songs_for_phone(), mode=client.mode, worker=worker)
+
+    @app.route("/api/playtests/<song_id>", methods=["GET", "POST"])
+    def playtest(song_id):
+        if request.method == "POST":
+            row = request.get_json(force=True, silent=True)
+            song = next((r for r in songs_for_phone() if r["play_id"] == song_id), None)
+            if not song or not playtests.valid(row, song.get("seconds")) or row["song"] != song_id:
+                abort(400, "Check the song, time and vocal part.")
+            if row["revision"] != song.get("revision", ""):
+                abort(409, "Chart changed. Refresh the library.")
+            try:
+                playtests.add([row])
+            except ValueError:
+                abort(400, "Invalid playtest fields.")
+        return jsonify(playtests.history(song_id))
 
     @app.get("/api/cover/<slug>")
     def artwork(slug):

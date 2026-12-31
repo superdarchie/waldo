@@ -11,13 +11,11 @@ dependencies = ["pyyaml", "numpy", "mido", "mutagen", "rapidfuzz", "filelock", "
 
 [project.optional-dependencies]
 songbook = ["flask>=3.1", "waitress>=3", "qrcode>=8", "gspread>=6", "pillow"]
+vocal-comparison = ["swift-f0==0.3.0", "mir_eval>=0.8,<0.9", "rapidfuzz>=3",
+                    "onnxruntime>=1.19", "librosa>=0.10", "soxr", "einops>=0.6"]
 
 [tool.setuptools.package-data]
 rb3f = ["web/*"]
-
-[project.optional-dependencies]
-vocal-comparison = ["swift-f0==0.3.0", "mir_eval>=0.8,<0.9", "rapidfuzz>=3",
-                    "onnxruntime>=1.19", "librosa>=0.10", "soxr", "einops>=0.6"]
 
 [tool.setuptools.packages.find]
 include = ["rb3f*"]

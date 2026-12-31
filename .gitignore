@@ -6,6 +6,7 @@ corpus/library.json
 corpus/library.csv
 corpus/songbook.csv
 corpus/ps3_inventory.json
+corpus/playtests.sqlite3*
 # per-song working folders: source audio, stems, analysis, charts, built packages
 songs/
 input/

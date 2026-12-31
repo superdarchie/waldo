@@ -10,13 +10,20 @@
 4. The worker imports the recording, charts it, runs validation and builds the package. **Built** means it is on the factory computer. The owner can check **Install on PS3 when ready** on a new single-song request or choose **Install on PS3** after the build. **Installed** means Waldo verified installation. Check playability in the game.
 5. Search **Library** by song, artist, album or genre. Tap **Harmony**, or use **Filters** to find songs with three voices and a guitar solo. Select a part and sort by **Hardest** to rank that instrument. Tap a song for the breakdown.
 
+## Test the vocals
+
+Tap a vocal song in **Library** and go to **Vocal playtest**. Pick Solo or a harmony part, enter the song time in minutes and seconds, choose what happened and tap **Save moment**. Either household member can mark a passage while the factory is offline. The hosted site shares these reports. Reconnect the updated home factory once to enable the controls for your songs.
+
+Run [a vocal comparison](docs/VOCAL_LAB.md) to check the flagged passages across the available models. The phone shows measurements for the local chart after a fresh vocal check. Songs known only from PS3 metadata can still collect reports.
+
 ## Connect the home factory
 
 Use the existing Windows factory checkout with its models, vocal tools, Onyx and short drive mapping if applicable. Save your local work before switching branches. In PowerShell from Waldo, update to this branch.
 
 ```powershell
+Set-Location C:\dev\waldo
 git fetch origin
-git switch codex/song-library
+git switch codex/songbook-vocals
 git pull --ff-only
 & ".\Start Songbook.cmd"
 ```

@@ -46,6 +46,8 @@ window.songbook = (() => {
       const report = await fetch("/api/report",{method:"POST",headers:{...headers,"Content-Type":"application/json"},
         body:JSON.stringify(snapshot)});
       if (!report.ok) throw Error("Cannot send status updates.");
+      const flags=(await report.json()).playtests;
+      if (flags?.length) await bridge("/playtests",JSON.stringify(flags));
       if (full) lastLibrary = Date.now();
       el.textContent = problem || "This tab connects the factory. Leave it open while processing songs.";
     } catch (e) {

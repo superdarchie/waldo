@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 from importlib.util import find_spec
 
-from rb3f import config
+from rb3f import config, playtests
 from rb3f.vocals import check, model_files, pipeline
 from rb3f.vocals.common import log
 
@@ -39,9 +39,14 @@ def compare_song(slug: str, swift: bool = False, include=(), reference_midi=None
     output = song / "qa" / "vocals_compare"
     candidates = song / "analysis" / "vocal_candidates"
     rows = []
+    flags = playtests.for_song(song)
+    passages = []
 
     def record(name, candidate=None):
-        report = check.run(song, output / name, png=False, candidate=candidate, reference=reference)
+        report = check.run(song, output / name, png=False, candidate=candidate, reference=reference, flags=flags)
+        for result in report.get("playtests", []):
+            passages.append({"variant": name, **result, "matches_flag_revision":
+                             result["revision"] == report["chart_vocals_hash"] if result["revision"] else None})
         counts = report["notes"]
         row = {"variant": name, **report["playability"], **counts, "outside_phrases_s": report["uncovered_s"]}
         row["backing_missed_s"] = report.get("harmony", {}).get("backing_without_harmony_note_s")
@@ -82,6 +87,12 @@ def compare_song(slug: str, swift: bool = False, include=(), reference_midi=None
         writer = csv.DictWriter(f, fieldnames=list(rows[-1]))
         writer.writeheader()
         writer.writerows(rows)
+    if passages:
+        with (output / "playtests.csv").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(passages[0]))
+            writer.writeheader()
+            writer.writerows(sorted(passages, key=lambda r: (r["at_s"], r["part"], r["issue"])))
+        log(f"Reviewed {len(flags)} Songbook moments in {output / 'playtests.csv'}")
     log(f"{slug}   folded recall   missed seconds   talky seconds   syllables   continuations")
     for row in rows:
         recall = row["octave_folded_voiced_recall"]

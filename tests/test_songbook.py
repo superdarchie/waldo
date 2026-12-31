@@ -264,3 +264,37 @@ def test_duplicate_upload_does_not_replace_a_project(client, monkeypatch):
     result = runner.run_request("Day", "Morning", str(source))
     assert result["status"] == "Error" and "another recording" in result["qa_summary"]
     assert (config.song_dir(slug) / "audio/source.wav").read_bytes() == audio().read()
+
+
+def test_mobile_playtests_are_bound_to_the_chart_without_lyrics(client, phone):
+    from rb3f.vocals.check import vocals_hash
+    from rb3f import playtests
+    config.save_song("signal", dict(title="Signal", artist="Sun"))
+    folder = config.song_dir("signal")
+    ch = chart()
+    ch.save(folder / "chart/chart.json")
+    config.save_json(folder / "dist/build.json", {"shortname": "short", "folder": "OEXAMPLE"})
+    digest = vocals_hash(ch)
+    report = {"source": "chart", "chart_vocals_hash": digest, "windows": [{"t0": 0, "flags": ["private"]}],
+              "playability": {"octave_folded_voiced_recall": .75, "voiced_without_note_s": .25,
+                              "talky_s": .12, "voiced_s": 1., "secret": "private"}}
+    dest = folder / "qa/vocals_compare/current/check.json"
+    config.save_json(dest, report)
+    song, = phone.get("/api/library", headers=AUTH).json["songs"]
+    assert "private" not in json.dumps(song)
+    assert song["quality"]["review_times"] == [0]
+    assert song["revision"] == digest
+    flag = dict(song=song["play_id"], revision=digest, at_s=1, part="vocals", issue="late")
+    url = "/api/playtests/" + song["play_id"]
+    assert phone.post(url, json=flag).status_code == 401
+    for overrides in [dict(issue="lyrics"), dict(part=None), dict(at_s=True), dict(at_s=3000), dict(text="private")]:
+        assert phone.post(url, json={**flag, **overrides}, headers=AUTH).status_code == 400
+    assert phone.post(url, json=flag, headers=AUTH).status_code == 200
+    actual, = playtests.for_song(folder)
+    assert actual == {k:v for k,v in flag.items() if k != "song"}
+    assert [actual] == phone.get(url, headers=AUTH).json
+    ch.parts["vocals"].notes[0] = VocalNote(0, 240, 65, "private", "")
+    ch.save(folder / "chart/chart.json")
+    updated, = phone.get("/api/library", headers=AUTH).json["songs"]
+    assert updated["play_id"] == song["play_id"] and "quality" not in updated
+    assert phone.post(url, json=flag, headers=AUTH).status_code == 409

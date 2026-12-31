@@ -395,8 +395,44 @@ class ReferenceTracks:
         return crepe_track(lead_audio(self.song_dir, {"summary": self.summary}))
 
 
+def playtest_windows(chart, tm, reference, flags):
+    """Describe the same four seconds for each variant. Never score an isolated part against a chord."""
+    scores = []
+    duet = (reference.summary.get("duet") or {}).get("detected")
+    for flag in flags:
+        key = flag["part"]
+        at = flag["at_s"]
+        part = chart.parts.get(key)
+        a, b = max(0, at - 2), at + 2
+        trk = reference.lead if key == "vocals" else None
+        if duet and key == "harm1" and reference.has("vocals_lead"):
+            trk = reference.singer_a
+        if duet and key == "harm2" and reference.has("vocals_backing"):
+            trk = reference.backing
+        notes = []
+        for n in part.notes if part else []:
+            start = tm.tick_to_sec(n.tick)
+            end = tm.tick_to_sec(n.tick + max(1, n.dur))
+            if start >= b or end <= a:
+                continue
+            talky = n.pitch is None or any(c in (n.flags or "") for c in "#^")
+            notes.append(dict(t0=max(a, start)-a, t1=min(end, b)-a, talky=talky,
+                              pitch=n.pitch, continuation="+" in (n.flags or "")))
+        score = {}
+        if trk is not None:
+            frames = slice(round(a / HOP), round(b / HOP))
+            cropped = {k: trk[k][frames] for k in ("midi", "voiced")}
+            if len(cropped["voiced"]):
+                score, _ = _playability(notes, cropped, np.ones_like(cropped["voiced"], bool))
+        scores.append({**flag, "part_present": bool(part), "notes_in_window": len(notes),
+                       "target_s": round(sum(n["t1"] - n["t0"] for n in notes), 2),
+                       **{k: score.get(k) for k in ("voiced_s", "voiced_without_note_s", "unvoiced_under_note_s",
+                                                    "octave_folded_voiced_recall")}})
+    return scores
+
+
 def run(song_dir: Path, out_dir: Path | None = None, png: bool = True, candidate: str | Path | None = None,
-        reference: ReferenceTracks | None = None) -> dict:
+        reference: ReferenceTracks | None = None, flags=()) -> dict:
     from rb3f.model import Chart, part_from_json
     from rb3f.timing import TempoMap
 
@@ -419,6 +455,8 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True, candidate
     reference = reference or ReferenceTracks(song_dir, vj)
     trk = reference.lead
     rep = check(ch, tm, trk)
+    if flags:
+        rep["playtests"] = playtest_windows(ch, tm, reference, flags)
     rep["authoring"] = authoring_profile(ch, tm)
     if ("coverage" in (vj.get("duet") or {}) and {"harm1", "harm2"} <= ch.parts.keys()
             and reference.has("vocals_lead") and reference.has("vocals_backing")):

@@ -274,3 +274,25 @@ def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
         assert tab.post("/api/link/install/" + JOB, headers=AUTH).status_code == 409
     finally:
         finish.set()
+
+
+def test_offline_playtest_sync_replays_safely(home, monkeypatch):
+    tab, client, console = home
+    monkeypatch.setattr(connected, "probe", lambda: "Offline")
+    config.save_json(config.CORPUS / "library.json", [dict(title="Title", shortname="short", folder="pack")])
+    def snapshot():
+        return tab.get("/api/link?library=1",headers=AUTH).json
+    report = snapshot()
+    assert report["playtest_cursor"] == 0
+    song, = report["songs"]
+    assert "quality" not in song
+    path = "/api/link/playtests"
+    row = dict(id=1,song=song["play_id"],revision="",at_s=20,part="harm2",issue="handoff")
+    assert tab.post(path, json=[row]).status_code == 401
+    assert tab.post(path, json=[row,dict(row,id=2,at_s=-1)],headers=AUTH).status_code == 400
+    assert snapshot()["playtest_cursor"] == 0
+    for _ in range(2):
+        assert tab.post(path, data=json.dumps([row]),headers=AUTH).status_code == 200
+    assert snapshot()["playtest_cursor"] == 1
+    assert len(tab.get("/api/playtests/"+row["song"], headers=AUTH).json) == 1
+    assert not client.read_queue()

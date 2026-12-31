@@ -37,6 +37,14 @@ If you have a locally licensed reference MIDI for **that recording**, append `--
 
 For actual gameplay, play the same passage in Solo and Harmonies, swapping singers on the second pass. Record where the expected answer goes missing, where a pitch changes incorrectly and where a phrase leaves too little breathing room. Test one change at a time. Once chosen, the corresponding `rb3f vocals` flags are `--pitch-tracker`, `--note-model` and `--harmony-routing`. That command replaces active analysis. Follow the normal chart, check and build process before installing a package. Comparisons never install anything.
 
+## Link the listening test to Songbook
+
+Re-pair [Songbook](https://waldo-songbook.unhurriedheron2048.chatgpt.site) after updating the Windows checkout. Use **Library**, open a song and look for **Vocal playtest**. A time chip fills in the start of a flagged window from the local check. Enter the actual moment you heard the issue in minutes and seconds. Choose the part you were singing. Save good moments too so a later change can be checked for regressions.
+
+The phones see the latest household reports for the song. The owner’s paired tab copies new reports to `corpus/playtests.sqlite3` during library refreshes, usually within two minutes. Repeated delivery is safe. Local Wi-Fi entries stay on the PC. The site receives no lyric text, recording, raw note data or filesystem paths from this feature. The short revision identifies the local vocal layout at sync time. It cannot verify what version the PS3 played.
+
+The next `vocals-compare` writes `playtests.csv` beside `summary.csv` for the latest 100 moments on that build's song identity. It covers two seconds either side of each timestamp. Compare note counts, target duration, missed singing, silent targets and folded pitch recall. The solo line uses the same checker audio as the full report. HARM1 and HARM2 use the two separate stems of a detected duet. When individual audio is unavailable, the acoustic fields stay empty. Check `matches_flag_revision` before interpreting old feedback. On the phone, quality metrics are hidden if the check is stale, the local chart has changed or no singing was detected.
+
 ## Models and licenses
 
 - [RMVPE via rmvpe-lite](https://github.com/thewh1teagle/rmvpe-lite/releases/tag/model-files-v1.0) runs on CPU with overlapping windows.
