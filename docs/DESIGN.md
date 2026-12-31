@@ -7,10 +7,20 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
 ## 0. Ground rules
 
 - **Input is a local media file the user supplies** (`input/`). Songbook can stage the user's
-  uploads or import files from an explicitly shared Drive folder before ingestion. Lyrics
-  come from a user-supplied file next to the audio, an embedded lyrics tag, or from
+  uploads or import files from an explicitly shared Drive folder before ingestion. Nothing is
+  looked up or downloaded. Lyrics come from a user-supplied file (`--lyrics`, `Track.lyrics.txt`,
+  or a `lyrics.txt` alone with one recording), an embedded lyrics tag, or from
   speech recognition on the user's own file. Never print lyric text to stdout/logs/reports beyond
-  counts and timings (lyrics live only in the song's own working files).
+  counts and timings (lyrics live only in the song's own working files). Covers are generated
+  (`rb3f cover`) unless given explicitly; images next to the audio are never adopted.
+- **One song, one folder, one song ID.** A queue request for a song that already exists in
+  `songs/` or on the console is linked to it (`rb3f.catalog.link_request`); finished and
+  hand-arranged songs are never rebuilt by a request.
+- **Console safety.** Every FTP use of the PS3 takes the shared lock in `rb3f/consolelock.py`
+  (the same `tmp/ps3_install.lock` + `tmp/ps3_ftp_pause.flag` as `scripts/batch_songs.py`).
+  Every install first passes `rb3f/installcheck.py` (validation, package, end-of-song check).
+  Songbook installs are approved on the factory PC (`rb3f sheets approve`), never by the
+  hosted site.
 - **Charts must be fun, not literal.** Rhythm follows what is audible in the instrument's stem;
   lane choices follow contour, are consistent for repeated riffs, and move enough to stay
   interesting. Previous attempt ("STRUM auto-chart") mapped detected notes rigidly and felt
@@ -28,7 +38,7 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
 | GPU | RTX 2070, 8 GB VRAM (no bf16 — use fp16/fp32). 16 GB RAM, i7-9700. One GPU job at a time. |
 | Onyx | `R:\tools\onyx\onyx.exe` (20261111). `onyx unwrap x.mid.edat --to x.mid`, `onyx unwrap x.mogg --to x.ogg`, `onyx import`, `onyx build`, hidden `onyx debug song.yml gen/target/<t>/rb3-ps3.pkg`, `onyx pkg`, `onyx edat`, `onyx midi-text`. See `research/onyx_toolchain.md`. |
 | ffmpeg | not on PATH; use the `imageio-ffmpeg` wheel's binary (wrapper in `rb3f/config.py`). |
-| PS3 | `10.0.0.246`, webMAN MOD FTP :21 (anonymous) + HTTP :80. Game dir `/dev_hdd0/game/BLUS30463`. The FTP server cannot handle aborted transfers: always read/write whole files. **Only the build/deploy module may talk to the PS3, and only the orchestrator runs writes.** |
+| PS3 | address in `config.yaml`, webMAN MOD FTP :21 (anonymous) + HTTP :80. Game dir `/dev_hdd0/game/BLUS30463`. The FTP server cannot handle aborted transfers: always read/write whole files. **Only the build/deploy module may talk to the PS3, and only the orchestrator runs writes.** |
 | Research | `research/rb3_authoring_reference.md` (rules, cite it), `research/autochart_survey.md` (models), `research/onyx_toolchain.md`, `research/rb3dx_ps3_install.md`, `research/rb3_practice_sections_all.txt` |
 | Reference corpus | `corpus/library.json` (185 installed customs, 115 Harmonix-authored), decrypted charts in `corpus/mid/*.mid` (184). Audio for three of them in `corpus/ps3_raw/USRDIR/<FOLDER>/songs/<short>/<short>.mogg`: *Mess* (previous STRUM auto-chart, the A/B baseline), *Starman* (multitrack, keys, harmonies), *You're Welcome* (human-charted Moana number — closest style reference for the first target song). |
 
@@ -50,7 +60,10 @@ rb3f/
   validate.py      hard rules + fun metrics                          [chart]
   build.py         Onyx project + PKG                                [build]
   ps3.py           FTP/webMAN deploy, library scan                   [build]
+  consolelock.py   the one-console-user lock + pause flag            [build]
+  installcheck.py  checks before any install (QA, package, end of song) [build]
   sheets.py        Google Sheets queue/library                       [later]
+  approvals.py     Songbook install requests, approved on this PC    [later]
 docs/              DESIGN.md, CHARTER_GUIDE.md, CORPUS_FINDINGS.md
 songs/<slug>/      one working folder per song (see §3)
 corpus/            reference data + profile.json

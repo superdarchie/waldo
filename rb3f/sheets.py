@@ -11,7 +11,8 @@ Pipeline callback protocol (``process_request``)
 ------------------------------------------------
 ``process_request(row) -> result`` where ``row`` is a dict with ``title``, ``artist``,
 ``audio_path`` (str, an existing file), ``target_vocals`` (None for Auto, else 1/2/3),
-``row_id``, ``notes`` and ``progress`` - a function ``progress(status, note="")`` which sets the
+``row_id``, ``notes``, ``slug`` (an unfinished project an earlier queue request created, to
+continue; None for a new song) and ``progress`` - a function ``progress(status, note="")`` which sets the
 row's Status (one of STATUSES) and writes ``note`` to the QA Summary column. It returns
 ``{"ok": bool, "slug": str, "shortname": str, "qa_summary": str}``; optional extras
 (``status`` to force a final status such as "QA Failed", ``album``, ``year``, ``song_id``,
@@ -22,6 +23,7 @@ Row ids are sheet row numbers (header = row 1). Do not sort the queue tab while 
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -33,7 +35,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from rb3f import catalog, intake, references
+from rb3f import catalog, intake
 from rb3f import config as _cfg
 from rb3f.catalog import rank_to_tier  # re-export for callers of sheets.rank_to_tier
 from rb3f.intake import AUDIO_EXTS
@@ -50,11 +52,23 @@ LIBRARY_HEADERS = ["Song Title", "Artist", "Album", "Year", "Shortname", "Song I
                    "Genre", "Harmony", "Busiest", "Solos", "Length", "State", "Sections",
                    "Expert notes (G/B/D/K/V)", "Distinct (G/B/D/K/V)", "Notes/s (G/B/D/K/V)", "Lyrics"]
 QUEUE_HEADERS = ["Song Title", "Artist", "Audio File (optional)", "Target Vocals", "Notes", "Status",
-                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)", "Genre", "Mode", "Studio reference", "Cloud request"]
+                 "QA Summary", "Shortname", "Updated", "Vocal Gender (optional)", "Genre", "Mode", "Cloud request"]
 # New columns go at the end so that `sheets setup` can upgrade an existing queue tab
 # without moving the data of older rows (the header row is rewritten in place).
+# Retired columns are removed (with their data) by `ensure_layout` before the header is
+# rewritten, so the columns after them keep their data.
+RETIRED_QUEUE_COLUMNS = ("Studio reference",)
 TARGET_VOCALS = ["Auto", "1", "2", "3"]
 VOCAL_GENDERS = ["", "male", "female"]
+
+# Factory notes without paths, names or IDs. Songbook shows exactly these on the hosted page
+# (rb3f.connected); any other QA Summary text stays on this PC.
+LINKED_BUILT = "Already built at the factory."
+ON_PS3 = "Already on the PS3."
+ON_PS3_TITLE_ONLY = "A song with this title is already on the PS3. Add the artist if you meant a different one."
+LINKED_WAITING = "The factory already has this song in progress. It will be ready when the owner finishes it."
+AMBIGUOUS = "Several songs match this request. Add the artist."
+PUBLIC_NOTES = {LINKED_BUILT, ON_PS3, ON_PS3_TITLE_ONLY, LINKED_WAITING, AMBIGUOUS}
 
 
 def _parse_gender(s) -> str | None:
@@ -78,7 +92,7 @@ def queue_spec(name="Request Queue") -> TabSpec:
              ("Status", "Needs audio", _AMBER, None), ("Status", "Error", _RED, None),
              ("Status", "QA Failed", _RED, None), ("Status", "Queued", _GREY, None)]
     rules += [("Status", s, _BLUE, None) for s in ("Separating", "Analyzing", "Charting", "Building", "Deploying")]
-    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120, 115, 120, 280, 220],
+    return TabSpec(name, QUEUE_HEADERS, widths=[240, 180, 260, 100, 220, 110, 320, 150, 140, 120, 115, 120, 220],
                    dropdown_col="Status", dropdown_values=STATUSES, cf_rules=rules,
                    dropdowns={"Mode": intake.MODES, "Target Vocals": TARGET_VOCALS,
                               "Vocal Gender (optional)": VOCAL_GENDERS[1:]})
@@ -145,7 +159,24 @@ class SheetClient:
     @_serialized
     def ensure_layout(self) -> None:
         self.backend.ensure_tab(self.lib_spec)
+        self._drop_retired_columns()
         self.backend.ensure_tab(self.q_spec)
+
+    def _drop_retired_columns(self) -> None:
+        """Remove retired queue columns from an older tab, shifting later columns left."""
+        try:
+            rows = self.backend.read_all(self.q_spec.name)
+        except Exception:  # noqa: BLE001 - the tab does not exist yet; ensure_tab creates it
+            return
+        if not rows:
+            return
+        drop = {i for i, h in enumerate(rows[0]) if h.strip() in RETIRED_QUEUE_COLUMNS}
+        if not drop:
+            return
+        width = max(len(r) for r in rows)
+        table = [[v for i, v in enumerate(list(r) + [""] * (width - len(r))) if i not in drop] + [""] * len(drop)
+                 for r in rows]
+        self.backend.write_rows(self.q_spec.name, 1, table)
 
     def _table(self, spec: TabSpec):
         rows = self.backend.read_all(spec.name)
@@ -230,7 +261,7 @@ class SheetClient:
             ("target_vocals", "Target Vocals"), ("notes", "Notes"), ("status", "Status"),
             ("qa_summary", "QA Summary"), ("shortname", "Shortname"), ("updated", "Updated"))}
         for key, label in (("vocal_gender", "Vocal Gender"), ("genre", "Genre"), ("mode", "Mode"),
-                           ("reference", "Studio reference"), ("cloud_id", "Cloud request")):
+                           ("cloud_id", "Cloud request")):
             if any(h.startswith(label) for h in headers):
                 idx[key] = self._col(headers, label)
         out = []
@@ -240,7 +271,6 @@ class SheetClient:
                 continue
             rec.setdefault("vocal_gender", "")
             rec.setdefault("genre", "")
-            rec.setdefault("reference", "")
             rec.setdefault("cloud_id", "")
             rec["mode"] = rec.get("mode") or "Song"
             rec["row_id"] = n
@@ -252,7 +282,7 @@ class SheetClient:
 
     @_serialized
     def set_status(self, row_id: int, status: str, qa_summary: str | None = None, shortname: str | None = None,
-                   *, expected=None, reference: str | None = None) -> None:
+                   *, expected=None) -> None:
         if status not in STATUSES:
             raise ValueError(f"unknown status {status!r}")
         headers, table = self._table(self.q_spec)
@@ -269,8 +299,6 @@ class SheetClient:
                (row_id, self._col(headers, "Updated") + 1, _now())]
         if qa_summary is not None:
             ups.append((row_id, self._col(headers, "QA Summary") + 1, qa_summary))
-        if reference is not None:
-            ups.append((row_id, self._col(headers, "Studio reference") + 1, reference))
         if shortname is not None:
             ups.append((row_id, self._col(headers, "Shortname") + 1, shortname))
         self.backend.update_cells(self.q_spec.name, ups)
@@ -707,9 +735,13 @@ def _parse_vocals(s: str):
 
 
 def process_pending(client: SheetClient, process_request: Callable | None = None, say=print, dirs=None) -> dict:
-    """One poll pass. Returns counts. Rows whose audio is missing become `Needs audio`."""
+    """One poll pass. Returns counts. Rows whose audio is missing become `Needs audio`.
+
+    A request for a song that already exists (a songs/ project or a console song) is linked to
+    it instead of starting a second project: see `rb3f.catalog.link_request`."""
     process_request = process_request or default_process_request
-    counts = dict.fromkeys(("pending", "needs_audio", "installed", "built", "exported", "failed", "skipped"), 0)
+    counts = dict.fromkeys(("pending", "needs_audio", "installed", "built", "exported", "failed", "skipped",
+                            "linked"), 0)
     runner_ok = True
     for row in client.pending():
         counts["pending"] += 1
@@ -718,11 +750,42 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
         def update(status, **kwargs):
             client.set_status(rid, status, expected=row, **kwargs)
 
+        def wait(status, note):
+            """A row that stays pending: write only when something changed."""
+            if row["status"] != status or row["qa_summary"] != note:
+                update(status, qa_summary=note)
+
         if row["mode"] not in intake.MODES:
             update("Error", qa_summary="Choose Song, Song + MP3 or Media.")
             counts["failed"] += 1
             continue
+        resume = None
+        if row["mode"] != "Media":
+            link = catalog.link_request(row["title"], row["artist"])
+            if link and link.kind in ("built", "console"):
+                status = "Installed" if link.installed else "Built"
+                note = LINKED_BUILT if status == "Built" else ON_PS3 if row["artist"] else ON_PS3_TITLE_ONLY
+                update(status, qa_summary=note, shortname=link.shortname)
+                say(f"  row {rid}: {row['title']} - linked to an existing song ({status.lower()})")
+                counts["linked"] += 1
+                continue
+            if link and link.kind == "busy":
+                wait("Queued", LINKED_WAITING)
+                say(f"  row {rid}: {row['title']} - waits for songs/{link.slug}")
+                counts["linked"] += 1
+                continue
+            if link and link.kind == "ambiguous":
+                wait("Needs audio", AMBIGUOUS)
+                counts["needs_audio"] += 1
+                continue
+            resume = link.slug if link else None
         m = find_audio(row["title"], row["artist"], row["audio_file"], dirs=dirs)
+        if resume and m.path is None:
+            # continue the queue's own unfinished project from the recording it already holds
+            song = _cfg.load_song(resume)
+            own = _cfg.song_dir(resume) / song["source_file"] if song.get("source_file") else None
+            if own is not None and own.is_file():
+                m = AudioMatch(own, f"continuing songs/{resume}", 100.0)
         if (m.path is None and not row["audio_file"] and dirs is None
                 and not m.explanation.startswith("Multiple")):
             from rb3f.drive import fetch
@@ -740,11 +803,7 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
             name = row["title"] + (" by " + row["artist"] if row["artist"] else "")
             note = (m.explanation if row["audio_file"] or m.explanation.startswith("Multiple") else
                     f"No unique recording found for {name}. Attach your file or add it to your library.")
-            link = ""
-            if row["mode"] != "Media" and not row["reference"] and not row["audio_file"]:
-                link = references.lookup(row["title"], row["artist"])
-            if row["status"] != "Needs audio" or row["qa_summary"] != note or link:
-                update("Needs audio", qa_summary=note, reference=link or None)
+            wait("Needs audio", note)
             say(f"  row {rid}: {row['title']} - needs audio")
             continue
         if not runner_ok and row["mode"] != "Media":
@@ -757,7 +816,7 @@ def process_pending(client: SheetClient, process_request: Callable | None = None
 
         req = {"row_id": rid, "title": row["title"], "artist": row["artist"], "audio_path": str(m.path),
                "target_vocals": _parse_vocals(row["target_vocals"]), "notes": row["notes"], "progress": progress,
-               "vocal_gender": _parse_gender(row.get("vocal_gender")), "genre": row["genre"]}
+               "vocal_gender": _parse_gender(row.get("vocal_gender")), "genre": row["genre"], "slug": resume}
         try:
             if row["mode"] in ("Media", "Song + MP3"):
                 progress("Building", "Exporting MP3")
@@ -835,8 +894,18 @@ def _cmd_add(args):
                                               args.vocal_gender or "", args.genre, args.mode))
 
 
+def _cmd_approve(args):
+    from rb3f import approvals
+
+    c = _client(args)
+    c.ensure_layout()
+    return approvals.approve(c, args.row, yes=args.yes, wait=args.wait)
+
+
 def _cmd_poll(args):
     from filelock import FileLock, Timeout
+
+    from rb3f import consolelock
 
     c = _client(args)
     try:
@@ -846,7 +915,8 @@ def _cmd_poll(args):
                 for row in c.read_queue():
                     if row["status"] in ("Separating", "Analyzing", "Charting", "Building"):
                         c.set_status(row["row_id"], "Queued", "Resuming interrupted build", expected=row)
-                    if row["cloud_id"] and row["status"] == "Deploying":
+                    # an approved install may be running right now in `sheets approve`
+                    if row["cloud_id"] and row["status"] == "Deploying" and not consolelock.install_locked():
                         c.set_status(row["row_id"], "Install failed",
                                      "Installation interrupted. Check the PS3 before retrying.", expected=row)
             if args.sheets_cmd == "serve":
@@ -908,5 +978,14 @@ def register(subparsers) -> None:
                 sp.add_argument("--lan", action="store_true", help="allow phones on trusted private Wi-Fi (HTTP)")
                 sp.add_argument("--connect", action="store_true", help="link this computer to private hosted Songbook")
                 sp.add_argument("--open-browser", action="store_true", help="open the --connect pairing link on this PC")
-                sp.add_argument("--allow-install", action="store_true", help="allow owner-confirmed PS3 installs with --connect")
+                # removed: installs asked for on Songbook are approved on this PC (`sheets approve`)
+                sp.add_argument("--allow-install", action="store_true", help=argparse.SUPPRESS)
                 sp.add_argument("--no-worker", action="store_true", help="browse and queue without starting builds")
+    ap = sub.add_parser("approve", help="list Songbook install requests, or approve and install one (queue ROW) "
+                                        "on the PS3; only this local command can install a Songbook request")
+    ap.add_argument("row", nargs="?", type=int, help="queue row of the request (see the list)")
+    ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    ap.add_argument("--wait", type=float, default=600,
+                    help="seconds to wait for another job's console lock before giving up (default 600)")
+    ap.add_argument("--local", action="store_true", help="force the local CSV files")
+    ap.set_defaults(func=_cmd_approve)

@@ -56,3 +56,10 @@ corpus/audio_tests/
 corpus/friend/
 queue.csv.lock
 queue.worker.lock
+# Songbook: hosted-worker tooling and local state (pending installs, refused requests and the
+# console lock live under tmp/, ignored above; the pairing token is kept in memory only)
+.openai/
+songbook/node_modules/
+songbook/dist/
+songbook/.wrangler/
+.dev.vars

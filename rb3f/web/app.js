@@ -176,11 +176,9 @@ function renderQueue() {
   $("queue").innerHTML = queue.slice().reverse().map((r,i) => {
     const needs = r.status === "Needs audio", failed = ["Error","QA Failed"].includes(r.status);
     const complete = ["Built","Exported","Installed"].includes(r.status);
-    const reference = /^https:\/\/www\.youtube\.com\/watch\?v=[a-zA-Z0-9_-]{11}$/.test(r.reference);
     return `<article class="job"><div class="bar"><div class="name">${escapeHTML(r.title)}</div>
       <span class="badge ${needs || failed ? "warn" : complete ? "good" : ""}">${escapeHTML(r.status || "Queued")}</span></div>
       <p>${join(r.artist,r.mode,r.updated)}</p><p>${escapeHTML(r.qa_summary)}</p>
-      ${reference ? `<p><a href="${escapeHTML(r.reference)}" target="_blank" rel="noreferrer">Check suggested studio version ↗</a></p>` : ""}
       ${hosted ? window.songbook.actions(r) : ""}
       ${needs || failed ? `<button data-retry="${queue.length-1-i}">${needs ? "Attach file" : "Retry request"}</button>` : ""}</article>`;
   }).join("") || empty("The queue is empty", "Add a song here or paste a list of requests.", "New request", "new");
@@ -245,7 +243,7 @@ form.addEventListener("submit", async event => {
     const data = new FormData();
     data.set("items", JSON.stringify(rows));
     if (!$("approve").hidden && fields.install.checked) {
-      if (!confirm("Approve installation of “"+rows[0].title+"” on the home PS3 as soon as it passes validation and the console is at the XMB?")) return;
+      if (!confirm("Ask the factory to install “"+rows[0].title+"” on the home PS3 once it passes validation? The owner approves each install on the factory computer.")) return;
       data.set("install","yes");
     }
     if (!batch && fields.audio.files.length) {

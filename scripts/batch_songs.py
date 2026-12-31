@@ -28,6 +28,13 @@ import time
 from pathlib import Path
 
 ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# The console lock, the pause flag and the pre-install checks live in the package, so that this
+# script, the PS3 scripts that import it and `rb3f` itself (deploy, library, Songbook) share one
+# implementation and the same paths (tmp/ps3_install.lock, tmp/ps3_ftp_pause.flag).
+from rb3f import consolelock, installcheck  # noqa: E402
+
 STAGES = ["separate", "beats", "analyze", "vocals", "sections", "chart", "validate", "build"]
 ARRANGED_GUARD = {"beats", "chart"}
 
@@ -68,21 +75,16 @@ def rb3f(*args: str) -> int:
 
 def install(slug: str) -> str:
     """End-of-song check on the built audio, then folder install. Never installs a failed build."""
-    import glob
     import shutil
-    import tempfile
 
     pkg = ROOT / "songs" / slug / "dist" / f"{slug}.pkg"
     if not pkg.exists():
         return "built but no pkg found"
-    moggs = sorted(glob.glob(str(Path(tempfile.gettempdir()) / "rb3fb" / slug / "onyx" / "gen-*" / "target" / "rb3"
-                                 / "rb3-ps3" / "songs" / "*" / "*.mogg")), key=os.path.getmtime)
-    if not moggs:
-        return "built, NOT installed (built audio not found for the end-of-song check)"
-    r = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "fix_mogg_end.py"), "inspect", moggs[-1],
-                        "--mid", str(ROOT / "songs" / slug / "onyx" / "notes.mid")], capture_output=True, text=True)
-    if '"verdict": "OK"' not in r.stdout:
-        return "built, NOT installed (end-of-song check failed)"
+    # validation without hard errors, the package build.json describes, and the end-of-song
+    # check on the .mogg inside that package (rb3f/installcheck.py, shared with Songbook)
+    problems = installcheck.problems(slug, pkg)
+    if problems:
+        return "built, NOT installed (" + "; ".join(problems) + ")"
     n = 1
     while (ROOT / "dist" / f"{slug}_v{n}.pkg").exists():
         n += 1
@@ -103,60 +105,16 @@ def install(slug: str) -> str:
     finally:
         if made_flag:
             FTP_PAUSE_FLAG.unlink(missing_ok=True)
-        try:
-            INSTALL_LOCK.rmdir()
-        except OSError:
-            pass
+        consolelock.release_install_lock()
 
 
-FTP_PAUSE_FLAG = ROOT / "tmp" / "ps3_ftp_pause.flag"
-SCAN_TMP = ROOT / "tmp" / "scan_moggs"
-INSTALL_LOCK = ROOT / "tmp" / "ps3_install.lock"
-
-
-def take_install_lock(give_up_after: int = 1800, stale_after: int = 1200) -> bool:
-    """One install at a time: the console's FTP server serves a single transfer.
-
-    The lock is a directory (creating one is atomic). A lock older than `stale_after` seconds is
-    taken to be left over from a crashed run and is taken over.
-    """
-    INSTALL_LOCK.parent.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    while True:
-        try:
-            INSTALL_LOCK.mkdir()
-            return True
-        except FileExistsError:
-            try:
-                if time.time() - INSTALL_LOCK.stat().st_mtime > stale_after:
-                    INSTALL_LOCK.rmdir()
-                    continue
-            except OSError:
-                pass
-            if time.time() - t0 > give_up_after:
-                return False
-            time.sleep(5)
-
-
-def claim_ftp(quiet_seconds: int = 20, give_up_after: int = 600) -> bool:
-    """Ask long-running console readers (scripts/ps3_scan_endings.py) to let go of the FTP link.
-
-    The console serves one transfer at a time. Readers finish their current file, then stay off the
-    link while the flag file exists; their download folder staying empty for a while means they have.
-    Returns True when this call created the flag (and so should remove it afterwards).
-    """
-    made = not FTP_PAUSE_FLAG.exists()
-    FTP_PAUSE_FLAG.parent.mkdir(parents=True, exist_ok=True)
-    FTP_PAUSE_FLAG.touch()
-    t0 = quiet_since = time.time()
-    while time.time() - t0 < give_up_after:
-        busy = SCAN_TMP.exists() and any(SCAN_TMP.iterdir())
-        if busy:
-            quiet_since = time.time()
-        elif time.time() - quiet_since >= quiet_seconds:
-            break
-        time.sleep(5)
-    return made
+# Names kept for scripts/ps3_upload_repairs.py and scripts/ps3_fetch_friend.py, which import this
+# module. One install at a time: the console's FTP server serves a single transfer.
+FTP_PAUSE_FLAG = consolelock.pause_flag_path()
+SCAN_TMP = consolelock.scan_tmp_path()
+INSTALL_LOCK = consolelock.install_lock_path()
+take_install_lock = consolelock.take_install_lock
+claim_ftp = consolelock.claim_ftp
 
 
 def main():

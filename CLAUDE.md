@@ -8,13 +8,19 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
 ## Non-negotiables
 
 - **Input is a local media file.** Do not add or run anything that downloads recordings, lyrics or
-  album artwork. Lyrics come from a `lyrics.txt` the user supplies or from speech recognition on
-  their file. Never print lyric text in chat, logs or reports — refer to bars and timings.
+  album artwork. Lyrics come from a `lyrics.txt` the user supplies (`--lyrics`) or from speech
+  recognition on their file. Covers are generated or given explicitly (`--cover`); an image next to
+  the audio is never adopted. Never print lyric text in chat, logs or reports — refer to bars and timings.
 - **Console safety.** PS3 is at the address in `config.yaml` (webMAN MOD FTP + HTTP). Its FTP
   server handles one transfer at a time and breaks on aborted transfers: whole-file reads/writes
   only, one job at a time. Back up before overwriting anything in the game folder
   (`scripts/ps3_rb3dx.py` shows the pattern; vanilla 1.05 backup is in `ps3/backup_pre_rb3dx`).
-  Never deploy a song whose `qa/report.json` has hard errors.
+  Every FTP use takes the shared lock in `rb3f/consolelock.py` (`tmp/ps3_install.lock` + pause
+  flag, same as `scripts/batch_songs.py`). Never deploy a song whose `qa/report.json` has hard
+  errors or that fails the end-of-song check (`rb3f/installcheck.py`, run by every installer).
+- **Songbook** (hosted request page): the hosted side can only ask for an install; the owner
+  approves each one on this PC with `rb3f sheets approve`. Never send it paths, IDs, folder
+  names, the console address, error text or lyrics (`rb3f/connected.py` decides what it sees).
 - **Paths.** Windows long paths are off on this machine. If the project sits under a long path, map
   a short drive (`subst R: <project>`) and use `R:\` everywhere. Run Python as
   `.venv\Scripts\python.exe -I -m rb3f ...`.
@@ -47,8 +53,9 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
 
 ## Where things are
 
-`rb3f/` package (audio/, vocals/, chart/, build.py, ps3.py, sheets.py, tab.py, marks.py,
-provenance.py, midi_io.py, ...), `scripts/` (batch_songs.py, make_arranger_copies.py,
+`rb3f/` package (audio/, vocals/, chart/, build.py, ps3.py, consolelock.py, installcheck.py,
+sheets.py, approvals.py, connected.py, tab.py, marks.py, provenance.py, midi_io.py, ...), `songbook/`
+(hosted Songbook worker), `scripts/` (batch_songs.py, make_arranger_copies.py,
 merge_arranged.py, PS3 tools),
 `docs/` (design, charter guide, corpus findings, build/audio notes, Sheets setup),
 `research/` (authoring rules, model survey, Onyx and Deluxe notes),

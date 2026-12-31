@@ -158,13 +158,16 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
 
     Called either as `run_request(title, artist, audio_path, target_vocals, progress)` or, as
     `sheets.default_process_request` does, with the whole row dict as the only argument.
-    Ingests the file (reusing an existing song folder with the same slug), runs
-    separate .. build and stops: deployment to the console is a separate explicit step.
+    Ingests the file into a new song folder, or continues an unfinished folder that an earlier
+    queue request created (`slug` in the row, or the one songs/ project with this title and
+    artist), runs separate .. build and stops: deployment to the console is a separate explicit
+    step. Never touches a project the queue did not create or a hand-arranged one.
     """
-    from rb3f import config
+    from rb3f import catalog, config, intake
     from rb3f.validate import qa_summary
 
     genre = kw.get("genre")
+    given = kw.get("slug")
     if isinstance(title, dict):
         genre = title.get("genre")
         row = title
@@ -173,6 +176,7 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
         target_vocals = row.get("target_vocals")
         progress = row.get("progress")
         vocal_gender = row.get("vocal_gender")
+        given = row.get("slug")
 
     def prog(status, note=""):
         if progress:
@@ -181,21 +185,38 @@ def run_request(title, artist: str | None = None, audio_path: str | None = None,
             except Exception:
                 pass
 
-    slug = config.slugify(title, artist)
-    res = {"ok": False, "slug": slug, "shortname": "", "qa_summary": ""}
+    res = {"ok": False, "slug": given or "", "shortname": "", "qa_summary": ""}
     try:
+        if not given:
+            found = catalog.factory_songs(title, artist)
+            if len(found) > 1:
+                raise ValueError("Several songs/ projects match this request; nothing was changed.")
+            given = found[0] if found else None
+        existing = bool(given)
+        slug = given or catalog.unique_slug(title, artist)
+        res["slug"] = slug
         sd = config.song_dir(slug)
-        existing = (sd / "song.json").exists()
-        if not existing:
+        if existing:
+            if not (sd / "song.json").is_file():
+                raise ValueError(f"songs/{slug} not found")
+            song = config.load_song(slug)
+            # Only the queue's own unfinished projects are continued; the owner's songs (and every
+            # hand-arranged one) are left exactly as they are.
+            if song.get("request_origin") != "queue" or catalog.arranged(slug):
+                raise ValueError(f"songs/{slug} already exists and was left unchanged.")
+        else:
             from rb3f.audio.ingest import new_song
             from rb3f.sheets import inferred_artist
 
             credit = artist or inferred_artist(Path(audio_path), title)
-            slug = new_song(audio_path, title, credit, slug=slug, genre=genre or None, vocal_gender=vocal_gender or None) or slug
+            slug = new_song(audio_path, title, credit, slug=slug, genre=genre or None,
+                            vocal_gender=vocal_gender or None, cover=intake.uploaded_cover(Path(audio_path))) or slug
             res["slug"] = slug
+            song = config.load_song(slug)
+            song["request_origin"] = "queue"
+            config.save_song(slug, song)
         song = config.load_song(slug)
-        if any((song.get(k) or "").casefold() != (v or "").casefold()
-               for k, v in (("title", title), ("artist", artist)) if v):
+        if any(catalog._key(song.get(k)) != catalog._key(v) for k, v in (("title", title), ("artist", artist)) if v):
             raise ValueError(f"Name collision with another project in songs/{slug}. Choose a distinct title.")
         if existing and song.get("source_file") and audio_path and Path(audio_path).is_file():
             previous = sd / song["source_file"]

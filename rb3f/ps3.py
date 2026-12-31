@@ -19,6 +19,9 @@ deploy:
 library: walk /dev_hdd0/game/BLUS30463/USRDIR/*/songs/songs.dta, parse every entry, and write
 corpus/library.json + corpus/library.csv (existing extra keys such as `mid`/`decrypt` kept).
 
+`deploy` and `library` take the shared console lock and pause flag first (rb3f/consolelock.py,
+the same ones scripts/batch_songs.py and the PS3 scripts use; `--wait` seconds, default 1800).
+
 Testing without the console: `--fake DIR` runs the same code against a local directory that
 plays the console (DIR/dev_hdd0/...; install.ps3 is simulated by extracting the pkg with
 scripts/ps3_pkg.py).  `--dry-run` never connects (deploy) / never writes (library).
@@ -530,11 +533,18 @@ def cmd_library(args) -> int:
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"{f}: {e}")
     else:
-        con = open_console(args)
+        from .consolelock import ConsoleBusy
+
         try:
-            rows, errors = scan_library(con, usrdir)
-        finally:
-            con.close()
+            with _console_turn(args):
+                con = open_console(args)
+                try:
+                    rows, errors = scan_library(con, usrdir)
+                finally:
+                    con.close()
+        except ConsoleBusy as e:
+            log(f"ERROR: {e}; nothing scanned")
+            return 1
     old = config.load_json(jpath, default=[]) if jpath.exists() else []
     merged = merge_library(old, rows, replace_all=True)
     old_keys = {(r.get("folder"), r.get("shortname")) for r in old}
@@ -676,18 +686,39 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     return {**plan, "installed": True, "pkg_left_on_console": leftover}
 
 
+def _console_turn(args):
+    """The shared console lock + pause flag (rb3f/consolelock.py) for a real console; a --fake
+    directory is not the console and needs neither."""
+    import contextlib
+
+    from . import consolelock
+
+    if getattr(args, "fake", None):
+        return contextlib.nullcontext()
+    wait = float(getattr(args, "wait", 1800))
+    if consolelock.install_locked() or consolelock.ftp_paused():
+        log(f"another job is using the PS3 link; waiting up to {wait:.0f}s for it")
+    return consolelock.console_link(wait=wait)
+
+
 def cmd_deploy(args) -> int:
-    con = None if args.dry_run else open_console(args)
+    from .consolelock import ConsoleBusy
+
     try:
-        deploy(args.slug, con=con, dry_run=args.dry_run, timeout=args.timeout, poll=args.poll,
-               library_json=Path(args.library_json) if args.library_json else None,
-               skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall)
-    except DeployError as e:
+        if args.dry_run:
+            deploy(args.slug, con=None, dry_run=True, library_json=Path(args.library_json) if args.library_json else None)
+            return 0
+        with _console_turn(args):
+            con = open_console(args)
+            try:
+                deploy(args.slug, con=con, dry_run=False, timeout=args.timeout, poll=args.poll,
+                       library_json=Path(args.library_json) if args.library_json else None,
+                       skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall)
+            finally:
+                con.close()
+    except (DeployError, ConsoleBusy) as e:
         print(f"[ps3] ERROR: {e}", file=sys.stderr)
         return 1
-    finally:
-        if con is not None:
-            con.close()
     return 0
 
 
@@ -702,6 +733,8 @@ def register(sub) -> None:
     p.add_argument("--library-json", help="library.json to update (default corpus/library.json)")
     p.add_argument("--reinstall", action="store_true", help="allow overwriting an installed folder")
     p.add_argument("--skip-xmb-check", action="store_true", help=argparse_suppress())
+    p.add_argument("--wait", type=float, default=1800,
+                   help="seconds to wait for another job's console lock (tmp/ps3_install.lock)")
     p.set_defaults(func=cmd_deploy)
 
     q = sub.add_parser("library", help="scan every USRDIR/*/songs/songs.dta into corpus/library.json + .csv")
@@ -710,6 +743,8 @@ def register(sub) -> None:
     q.add_argument("--local", metavar="USRDIR", help="scan a local USRDIR mirror instead of FTP")
     q.add_argument("--ip")
     q.add_argument("--library-json", help="output path (default corpus/library.json; .csv alongside)")
+    q.add_argument("--wait", type=float, default=1800,
+                   help="seconds to wait for another job's console lock (tmp/ps3_install.lock)")
     q.set_defaults(func=cmd_library)
 
 

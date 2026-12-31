@@ -110,6 +110,7 @@ def test_run_request_protocol(song, monkeypatch):
     s = json.loads((song / "song.json").read_text())
     for k in ("new", "separate", "beats", "analyze"):
         s["stages"][k] = {"done": True, "at": "2026-01-01 00:00:00", "notes": ""}
+    s["request_origin"] = "queue"          # only the queue's own unfinished projects are continued
     (song / "song.json").write_text(json.dumps(s))
     monkeypatch.setattr(config, "slugify", lambda t, a="": "psong")
     calls = []
@@ -129,6 +130,7 @@ def test_run_request_accepts_sheets_row(song, monkeypatch):
     s = json.loads((song / "song.json").read_text())
     for k in ("new", "separate", "beats", "analyze", "vocals", "chart"):
         s["stages"][k] = {"done": True, "at": "2026-01-01 00:00:00", "notes": ""}
+    s["request_origin"] = "queue"
     (song / "song.json").write_text(json.dumps(s))
     monkeypatch.setattr(config, "slugify", lambda t, a="": "psong")
     seen = []

@@ -1,14 +1,17 @@
 """Offline Songbook rehearsal. No PS3 traffic or copyrighted media."""
 import io
 import json
+import os
+import threading
 import time
 import wave
-from types import SimpleNamespace
 from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from rb3f import build, config, drive, ps3, runner, sheets
+from rb3f import approvals, build, config, consolelock, drive, installcheck, ps3, runner, sheets
 
 pytest.importorskip("flask")
 from rb3f import connected, mobile
@@ -27,14 +30,24 @@ def home(tmp_path, monkeypatch):
     client.ensure_layout()
     console = ps3.LocalConsole(tmp_path / "fake")
     monkeypatch.setattr(connected, "console", lambda: console)
-    app = mobile.create_app(client, "test", worker=True, connect=True, allow_install=True)
+    monkeypatch.setattr(approvals, "console", lambda: console)
+    monkeypatch.setattr(consolelock, "READER_QUIET", 0)
+    app = mobile.create_app(client, "test", worker=True, connect=True)
     app.testing = True
     return app.test_client(), client, console
 
 
-def submit(tab):
-    fields = {"items":json.dumps([{"title":TITLE}]), "cloud_id":JOB}
+def submit(tab, job=JOB, **files):
+    fields = {"items": json.dumps([{"title": TITLE}]), "cloud_id": job, **files}
     return tab.post("/api/link/import", data=fields, headers=AUTH)
+
+
+def wav(path=None):
+    out = io.BytesIO() if path is None else str(path)
+    with wave.open(out, "wb") as fp:
+        fp.setparams((1, 2, 8000, 0, "NONE", ""))
+        fp.writeframes(bytes(16000))
+    return out
 
 
 def test_private_pairing_idempotency_and_title_only_without_audio(home):
@@ -47,6 +60,8 @@ def test_private_pairing_idempotency_and_title_only_without_audio(home):
     assert sheets.process_pending(client)["needs_audio"] == 1
     report = tab.get("/api/link?library=1", headers=AUTH).json
     assert report["console"] == "At XMB" and report["rows"][0]["status"] == "Needs audio"
+    # a request without local audio simply waits for a file
+    assert report["rows"][0]["qa_summary"] == connected.STATUS_NOTES["Needs audio"]
     assert str(config.ROOT) not in json.dumps(report)
     assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 409
     assert console.http_log == ["/cpursx.ps3"]
@@ -89,19 +104,28 @@ def test_long_history_reports_every_song(home):
     assert len(set(ids)) == 502
 
 
+def test_rejected_upload_is_answered_so_the_hosted_copy_is_dropped(home):
+    tab, client, _ = home
+    bad = JOB[:-1] + "f"
+    r = submit(tab, bad, audio=(io.BytesIO(b"x"), "notes.exe"))
+    assert r.status_code == 200 and r.json["rejected"]
+    assert not client.read_queue() and not list(config.INPUT.glob("mobile/*"))
+    row, = [r for r in tab.get("/api/link", headers=AUTH).json["rows"] if r["cloud_id"] == bad]
+    assert row["status"] == "Error" and row["qa_summary"] == connected.REJECTED
+    assert submit(tab, bad).json["added"] == 0          # offered again: still not imported
+
+
 def test_authorized_drive_fetch(home, monkeypatch):
     tab, client, console = home
     submit(tab)
     assert sheets.process_pending(client)["needs_audio"] == 1
     config.CONFIG_FILE.write_text("drive_folder_id: folder\n")
-    audio = io.BytesIO()
-    with wave.open(audio, "wb") as fp:
-        fp.setparams((1, 2, 8000, 0, "NONE", ""))
-        fp.writeframes(bytes(16000))
+    audio = wav()
     files = [dict(id="id1",name="Cast - Let It Grow.wav"), dict(id="id2",name="Cast - Let It Grow.lyrics.txt"),
              dict(id="id3",name="Cast - Let It Grow.jpg"), dict(id="id4",name="Cast - Let It Grow (Live).wav")]
     assert drive.select(files, TITLE, "Other") == []
     assert drive.select(files + [files[0]], TITLE, "") == []
+    fetched = []
     class Response:
         def __init__(self, value):
             self.value = value
@@ -120,6 +144,7 @@ def test_authorized_drive_fetch(home, monkeypatch):
             assert url.startswith(drive.API)
             if url == drive.API:
                 assert params["q"] == "'folder' in parents and trashed = false"
+            fetched.append(url.split("/")[-1])
             return Response(url.split("/")[-1])
     monkeypatch.setattr(drive, "fetch", partial(drive.fetch, session=Drive()))
     monkeypatch.setattr(runner, "run", partial(stage_fixture, expected_artist="Cast"))
@@ -127,7 +152,9 @@ def test_authorized_drive_fetch(home, monkeypatch):
     project = config.song_dir(SLUG)
     assert (project / "audio/source.wav").read_bytes() == audio.getvalue()
     assert (project / "lyrics.txt").read_bytes() == b"id2"
-    assert (project / "cover.jpg").read_bytes() == b"id3"
+    # album artwork next to the recording is never fetched or adopted
+    assert "id3" not in fetched and config.load_song(SLUG)["cover"] is None
+    assert not list(project.glob("cover.*"))
     assert console.http_log == []
 
 
@@ -164,55 +191,173 @@ def stage_fixture(slug, expected_artist="Unknown Artist", **kw):
     return {"ok":True}
 
 
-@pytest.mark.parametrize("scenario",["ok","hard errors","game running","tamper","disabled"])
-def test_let_it_grow_to_simulated_console(home, monkeypatch, scenario):
+@pytest.fixture
+def built(home, monkeypatch):
+    """A hosted request for Let It Grow, built by the (simulated) factory."""
     tab, client, console = home
     submit(tab)
     config.INPUT.mkdir()
-    with wave.open(str(config.INPUT / f"{TITLE}.wav"), "wb") as fp:
-        fp.setparams((1,2,8000,0,"NONE",""))
-        fp.writeframes(bytes(16000))
-    monkeypatch.setattr(runner,"run",stage_fixture)
-    monkeypatch.setattr(ps3,"_pkg_module",lambda: SimpleNamespace(Pkg=FixturePackage))
+    wav(config.INPUT / f"{TITLE}.wav")
+    monkeypatch.setattr(runner, "run", stage_fixture)
+    monkeypatch.setattr(ps3, "_pkg_module", lambda: SimpleNamespace(Pkg=FixturePackage))
     monkeypatch.setattr(ps3, "deploy", partial(ps3.deploy, poll=0.01, timeout=2))
+    checks = []
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: checks.append(slug) or (True, "OK"))
+    monkeypatch.setattr(connected, "probe", lambda: "Not reachable")    # no background scan in these tests
     assert sheets.process_pending(client)["built"] == 1
     assert console.http_log == []
+    row, = client.read_queue()
+    return SimpleNamespace(tab=tab, client=client, console=console, row=row, checks=checks)
+
+
+def approve(b, **kw):
+    kw.setdefault("yes", True)
+    return approvals.approve(b.client, b.row["row_id"], wait=0, quiet_seconds=0, say=lambda *a: None,
+                             con_factory=lambda: b.console, **kw)
+
+
+def test_hosted_install_request_needs_local_approval(built):
+    tab, client, console = built.tab, built.client, built.console
+    r = tab.post("/api/link/install/"+JOB, headers=AUTH)
+    assert r.status_code == 202 and r.json["pending"]
+    # asking never opens the console and never installs
+    assert console.http_log == [] and not (console.root / "dev_hdd0/game/BLUS30463/USRDIR/OTEST").exists()
+    assert client.read_queue()[0]["status"] == "Built"
+    assert list(approvals.pending()) == [JOB]
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202      # idempotent
+    hosted = [r for r in tab.get("/api/link", headers=AUTH).json["rows"] if r["cloud_id"] == JOB][0]
+    assert hosted["qa_summary"] == approvals.WAITING
+    # the owner declines at the prompt: nothing happens, the request stays
+    assert approve(built, yes=False, ask=lambda q: "no") == 1
+    assert "/install.ps3/dev_hdd0/packages/letitgrow.pkg" not in console.http_log and approvals.pending()
+    # the owner approves on this PC
+    assert approve(built, yes=False, ask=lambda q: "yes") == 0
+    assert client.read_queue()[0]["status"] == "Installed"
+    assert "/install.ps3/dev_hdd0/packages/letitgrow.pkg" in console.http_log
+    assert config.load_json(config.CORPUS / "library.json")[0]["title"] == TITLE
+    assert built.checks == [SLUG]                                   # end-of-song check ran first
+    assert not consolelock.install_lock_path().exists()            # the console lock was released
+    # one approval, one install: it is used up
+    assert approvals.pending() == {} and approve(built) == 1
+
+
+def test_remote_installs_cannot_be_switched_on(home):
+    _, client, _ = home
+    args = SimpleNamespace(allow_install=True, open_browser=False, connect=True, lan=False, no_worker=False, port=1)
+    with pytest.raises(SystemExit, match="sheets approve"):
+        mobile.serve(client, args)
+    launcher = Path(__file__).parents[1] / "Start Songbook.cmd"
+    assert "--allow-install" not in launcher.read_text(encoding="utf-8")
+
+
+def test_approval_without_a_request_installs_nothing(built):
+    assert approve(built) == 1
+    assert built.console.http_log == [] and built.client.read_queue()[0]["status"] == "Built"
+
+
+@pytest.mark.parametrize("scenario", ["hard errors", "end check", "game running", "tamper", "unknown slug", "media"])
+def test_refused_installs(built, monkeypatch, scenario):
+    tab, client, console = built.tab, built.client, built.console
+    if scenario == "unknown slug":
+        # the factory has no build with this row's shortname: hosted requests cannot name a song
+        cells = [(2, client._col(client.q_spec.headers, "Shortname") + 1, "othersong")]
+        client.backend.update_cells(client.q_spec.name, cells)
+        assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 409
+        assert approvals.pending() == {}
+        return
+    if scenario == "media":
+        client.backend.update_cells(client.q_spec.name, [(2, client._col(client.q_spec.headers, "Mode") + 1, "Media")])
+        assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 409
+        return
     if scenario == "hard errors":
-        config.save_json(config.song_dir(SLUG) / "qa/report.json", {"ok":False,"errors":["bad chart"]})
+        config.save_json(config.song_dir(SLUG) / "qa/report.json", {"ok": False, "errors": ["bad chart"]})
+        assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 409
+        assert approvals.pending() == {}
+        return
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    if scenario == "end check":
+        monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (False, "DEFECT: audio stops early"))
     if scenario == "game running":
         (console.root / "cpursx.html").write_text("[ Exit ] BLUS30463 Rock Band 3 CPU: 60C")
     if scenario == "tamper":
         (config.song_dir(SLUG) / "dist/letitgrow.pkg").write_bytes(b"changed")
-    if scenario == "disabled":
-        tab = mobile.create_app(client, "test", True, connect=True).test_client()
-        assert tab.post("/api/link/install/"+JOB,headers=AUTH).status_code == 409
-        assert console.http_log == []
-        return
-    assert tab.post("/api/link/install/"+JOB,headers=AUTH).status_code == 200
-    for _ in range(200):
-        status = client.read_queue()[0]["status"]
-        if status != "Deploying":
-            break
+    assert approve(built) == 1
+    assert client.read_queue()[0]["status"] == "Install failed"
+    assert not any("/install.ps3/" in path for path in console.http_log)
+    assert approvals.pending() == {}
+    if scenario in ("end check", "tamper"):
+        assert console.http_log == []                               # refused before the console
+
+
+def test_install_waits_for_the_console_lock_then_reports_busy(built, monkeypatch):
+    tab, client, console = built.tab, built.client, built.console
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    consolelock.install_lock_path().mkdir(parents=True)             # the batch installer holds the link
+    assert approve(built) == 1
+    assert console.http_log == [] and client.read_queue()[0]["status"] == "Built"
+    assert list(approvals.pending()) == [JOB]                       # kept for another try
+    consolelock.release_install_lock()
+    seen = []
+    deploy = ps3.deploy
+
+    def locked_deploy(slug, con, **kw):
+        seen.append(consolelock.install_lock_path().is_dir() and consolelock.ftp_paused())
+        return deploy(slug, con=con, **kw)
+
+    monkeypatch.setattr(ps3, "deploy", locked_deploy)
+    assert approve(built) == 0
+    assert seen == [True]                                           # lock and pause flag held during the install
+    assert not consolelock.ftp_paused() and not consolelock.install_lock_path().exists()
+
+
+def test_hosted_payload_has_only_allowed_fields(built, monkeypatch):
+    tab, client = built.tab, built.client
+    config.save_json(config.CORPUS / "library.json", [
+        {"title": "Other", "artist": "Band", "folder": "PACK9", "shortname": "other", "song_id": 1950000077,
+         "author": "Some Person", "mid": "other.mid", "rank": {"guitar": 200}}])
+    # a local failure whose text names a path never leaves the PC
+    client.add_requests([{"title": "Broken", "cloud_id": JOB[:-1] + "0"}])
+    broken = client.read_queue()[-1]
+    client.set_status(broken["row_id"], "Error", f"OSError: cannot read {config.ROOT / 'input' / 'x.wav'}")
+    snapshot = tab.get("/api/link?library=1", headers=AUTH).json
+    assert set(snapshot) <= {"rows", "console", "allow_install", "busy", "inventory", "songs"}
+    allowed = set(connected.STATUS_NOTES.values()) | connected.PUBLIC_NOTES | {connected.REJECTED}
+    for row in snapshot["rows"]:
+        assert set(row) == {"cloud_id", "status", "qa_summary", "shortname", "reference"}
+        assert row["shortname"] == row["reference"] == ""
+        assert row["qa_summary"] in allowed
+    assert {s["title"] for s in snapshot["songs"]} == {TITLE, "Other"}
+    for song in snapshot["songs"]:
+        assert set(song) <= set(connected.HOSTED_SONG_FIELDS)
+    text = json.dumps(snapshot)
+    console_address = config.load_config()["ps3"]["ip"]
+    for secret in (str(config.ROOT), str(config.ROOT).replace("\\", "/"), console_address, "1950000077", "1950000001",
+                   "PACK9", "OTEST", SLUG + ".pkg", "Some Person", "test", "x.wav"):
+        assert secret not in text, secret
+
+
+# ----------------------------------------------------------------------------- the background scan
+def fill_console(console, n=3):
+    base = console.root / "dev_hdd0/game/BLUS30463/USRDIR"
+    for i in range(n):
+        folder = base / f"PACK{i}" / "songs"
+        folder.mkdir(parents=True)
+        (folder / "songs.dta").write_bytes(
+            f'(track{i} (name "Track {i}") (artist "Band") (song_id {500+i}) (rank (guitar 150)))'.encode())
+
+
+def wait_for_songs(tab, n):
+    for _ in range(300):
+        snapshot = tab.get("/api/link?library=1", headers=AUTH).json
+        if len(snapshot.get("songs", [])) == n:
+            return snapshot
         time.sleep(0.01)
-    if scenario == "ok":
-        assert status == "Installed"
-        assert "/install.ps3/dev_hdd0/packages/letitgrow.pkg" in console.http_log
-        assert config.load_json(config.CORPUS / "library.json")[0]["title"] == TITLE
-        assert not list((console.root / "dev_hdd0/packages").iterdir())
-        assert tab.post("/api/link/install/"+JOB,headers=AUTH).status_code == 409
-    else:
-        assert status == "Install failed"
-        assert not any("/install.ps3/" in path for path in console.http_log)
+    return snapshot
 
 
 def test_pairing_imports_installed_songs_and_keeps_cache_on_failure(home, monkeypatch):
     tab, _, console = home
-    base = console.root / "dev_hdd0/game/BLUS30463/USRDIR"
-    for n in range(3):
-        folder = base / f"PACK{n}" / "songs"
-        folder.mkdir(parents=True)
-        (folder / "songs.dta").write_bytes(
-            f'(track{n} (name "Track {n}") (artist "Band") (song_id {500+n}) (rank (guitar 150)))'.encode())
+    fill_console(console)
     reads = []
     read = console.read
 
@@ -224,16 +369,13 @@ def test_pairing_imports_installed_songs_and_keeps_cache_on_failure(home, monkey
     path = config.CORPUS / "library.json"
     cached = [{"folder": "PACK0", "shortname": "track0", "title": "Old", "mid": "track0.mid"}]
     config.save_json(path, cached)
-    for _ in range(200):
-        snapshot = tab.get("/api/link?library=1", headers=AUTH).json
-        if len(snapshot.get("songs", [])) == 3:
-            break
-        time.sleep(0.01)
+    snapshot = wait_for_songs(tab, 3)
     assert sorted(r["title"] for r in snapshot["songs"]) == ["Track 0", "Track 1", "Track 2"]
     assert all(r["state"] == "Installed" for r in snapshot["songs"])
     assert len(reads) == 3 and all(p.endswith("/songs/songs.dta") for p in reads)
     assert config.load_json(path)[0]["mid"] == "track0.mid"
     assert console.http_log == ["/cpursx.ps3"]
+    assert not consolelock.install_lock_path().exists()            # the scan held and released the lock
     previous = path.read_bytes()
     monkeypatch.setattr(console, "read", lambda p: b"")
     with pytest.raises(ps3.DeployError):
@@ -242,6 +384,65 @@ def test_pairing_imports_installed_songs_and_keeps_cache_on_failure(home, monkey
     monkeypatch.setattr(console, "read", lambda p: read(p) if "PACK1" in p else b"")
     assert ps3.refresh_songbook(console) == 1
     assert len(config.load_json(path)) == 3
+
+
+@pytest.mark.parametrize("holder", ["lock", "flag"])
+def test_scan_skips_while_another_job_has_the_console(home, monkeypatch, holder):
+    tab, _, console = home
+    fill_console(console)
+    clock = SimpleNamespace(monotonic=lambda: 1000)
+    monkeypatch.setattr(connected, "time", clock)
+    if holder == "lock":
+        consolelock.install_lock_path().mkdir(parents=True)
+    else:
+        consolelock.pause_flag_path().parent.mkdir(parents=True, exist_ok=True)
+        consolelock.pause_flag_path().touch()
+    calls = []
+    real = ps3.refresh_songbook
+    monkeypatch.setattr(ps3, "refresh_songbook", lambda con: calls.append(1) or real(con))
+    started = time.monotonic()
+    report = tab.get("/api/link", headers=AUTH).json
+    assert "busy" in report["inventory"] and report["busy"] is (holder == "lock")
+    assert time.monotonic() - started < 2                           # never waits inside the web request
+    assert not calls and not (config.CORPUS / "library.json").exists()
+    # still busy two minutes later: skipped again
+    clock.monotonic = lambda: 1130
+    assert "busy" in tab.get("/api/link", headers=AUTH).json["inventory"] and not calls
+    consolelock.release_install_lock()
+    consolelock.pause_flag_path().unlink(missing_ok=True)
+    clock.monotonic = lambda: 1300
+    assert len(wait_for_songs(tab, 3)["songs"]) == 3 and calls      # the next round scans
+
+
+def test_scan_excludes_flag_only_readers_and_never_takes_over_a_lock(home):
+    tab, _, console = home
+    # scripts/ps3_scan_endings.py honours only the pause flag: the scan raises it and waits
+    # until that reader's download folder is quiet, like an installer does
+    with consolelock.polite_read(quiet_seconds=0, give_up_after=1, poll=0.01):
+        assert consolelock.ftp_paused() and consolelock.install_locked()
+    assert not consolelock.ftp_paused() and not consolelock.install_lock_path().exists()
+    downloads = consolelock.scan_tmp_path()
+    downloads.mkdir(parents=True)
+    (downloads / "SONG__song.mogg").touch()                          # a reader mid-transfer
+    with pytest.raises(consolelock.ConsoleBusy):
+        with consolelock.polite_read(quiet_seconds=0, give_up_after=0.1, poll=0.01):
+            pytest.fail("must not scan while another reader transfers")
+    assert not consolelock.ftp_paused() and not consolelock.install_lock_path().exists()
+    # a lock old enough to look stale still belongs to someone: only installers take it over
+    consolelock.install_lock_path().mkdir()
+    old = time.time() - consolelock.STALE_AFTER - 60
+    os.utime(consolelock.install_lock_path(), (old, old))
+    with pytest.raises(consolelock.ConsoleBusy):
+        with consolelock.polite_read(quiet_seconds=0):
+            pass
+    assert consolelock.install_lock_path().is_dir()
+    # a long scan keeps its lock fresh
+    consolelock.release_install_lock()
+    (downloads / "SONG__song.mogg").unlink()
+    with consolelock.polite_read(quiet_seconds=0):
+        os.utime(consolelock.install_lock_path(), (old, old))
+        consolelock.PoliteConsole(console).listdir("/dev_hdd0")
+        assert consolelock.install_locked()
 
 
 def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
@@ -255,11 +456,12 @@ def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
     assert not (config.CORPUS / "library.json").exists()
     page.write_text(console.XMB_PAGE)
     clock.monotonic = lambda: 1050
-    import threading
     started = threading.Event()
     finish = threading.Event()
+    holds = []
 
     def scan(con):
+        holds.append(consolelock.install_lock_path().is_dir() and consolelock.ftp_paused())
         started.set()
         assert finish.wait(5)
         return 3
@@ -268,9 +470,8 @@ def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
     try:
         snapshot = tab.get("/api/link", headers=AUTH).json
         assert started.wait(2)
-        assert "Reading PS3" in snapshot["inventory"]
-        submit(tab)
-        client.set_status(2, "Built")
-        assert tab.post("/api/link/install/" + JOB, headers=AUTH).status_code == 409
+        assert "Reading PS3" in snapshot["inventory"] and holds == [True]
+        # another process wanting the console sees the lock and waits for the scan
+        assert not consolelock.take_install_lock(give_up_after=0)
     finally:
         finish.set()

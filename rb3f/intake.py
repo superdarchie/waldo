@@ -1,4 +1,4 @@
-"""Resolve files in the owner's library and export local audio/video to MP3."""
+"""Files that come with a recording (lyrics, an uploaded cover) and local MP3 export."""
 from __future__ import annotations
 
 import hashlib
@@ -12,18 +12,40 @@ from rb3f import config
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".mp4", ".mkv", ".mov", ".webm"}
 MODES = ("Song", "Song + MP3", "Media")
-COVER_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+UPLOAD_MANIFEST = "upload.json"     # written by the factory (rb3f.mobile) into each upload folder
 
 
 def sidecars(src: Path) -> dict:
-    """Prefer per-track files. A shared folder's lyrics.txt must not leak to other tracks."""
+    """Lyrics the owner keeps next to a recording. Prefer per-track files (`Track.lyrics.txt`,
+    `Track.txt`); a plain `lyrics.txt` counts only when it is the folder's one recording, so a
+    shared folder's lyrics.txt never leaks to other tracks.
+
+    Images next to a recording are never picked up: in a music library they are album
+    artwork. A cover is used only when given explicitly (`rb3f new --cover`, or a file a
+    requester uploaded as the cover through Songbook, see `uploaded_cover`)."""
     lyrics = [src.with_suffix(".lyrics.txt"), src.with_suffix(".txt")]
     shared = src.with_name("lyrics.txt")
     if shared.is_file() and not any(f != src and f.suffix.lower() in AUDIO_EXTS for f in src.parent.iterdir()):
         lyrics.append(shared)
-    covers = [src.with_name(stem + ext) for stem in (src.stem, "cover") for ext in COVER_EXTS]
-    return {"lyrics": next((str(p) for p in lyrics if p.is_file()), None),
-            "cover": next((str(p) for p in covers if p.is_file()), None)}
+    return {"lyrics": next((str(p) for p in lyrics if p.is_file()), None)}
+
+
+def uploaded_cover(src: Path) -> str | None:
+    """The cover a requester explicitly uploaded with this recording through Songbook, if any.
+
+    Only a folder the factory itself created for an upload (input/mobile/<random>/) with the
+    factory's manifest naming its own re-encoded cover.png counts; nothing else is trusted."""
+    try:
+        folder = Path(src).parent
+        if folder.parent.resolve() != (config.INPUT / "mobile").resolve() or not Path(src).name.startswith("track."):
+            return None
+        manifest = config.load_json(folder / UPLOAD_MANIFEST, default={})
+    except (OSError, ValueError):
+        return None
+    cover = folder / "cover.png"
+    return str(cover) if isinstance(manifest, dict) and manifest.get("cover") == cover.name and cover.is_file() else None
 
 
 def export_mp3(src: Path, title: str, artist: str) -> Path:
