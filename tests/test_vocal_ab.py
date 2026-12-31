@@ -384,6 +384,92 @@ def test_playtest_only_preserves_abc_and_resumes_in_deluxe(home, simulated, monk
     assert main(["vocals-ab", "--revision", "--plan", "absent"]) != 0
 
 
+def _shifted_start(slug, out_path, **options):
+    vj = synthetic_analysis(slug, out_path, **options)
+    ph = vj["lead"]["phrases"][0]
+    w = ph["words"][0]
+    ph["t0"] = w["t0"] = w["syllables"][0]["t0"] = 4.88
+    config.save_json(out_path, vj)
+    return vj
+
+
+def _second_opinion(path):
+    from test_vocal_handoffs import voice
+    return voice((5., 6., -12., 57)), None
+
+
+def test_handoffs_reuses_untouched_d_and_installs_only_changed_e(home, simulated, monkeypatch, capsys):
+    con, old = simulated
+    before = old.read_bytes()
+    (con.root / "cpursx.html").write_text(RB3_PAGE)
+    monkeypatch.setattr(pipeline, "analyse", _shifted_start)
+    monkeypatch.setattr(ab.handoffs, "tracks", _second_opinion)
+    d, _ = ab.compare(home[:1], revision=True)
+    folder = config.song_dir(d[0]["slug"])
+
+    def hashes():
+        return {p: build.sha256_file(p) for root in (home[0], folder) for p in root.rglob("*") if p.is_file()}
+
+    initial = hashes()
+    monkeypatch.setattr(pipeline, "analyse", lambda *a, **kw: pytest.fail("re-analyzed D"))
+    monkeypatch.setattr(ab.model_files, "require", lambda name: pytest.fail("looked for GAME on a reused D"))
+    monkeypatch.setattr(ab.model_files, "install", lambda name: pytest.fail("downloaded GAME again"))
+    rows, packages = ab.compare(home[:1], paired=True)
+    assert [r["status"] for r in rows] == ["Reference", "Candidate"]
+    assert len(packages) == 1 and packages[0]["slug"] == rows[-1]["slug"]
+    assert rows[-1]["unvoiced_s"] < rows[0]["unvoiced_s"] and rows[-1]["edits_onsets"] == 1
+    ab.report(rows)
+    base = config.DIST / "vocal-tests"
+    assert "Complete replies" in (base / "handoffs.html").read_text(encoding="utf-8")
+    summary = config.load_json(base / "handoffs-summary.json")
+    assert len(summary) == 2 and "private" not in str(summary) and "vab" not in str(summary)
+    assert "slug" not in summary[0] and "song_id" not in summary[0] and "package" not in summary[0]
+    assert (base / "handoffs.csv").is_file() and not (base / "playtest.csv").exists()
+    monkeypatch.setattr(ab.handoffs, "tracks", lambda *a: pytest.fail("ran tracker again"))
+    monkeypatch.setattr(build, "build", lambda *a, **kw: pytest.fail("rebuilt"))
+    monkeypatch.setattr(ab, "find_spec", lambda name: None)
+    assert main(["vocals-ab", "--handoffs", "--project-only", home[0].name]) == 0
+    monkeypatch.setattr(ps3, "open_console", lambda args: con)
+    monkeypatch.setattr("builtins.input", lambda prompt: "INSTALL")
+    assert main(["vocals-ab", "--handoffs", "--install-only", home[0].name]) == 0
+    assert "Transfers complete" in capsys.readouterr().out
+    assert {d.name for d in old.parents[2].iterdir()} == {"MAIN", packages[0]["folder"]}
+    assert old.read_bytes() == before and initial == hashes()
+
+
+@pytest.mark.parametrize("scenario", ["identical", "silent", "lost_reply", "lost_lead", "changed_word"])
+def test_handoffs_skip_or_hold_regressions(home, monkeypatch, scenario):
+    monkeypatch.setattr(ab.handoffs, "tracks", _second_opinion)
+    monkeypatch.setattr(build, "build", lambda *a, **kw: pytest.fail("must skip package"))
+    if scenario != "identical":
+        monkeypatch.setattr(pipeline, "analyse", _shifted_start)
+    if scenario == "silent":
+        real = check.run
+        def flag(folder, **kwargs):
+            real(folder, **kwargs)
+            if config.load_song(folder.name)["vocal_test"]["label"] == ab.CANDIDATE:
+                path = folder / "qa/vocals/check.json"
+                data = config.load_json(path)
+                data["notes"]["silent"] += 1
+                config.save_json(path, data)
+        monkeypatch.setattr(check, "run", flag)
+    elif scenario == "lost_lead":
+        monkeypatch.setattr(ab.handoffs, "retention", lambda *a: dict(d_s=9., e_s=10., longest_loss_s=.24))
+    elif scenario == "lost_reply":
+        outcomes = iter([({1}, 2), ({2}, 2)])
+        monkeypatch.setattr(ab.handoffs, "replies", lambda *a: next(outcomes))
+    elif scenario == "changed_word":
+        def edit(vj, *args):
+            vj["lead"]["phrases"][0]["words"][0]["syllables"][0]["text"] = "other"
+        monkeypatch.setattr(ab.handoffs, "refine", edit)
+        with pytest.raises(ab.ComparisonError, match="Solo lyric sequence"):
+            ab.compare(home[:1], paired=True)
+        return
+    rows, packages = ab.compare(home[:1], paired=True)
+    assert not packages
+    assert rows[-1]["status"] == ("Unchanged" if scenario == "identical" else "Review")
+
+
 def test_deluxe_refuses_other_games_and_stops_before_first_upload(home, simulated):
     con, old = simulated
     _, packages = ab.compare(home[:1])

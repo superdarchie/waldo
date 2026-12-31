@@ -1045,10 +1045,24 @@ def playtest_layout(vj, lead, meta, tm, info, h2, h3):
                 replies["clip" + str(len(replies))] = replies.pop(key)
         replies.setdefault(key, []).append(dict(w, talky=all(s["pitch"] is None for s in w["syllables"])))
     info["answers_placed"] = 0
+    placed = []
+    supplied = []
     for ws in replies.values():
         group, _, _ = build_lead({"lead": {"phrases": [{"words": ws}]}, "summary": vj["summary"]}, tm)
-        if insert(group["notes"], [1, 2, 0]):
+        choices = [1, 2, 0]
+        if "handoffs" in vj["summary"] and isinstance(ws[0].get("part"), int):
+            # A reply after HARM2's line should give another player a turn.
+            caller = max((w for ph in phrases for w in ph["words"]
+                          if 0 <= ws[0]["t0"] - w["t1"] < 1.5),
+                         key=lambda w: w["t1"], default=None)
+            if caller is not None and "share_with" not in caller:
+                lane = caller.get("lane", 0)
+                choices = [i for i in (1, 0, 2) if i != lane] + [lane]
+        if insert(group["notes"], choices):
             info["answers_placed"] += 1
+            placed.append(group["notes"])
+            if ws[0].get("part") is not None:
+                supplied.append(group["notes"])
     for (_, _, lane), notes in shared.items():
         insert(notes, [lane])
 
@@ -1074,11 +1088,28 @@ def playtest_layout(vj, lead, meta, tm, info, h2, h3):
     harmony = [n for slot in slots for n in slot]
     spans = lead["phrases"]
     info["phrases_extended"] = extend_phrases(spans, harmony)
+    if "handoffs" in vj["summary"] and len([s for s in slots if s]) >= 2:
+        # An intro or a distant answer can be outside the usual one-bar reach.
+        # Cover the whole audible group before fitting individual notes. Do not
+        # add a Solo note, cross a neighbour or span long instrumental breaks.
+        from rb3f.vocals.rbn_rules import PHRASE_MAX_BEATS
+
+        for group in supplied:
+            a, b = group[0][0], group[-1][0] + group[-1][1]
+            trial = [p.copy() for p in spans]
+            changed = extend_phrases(trial, [[a, b-a]], max_grow=8*tm.tpq)
+            if changed and all(p == q or (p[1] <= PHRASE_MAX_BEATS * tm.tpq and
+                                         tm.duration_sec(p[0], p[1]) <= 10.) for p, q in zip(trial, spans)):
+                spans[:] = trial
+                info["phrases_extended"] += changed
     info["phrase_boundaries_moved"], info["harmony_notes_trimmed"] = fit_boundaries(spans, lead["notes"], harmony)
     for slot in slots:
         slot[:] = [n for n in slot if _enclosed(spans, n)]
         fix_continuations(slot, spans)
     used = [slot for slot in slots if slot]
+    if "handoffs" in vj["summary"]:
+        kept = {id(n) for slot in used for n in slot}
+        info["answers_placed"] = sum(all(id(n) in kept for n in group) for group in placed) if len(used) > 1 else 0
     if len(used) < 2:
         return {"vocals": lead, "harm2": None, "harm3": None}, info
     used.extend([[]] * (3 - len(used)))

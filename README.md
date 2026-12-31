@@ -16,6 +16,8 @@ For **Little Talks** and **Where You Are**, close the running factory and launch
 
 For the four-song follow-up, use **Playtest Vocals.cmd**. It builds only **D Playtest** and leaves the earlier versions in place. The [playtest guide](docs/VOCAL_AB.md#d-playtest) covers private cues, reference MIDI comparisons and resuming an installation.
 
+To compare **D** with **E Handoffs**, close the factory and run **Handoffs.cmd**. It checks vocal starts, releases and singer turns on the same four projects. Only changed E copies that pass the checks are eligible for installation. See the [listening guide and measurements](docs/VOCAL_AB.md#e-handoffs).
+
 The comparison launcher can also install new song folders over FTP with Rock Band 3 Deluxe idle at its main menu. Installs hold the console lock for the whole set and run the same checks as every other install (validation, unchanged package and chart, end-of-song check); the checked copy is what is sent. Wait for **Transfers complete**, then use **Refresh Library**. To resume a completed build, use [the install-only command](docs/VOCAL_AB.md#powershell-options). Regular Songbook package installations still use the XMB.
 
 Tap a vocal song in **Library** and go to **Vocal playtest**. Pick Solo or a harmony part, enter the song time in minutes and seconds, choose what happened and tap **Save moment**. Either household member can mark a passage while the factory is offline. The hosted site shares these reports. Reconnect the updated home factory once to enable the controls for your songs.

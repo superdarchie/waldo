@@ -1,5 +1,29 @@
 # Vocal playtests
 
+## E Handoffs
+
+Close the Songbook factory when its current job finishes. Run **Handoffs.cmd** in the Windows Waldo folder where you ran the comparisons. It uses the same models, source projects and [optional private cues](#d-playtest) as D, plus SwiftF0 from the comparison tools. It skips missing projects and lists the projects it found. The PS3 can stay off until installation.
+
+1. Open `dist/vocal-tests/handoffs.html` for the side-by-side results. Check up to three ten-second passages per mode. Use the exact game title including the four-character suffix. The suffix can differ between D and E.
+2. If Waldo offers packages, leave Deluxe idle at its main menu and type **INSTALL** at Waldo's prompt. Wait for **Transfers complete** before using **Refresh Library**. Enter alone keeps the packages on the PC. The [regular comparison precautions](#what-to-expect) also apply. Restart **Start Songbook.cmd** to sync.
+3. Keep calibration, mic and difficulty fixed. Test **Twist and Shout** in Solo for repeated pickups and releases before a response. In **Where You Are** check the intro, short answer and character changes in Harmonies. In **Little Talks** try the handoff and shared singing, then swap players. In **Jersey Giant** check the words against the voice at the bookmarked times. Flag a time on the exact version in Songbook.
+4. For remote review, share only `dist/vocal-tests/handoffs-summary.json`. It contains song titles, versions, measured values, cue outcomes and suggested listening times. Audio, lyric text, file paths and console details stay on the PC. The local CSV has more identifying information.
+
+Waldo reuses a matching D analysis or makes a new isolated D reference when necessary. A saved D analysis lets E skip the GAME model. It reads the D transcript and adjusts only the E copy. D packages are never required or installed by this command. Existing originals and A through D stay in place. To play a missing D on the console, run **Playtest Vocals.cmd** separately. Both versions keep D's check for an unsupported final guitar tap.
+
+**Unchanged** means Waldo skipped a duplicate. **Review** withholds E if it loses a complete aligned answer or a successful private cue, increases the number of silent targets, loses 150 ms of continuous strong Solo coverage or loses more than the larger of 100 ms and 1% of total strong coverage. A changed Solo lyric sequence stops the comparison. Every offered package still needs Waldo's normal validation, Magma, MIDI track, identity and console checks. A package on disk does not confirm installation.
+
+The private cue rows follow the order of each song's entries. **No match** means the context was missing from the rendered Solo words. Reply checks look for the supplied words on a different lane within three seconds. Sharing checks require the same words on two lanes at the same time. A correction checks the immediately preceding word. These checks cannot establish the correct singer or repair words absent from D. Complete replies use D's aligned backing words as their denominator, which omits anything never aligned. An authorized matching `reference.mid` enables separate onset, pitch and token scores.
+
+For a local comparison without a PS3 connection, run the first command below in PowerShell after saving optional cues in `songs`. The second command resumes installation of existing E packages without running models. Add a source project folder name to either command for a single project, for example `we_know_the_way`.
+
+```powershell
+& .\.venv\Scripts\python.exe -I -u rb3f_dev.py vocals-ab --handoffs --project-only
+& .\.venv\Scripts\python.exe -I -u rb3f_dev.py vocals-ab --handoffs --install-only
+```
+
+See [the controlled evaluation](VOCAL_HANDOFFS.md) for results, limitations and reproduction steps.
+
 ## D Playtest
 
 Close the Songbook factory after the current job finishes. Use **Playtest Vocals.cmd** on the same Windows checkout as the original comparisons. It builds a separate D copy of **Twist and Shout**, **Where You Are**, **Little Talks** and **Jersey Giant** when the source projects are present. It skips missing titles and stops on ambiguous titles. An unchanged project reuses its saved D build. The originals and the A/B/C builds stay intact.

@@ -15,12 +15,13 @@ import tempfile
 from rb3f import build, config, consolelock, installcheck, playtests, ps3, validate
 from rb3f.chart.overdrive import place_vocal_overdrive
 from rb3f.model import Chart
-from rb3f.vocals import check, model_files, pipeline, tochart
+from rb3f.vocals import check, handoffs, model_files, pipeline, tochart
 from rb3f.vocals.ab_report import listening_sheet
 
 DEFAULTS = ("little_talks", "where_you_are")
 LABELS = ("A Original", "B Experimental", "C Consensus")
 REVISION = "D Playtest"
+CANDIDATE = "E Handoffs"
 TRIALS = ("twist_and_shout", "where_you_are", "little_talks", "jersey_giant")
 EXPERIMENT = dict(note_model="game", octaves="range", talkies="conservative", harmony_routing="joint")
 CHART = "chart/chart.json"
@@ -111,7 +112,16 @@ def layout(chart):
     return {k: v.to_json() for k, v in chart.parts.items() if k in playtests.PARTS}
 
 
-def listen_times(charts):
+def from_baseline(snapshot, folder):
+    """Freeze the D transcript and timing decisions. Only E gets a new identity."""
+    song, files, hashes, original_key, options = snapshot
+    source = folder / ANALYSIS
+    sha = build.sha256_file(source)
+    key = hashlib.sha256(f"handoffs-v2:{original_key}:{sha}".encode()).hexdigest()
+    return song, {**files, ANALYSIS: source}, {**hashes, ANALYSIS: sha}, key, options
+
+
+def listen_times(charts, *, count=1):
     """Find passages with changed targets on a common 50 ms grid. Prefer B/C for a close comparison."""
     tracks = []
     for chart in charts:
@@ -137,14 +147,17 @@ def listen_times(charts):
                 part, frame = key
                 counts["solo" if part == "vocals" else "harmonies"][frame // 200] += 1
         for mode, bins in counts.items():
+            chosen = 0
             for window in sorted(bins, key=lambda w: (-bins[w], w)):
                 if window * 10 not in moments[mode]:
                     moments[mode].append(window * 10)
-                    break
+                    chosen += 1
+                    if chosen == count:
+                        break
     return moments
 
 
-def prepare(root, snapshot, label, reference, *, install_only=False):
+def prepare(root, snapshot, label, reference, *, install_only=False, baseline_chart=None, guided=False):
     song, files, hashes, key, experiment = snapshot
     slug = f"vab{key[:12]}{label[0].lower()}"
     dest = config.song_dir(slug)
@@ -160,6 +173,14 @@ def prepare(root, snapshot, label, reference, *, install_only=False):
 
     if install_only:
         raise ComparisonError(f"{title}: no saved comparison for these inputs. Run the build launcher first.")
+    # An existing D already contains the model output. Reopening its comparison
+    # or generating only the second opinion must not require new GAME weights.
+    if label == REVISION:
+        if guided:
+            model_files.install("game")
+        model_files.require("game")
+    if label == CANDIDATE and find_spec("swift_f0") is None:
+        raise ComparisonError("Install Waldo's vocal-comparison extra first.")
     print(f"Preparing {title}", flush=True)
     # Stage privately and publish only complete copies. No links to editable source files.
     with tempfile.TemporaryDirectory(dir=config.SONGS, prefix="vtmp") as temp:
@@ -175,7 +196,13 @@ def prepare(root, snapshot, label, reference, *, install_only=False):
         config.save_song(folder.name, metadata)
         if label != LABELS[0]:
             options = dict(experiment, pitch_tracker="consensus" if label == LABELS[2] else "fcpe")
-            pipeline.analyse(folder.name, out_path=folder / ANALYSIS, update_song=False, **options)
+            if label == CANDIDATE:
+                vj = config.load_json(folder / ANALYSIS)
+                counts = handoffs.refine(vj, *handoffs.tracks(folder))
+                print(f"E adjustments  |  {counts}")
+                config.save_json(folder / ANALYSIS, vj)
+            else:
+                pipeline.analyse(folder.name, out_path=folder / ANALYSIS, update_song=False, **options)
             tochart.write_into_chart(folder.name)
             metadata = config.load_song(folder.name)
             metadata.update({k: v for k, v in options.items() if k != "playtest_cues"})
@@ -194,18 +221,21 @@ def prepare(root, snapshot, label, reference, *, install_only=False):
                 ch["parts"].pop(k, None)
         if candidate != original:
             raise ComparisonError(f"{title}: non-vocal chart data changed.")
-        if label == REVISION:
+        if label in (REVISION, CANDIDATE):
             from rb3f.chart.fivelane import trim_trial_guitar
 
             removed = trim_trial_guitar(chart, folder)
             if removed is not None:
-                print(f"Removed an unsupported final guitar tap at {removed:.2f} s in the D copy.")
+                print(f"Removed an unsupported final guitar tap at {removed:.2f} s in the {label[0]} copy.")
                 metadata["guitar_tail_removed_s"] = removed
                 chart.save(folder / CHART)
         metadata.update(title=title, vocal_test={"key": key, "label": label, "source": root.name,
                                                 "chart": build.sha256_file(folder / CHART)})
         config.save_song(folder.name, metadata)
         check.run(folder, png=False, reference=reference)
+        if label == CANDIDATE:
+            audit = handoffs.retention(baseline_chart, chart, reference.lead)
+            config.save_json(folder / "qa/vocals/paired.json", audit)
         if dest.exists():
             raise ComparisonError(f"{slug}: another process created the destination.")
         folder.rename(dest)
@@ -256,7 +286,7 @@ def check_collisions(packages, inventory):
                     raise ComparisonError(f"{info['slug']}: {field} {info[field]} already used. Nothing overwritten.")
 
 
-def playtest_metrics(root, folder, charts, report, song):
+def playtest_metrics(root, folder, charts, report, song, *, paired=False):
     authoring = report.get("authoring", {})
     fields = authoring.get("metrics", {})
     profile = fields.get("phrase_sec", {})
@@ -266,11 +296,14 @@ def playtest_metrics(root, folder, charts, report, song):
     for k in ("harm1", "harm2", "harm3"):
         result[k] = report["harmony_counts"].get(k, 0)
     analysis = config.load_json(folder / ANALYSIS)
+    if paired:
+        for metric in ("onsets", "releases", "turns", "octaves", "complete_words", "parallel"):
+            result["edits_" + metric] = analysis["summary"].get("handoffs", {}).get(metric, 0)
     seconds = sorted({max(0, int(w["t0"]) - 2) for ph in analysis["lead"]["phrases"]
                       for w in ph["words"] if w.get("cue")})
     result["cue_times"] = seconds
     path = root / "reference.mid"
-    if path.is_file():
+    if path.is_file() and len(charts) == 2:
         from rb3f.midi_io import read_midi
         from rb3f.vocals.evaluate import compare_charts
 
@@ -280,25 +313,61 @@ def playtest_metrics(root, folder, charts, report, song):
             def metrics(r):
                 return (f"{r['onset_100ms']['f1']:.0%} / {r['pitch_time']['within1_octave_folded']['f1']:.0%} / "
                         f"{r['lyric_token_match_on_matched']:.0%}")
-            result["chart_scores"] = f"Original {metrics(scores['original'])} · D {metrics(scores['playtest'])}"
+            before, after = ("D", "E") if paired else ("Original", "D")
+            result["chart_scores"] = f"{before} {metrics(scores['original'])} · {after} {metrics(scores['playtest'])}"
         except (ImportError, ValueError, OSError, EOFError, KeyError) as exc:
             print(f"Skipped optional reference.mid ({type(exc).__name__}). Check the MIDI and evaluation dependencies.")
     return result
 
 
-def compare(roots, project_only=False, *, install_only=False, revision=False):
+def paired_metrics(chart, baseline, cues, report):
+    matches, total = handoffs.replies(chart, baseline)
+    harmony = report.get("harmony", {})
+    harm_silent = sum(harmony.get(k, {}).get("silent", 0) for k in ("harm1", "harm2", "harm3"))
+    pm = report["playability"]
+    return matches, dict(answers=len(matches), answer_total=total, cues=handoffs.cue_audit(chart, cues),
+                         silent=report["notes"]["silent"] + report["notes"]["talky_silent"],
+                         harm_silent=harm_silent if harmony else None, octave=report["notes"]["octave"],
+                         unvoiced_s=pm["unvoiced_under_note_s"], lead_syllables=pm["syllables"],
+                         strong_hit_s=None, review="", status="Reference")
+
+
+def assess_candidate(root, charts, audit, before, after, missing_replies):
+    """Keep a comparison report even when a candidate needs manual review."""
+    def tokens(ch):
+        return [handoffs.token(n.lyric) for n in ch.parts["vocals"].notes if "+" not in n.flags]
+
+    if tokens(charts[0]) != tokens(charts[1]):
+        raise ComparisonError(f"{root.name}: E changed the Solo lyric sequence. Stopped.")
+    before["strong_hit_s"], after["strong_hit_s"] = audit["d_s"], audit["e_s"]
+    reasons = []
+    if missing_replies:
+        reasons.append("lost a complete reply")
+    if any(e["passed"] < d["passed"] for d, e in zip(before["cues"], after["cues"], strict=True)):
+        reasons.append("lost a feedback cue")
+    if any((after[k] or 0) > (before[k] or 0) for k in ("silent", "harm_silent")):
+        reasons.append("more silent notes")
+    if audit["longest_loss_s"] >= .15 or audit["d_s"] - audit["e_s"] > max(.1, .01*audit["d_s"]):
+        reasons.append("lost strong Solo coverage")
+    after.update(status="Review" if reasons else "Candidate", review=", ".join(reasons))
+
+
+def compare(roots, project_only=False, *, install_only=False, revision=False, paired=False, guided=False):
     rows, packages = [], []
-    labels = (REVISION,) if revision else LABELS
+    revision = revision or paired
+    labels = (REVISION, CANDIDATE) if paired else ((REVISION,) if revision else LABELS)
     for root in roots:
         snapshot = inputs(root, revision=revision)
+        cues = snapshot[-1].get("playtest_cues", [])
         original = config.load_json(root / ANALYSIS, default={})
         if snapshot[0].get("duet") is True:
             original.setdefault("summary", {})["duet"] = {"detected": True}
         reference = check.ReferenceTracks(root, original)
-        charts = [Chart.load(root / CHART)] if revision else []
+        charts = [Chart.load(root / CHART)] if revision and not paired else []
         seen = {}
         for label in labels:
-            folder = prepare(root, snapshot, label, reference, install_only=install_only)
+            folder = prepare(root, snapshot, label, reference, install_only=install_only, guided=guided,
+                             baseline_chart=charts[0] if label == CANDIDATE else None)
             chart = Chart.load(folder / CHART)
             charts.append(chart)
             report = config.load_json(folder / "qa/vocals/check.json")
@@ -306,11 +375,27 @@ def compare(roots, project_only=False, *, install_only=False, revision=False):
                 raise ComparisonError(f"{folder.name}: stale vocal check.")
             pm = report["playability"]
             song = config.load_song(folder.name)
+            metrics = {}
+            if paired:
+                if label == REVISION:
+                    snapshot = from_baseline(snapshot, folder)
+                    baseline = config.load_json(folder / ANALYSIS)
+                    original_matches, metrics = paired_metrics(chart, baseline, cues, report)
+                else:
+                    matches, metrics = paired_metrics(chart, baseline, cues, report)
+                    audit = config.load_json(folder / "qa/vocals/paired.json")
+                    assess_candidate(root, charts, audit, rows[-1], metrics, original_matches - matches)
             signature = json.dumps(layout(chart), sort_keys=True)
             same = seen.get(signature)
             info = {}
             if same:
                 print(f"{label} matches {same}. Skipping duplicate package.")
+                if paired:
+                    metrics["status"] = "Unchanged"
+            elif paired and metrics["status"] in ("Reference", "Review"):
+                seen[signature] = label
+                if metrics["review"]:
+                    print(f"{root.name}: E held for review ({metrics['review']}).")
             else:
                 seen[signature] = label
                 info = package(folder, project_only, install_only=install_only)
@@ -325,13 +410,17 @@ def compare(roots, project_only=False, *, install_only=False, revision=False):
                              missed_s=pm["voiced_without_note_s"], recall=pm["octave_folded_voiced_recall"],
                              three_part_s=report["harmony_counts"]["three_part_s"]))
             if revision and not install_only:
-                rows[-1].update(playtest_metrics(root, folder, charts, report, song))
+                rows[-1].update(playtest_metrics(root, folder, charts, report, song, paired=paired))
+            rows[-1].update(metrics)
         if install_only:
             continue
-        moments = listen_times(charts)
+        moments = listen_times(charts, count=3 if paired else 1)
         for row in rows[-len(labels):]:
             for mode, times in moments.items():
                 row[mode + "_at"] = " / ".join(f"{t // 60}:{t % 60:02d}" for t in times)
+            if paired and row["version"] == REVISION:
+                row["cue_times"] = " / ".join(f"{s // 60}:{s % 60:02d}" for s in row["cue_times"])
+                continue  # D reports are read-only during the paired run
             path = config.song_dir(row["slug"]) / "qa/vocals/check.json"
             saved = config.load_json(path)
             saved["comparison_times"] = sorted(set(moments["solo"] + moments["harmonies"]))
@@ -486,7 +575,8 @@ def report_beatles_locations(con):
 
 def report(rows):
     revision = rows[0]["version"] == REVISION
-    path = config.DIST / "vocal-tests" / ("playtest.csv" if revision else "comparison.csv")
+    paired = any(r["version"] == CANDIDATE for r in rows)
+    path = config.DIST / "vocal-tests" / ("handoffs.csv" if paired else "playtest.csv" if revision else "comparison.csv")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -494,16 +584,27 @@ def report(rows):
         for row in rows:
             writer.writerow({k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@"))
                              else v for k, v in row.items()})
-            result = f"same as {row['same_as']}" if row["same_as"] else row["package"] or "project only"
+            result = f"same as {row['same_as']}" if row["same_as"] else row["package"] or row.get("status") or "project only"
             print(f"{row['title']}  |  Vocal parts {row['parts']}  |  {row['missed_s']}s missed  |  {result}")
-            if row["version"] in (LABELS[-1], REVISION):
+            if row["version"] in (LABELS[-1], CANDIDATE if paired else REVISION):
                 print(f"  Solo  {row['solo_at'] or 'no target changes'}"
                       f"  |  Harmonies  {row['harmonies_at'] or 'no target changes'}")
                 if row.get("cue_times"):
                     print(f"  Feedback passages  {row['cue_times']}")
     html = path.with_suffix(".html")
-    html.write_text(listening_sheet(rows, revision=revision), encoding="utf-8")
+    html.write_text(listening_sheet(rows, revision=revision, paired=paired), encoding="utf-8")
     print(f"Open {html} for listening times and results. Data saved in {path}.")
+    if paired:
+        # A deliberately small allowlist for sharing QA without audio, transcripts,
+        # source folders, console details, song IDs or private cue contents.
+        keys = ("song", "version", "status", "review", "cues", "strong_hit_s", "lead_syllables", "silent", "harm_silent",
+                "missed_s", "unvoiced_s", "recall", "octave", "answers", "answer_total",
+                "harm1", "harm2", "harm3", "three_part_s", "chart_scores",
+                "solo_at", "harmonies_at", "cue_times", "edits_onsets", "edits_releases",
+                "edits_turns", "edits_octaves", "edits_complete_words", "edits_parallel")
+        summary = path.with_name("handoffs-summary.json")
+        config.save_json(summary, [{k: row[k] for k in keys} for row in rows])
+        print(f"Share results without audio or lyrics using {summary}")
 
 
 def results(roots):
@@ -527,7 +628,8 @@ def run(args):
     from filelock import FileLock, Timeout
 
     try:
-        revision = args.revision
+        paired = args.handoffs
+        revision = args.revision or paired
         names = args.slugs or (TRIALS if revision else DEFAULTS)
         roots = [root for name in names if (root := resolve(name, optional=revision and not args.slugs))]
         if not roots:
@@ -539,23 +641,25 @@ def run(args):
             return 0
         for root in roots:
             song = config.load_song(root.name)
-            print(f"{root.name}  |  {song['title']} by {song['artist']}  |  {REVISION if revision else ', '.join(LABELS)}")
+            label = f"{REVISION} vs {CANDIDATE}" if paired else REVISION if revision else ", ".join(LABELS)
+            print(f"{root.name}  |  {song['title']} by {song['artist']}  |  {label}")
         if args.plan:
             return 0
         with FileLock(str(config.ROOT / "queue.worker.lock"), timeout=0):
             if args.install_only:
                 print("Checking saved builds only. No new analysis or builds.", flush=True)
-                _, packages = compare(roots, install_only=True, revision=revision)
+                _, packages = compare(roots, install_only=True, revision=revision, paired=paired)
             else:
                 if not args.project_only and not config.ONYX.is_file():
                     raise ComparisonError(f"Use the Windows factory checkout with Onyx and Magma at {config.ONYX}.")
-                if not revision and find_spec("swift_f0") is None:
-                    raise ComparisonError("Install Waldo's vocal-comparison extra first.")
-                for model in (("game",) if revision else ("game", "rmvpe")):
-                    if args.guided:
-                        model_files.install(model)
-                    model_files.require(model)
-                rows, packages = compare(roots, args.project_only, revision=revision)
+                if not revision:
+                    if find_spec("swift_f0") is None:
+                        raise ComparisonError("Install Waldo's vocal-comparison extra first.")
+                    for model in ("game", "rmvpe"):
+                        if args.guided:
+                            model_files.install(model)
+                        model_files.require(model)
+                rows, packages = compare(roots, args.project_only, revision=revision, paired=paired, guided=args.guided)
                 report(rows)
             if not packages or not (args.guided or args.install_only):
                 return 0
