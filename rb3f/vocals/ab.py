@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import csv
 import ftplib
 import hashlib
@@ -11,7 +12,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from rb3f import build, config, playtests, ps3, validate
+from rb3f import build, config, consolelock, installcheck, playtests, ps3, validate
 from rb3f.chart.overdrive import place_vocal_overdrive
 from rb3f.model import Chart
 from rb3f.vocals import check, model_files, pipeline, tochart
@@ -286,40 +287,86 @@ def same_identity(info, row):
     return all(str(info[field]) == str(row.get(field)) for field in ("folder", "shortname", "song_id"))
 
 
-def install(packages, con):
-    """Preflight the entire batch, then serialize normal, verified, non-replacing installs."""
+LOCK_WAIT = 120.0      # seconds to wait for another console job (a polite reader gives way at once)
+READERS_QUIET = 20.0   # seconds the console readers' download folder must stay quiet first
+
+
+def checked(info, stack):
+    """Run the installer checks on one comparison package; return (copy, actual) to install.
+
+    The A/B packages are ordinary factory builds (validate, then build with magma=require: a
+    dist/build.json with the package and chart hashes, onyx/notes.mid), so they get the checks of
+    `rb3f deploy`: rb3f.installcheck.checked_package copies the package and its chart and requires
+    validation without hard errors, an unchanged package and chart, and a passing end-of-song
+    check on the packaged audio. The copy stays open on `stack` and is what goes on the console."""
+    slug = info["slug"]
+    folder = config.song_dir(slug)
+    song = config.load_song(slug)
+    if (not (folder / "dist/build.json").exists() or package(folder, False) != info
+            or build.sha256_file(folder / CHART) != song["vocal_test"]["chart"]):
+        raise ComparisonError(f"{slug}: comparison changed after preparation.")
+    try:
+        copy, sha = stack.enter_context(installcheck.checked_package(slug))
+    except installcheck.Refused as e:
+        raise ComparisonError(f"{slug}: not installed, {e}.") from None
+    actual = build.inspect_pkg(copy)
+    if (sha != info["sha256"] or not same_identity(info, actual) or actual["dta"]["name"] != song["title"]
+            or actual["sha256"] != info["sha256"] or actual["pkg_size"] != info["pkg_size"]):
+        raise ComparisonError(f"{slug}: package metadata differs from the comparison.")
+    return copy, actual
+
+
+def install(packages, open_console):
+    """Install the batch under the console lock (rb3f.consolelock.console_link), held from the
+    package checks through the PS3 scan to the last transfer.
+
+    Every package is checked (`checked`) before `open_console()` is called; the console is closed
+    in any case. ConsoleBusy when another job holds the link, or when ours is lost (the batch
+    then stops between whole files)."""
+    if consolelock.install_locked() or consolelock.ftp_paused():
+        print(f"Another job is using the PS3 link ({consolelock.describe()}); waiting up to {LOCK_WAIT:.0f}s.",
+              flush=True)
+    with consolelock.console_link(wait=LOCK_WAIT, quiet_seconds=READERS_QUIET) as held:
+        with contextlib.ExitStack() as stack:
+            copies = {info["slug"]: checked(info, stack) for info in packages}
+            held.check()
+            con = open_console()
+            try:
+                _install(packages, copies, con, held.check)
+            finally:
+                con.close()
+
+
+def _install(packages, copies, con, step):
+    """Preflight the entire batch, then serialize normal, verified, non-replacing installs.
+    `step` runs before every console operation."""
     settings = config.load_config()["ps3"]
     usrdir = settings["game_dir"] + "/USRDIR"
+    step()
     running = ps3.check_install_target(con, allow_rb3=True)["running"]
     if running:
         print("Rock Band 3 detected. Keep Deluxe at the main menu until all transfers finish.", flush=True)
     else:
         print("XMB detected. Using the webMAN package installer.", flush=True)
-    inventory, errors = ps3.scan_library(con, usrdir)
+    step()
+    inventory, errors = ps3.scan_library(con, usrdir, guard=step)
     if errors or not inventory:
         raise ComparisonError("Cannot verify the PS3 library. Check webMAN FTP and sync Songbook first.")
     pending = []
     for info in packages:
         slug = info["slug"]
-        folder = config.song_dir(slug)
         song = config.load_song(slug)
         if any(same_identity(info, row) for row in inventory):
             if not song.get("stages", {}).get("deploy", {}).get("done"):
                 raise ComparisonError(f"{slug}: existing PS3 entry. Verify the previous install before retrying.")
             print(f"Already installed, leaving {song['title']} alone.")
             continue
-        if (not (folder / "dist/build.json").exists() or package(folder, False) != info
-                or build.sha256_file(folder / CHART) != song["vocal_test"]["chart"]):
-            raise ComparisonError(f"{slug}: comparison changed after preparation.")
-        pkg = folder / "dist" / info["pkg_file"]
-        actual = build.inspect_pkg(pkg)
-        if (not same_identity(info, actual) or actual["dta"]["name"] != song["title"]
-                or actual["sha256"] != info["sha256"] or actual["pkg_size"] != info["pkg_size"]):
-            raise ComparisonError(f"{slug}: package metadata differs from the comparison.")
+        copy, actual = copies[slug]
         if running:
             if ps3.rb3_song_files(actual) != ps3.rb3_song_files(info):
                 raise ComparisonError(f"{slug}: package contents differ from the build.")
-        path = settings["packages_dir"] + "/" + pkg.name
+        path = settings["packages_dir"] + "/" + copy.name
+        step()
         if (con.exists_dir(usrdir + "/" + info["folder"]) or con.size(path) is not None
                 or con.size(path + ".part") is not None):
             raise ComparisonError(f"{slug}: an existing folder or pending upload would be overwritten.")
@@ -327,10 +374,15 @@ def install(packages, con):
     check_collisions(pending, inventory)
     if pending:
         need_mb = sum(p["pkg_size"] for p in pending) * (1 if running else 3) / 1e6 + 50
+        step()
         if ps3.check_install_target(con, need_mb, allow_rb3=True)["running"] != running:
             raise ComparisonError("PS3 changed state during the scan. Retry the installation.")
     for info in pending:
-        result = ps3.deploy_rb3_folder(info, con) if running else ps3.deploy(info["slug"], con=con)
+        copy = copies[info["slug"]][0]
+        if running:
+            result = ps3.deploy_rb3_folder(info, con, pkg=copy, guard=step)
+        else:
+            result = ps3.deploy(info["slug"], con=con, pkg=copy, expect_sha256=info["sha256"], guard=step)
         if not result.get("installed"):
             raise ComparisonError(f"{info['slug']}: installation could not be confirmed.")
         print(f"Verified {info['dta']['name']}")
@@ -411,11 +463,12 @@ def run(args):
             ip = config.load_config()["ps3"]["ip"]
             confirm = input(f"Type INSTALL to install up to {len(packages)} test packages on {ip}, or press Enter to stop: ")
             if confirm.strip() == "INSTALL":
-                con = ps3.open_console(args)
                 try:
-                    install(packages, con)
-                finally:
-                    con.close()
+                    install(packages, lambda: ps3.open_console(args))
+                except consolelock.ConsoleBusy as exc:
+                    print(f"Installation stopped. {exc}. Nothing more was sent; "
+                          "run Compare Vocals.cmd again to resume.")
+                    return 1
             else:
                 print("Saved locally. No console connection made.")
         return 0

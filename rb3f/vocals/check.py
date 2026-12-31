@@ -170,12 +170,17 @@ def _playability(notes, trk, inph):
             "octave_folded_voiced_recall": share(folded, voiced)}, gaps
 
 
+# corpus/profile.json is tracked reference data that belongs to this code (like
+# rb3f/chart/five_common.py's copy): read it from this checkout, not from the data root.
+REFERENCE_PROFILE = Path(__file__).resolve().parents[2] / "corpus" / "profile.json"
+
+
 def authoring_profile(chart, tm) -> dict:
     """Descriptive reference ranges only. A style outlier is not a validation error."""
     from rb3f import config
     from rb3f.corpus_profile import analyse_vocals
 
-    profile = config.load_json(config.CORPUS / "profile.json", default={})
+    profile = config.load_json(REFERENCE_PROFILE, default={})
     ref = profile.get("subsets", {}).get("harmonix", {}).get("vocals") or {}
     metrics = analyse_vocals(chart, tm)
     if not ref or not metrics:

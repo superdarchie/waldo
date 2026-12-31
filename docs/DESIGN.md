@@ -24,9 +24,13 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
   stops between whole files. The song installers (`rb3f deploy`, `sheets approve`,
   `batch_songs.py --install`) check a copy of the package and of its chart with
   `rb3f/installcheck.py` (validation, package, chart unchanged since the build, end-of-song check)
-  under the lock and install exactly that copy.
+  under the lock and install exactly that copy; `rb3f vocals-ab` installs its comparison packages
+  the same way, holding the lock for the whole set. A git worktree of the factory keeps its own
+  data root but uses the main checkout's lock (`consolelock.lock_dir()`): there is one console.
   Songbook installs are approved on the factory PC (`rb3f sheets approve`), never by the
-  hosted site.
+  hosted site. `rb3f/connected.py` lists what the hosted site may see (`HOSTED_SONG_FIELDS`,
+  `HOSTED_PLAYTEST_FIELDS`); a playtest's play id is keyed (`corpus/playtests.key`), not a hash of
+  a folder, shortname or song ID.
 - **Charts must be fun, not literal.** Rhythm follows what is audible in the instrument's stem;
   lane choices follow contour, are consistent for repeated riffs, and move enough to stay
   interesting. Previous attempt ("STRUM auto-chart") mapped detected notes rigidly and felt
@@ -38,7 +42,7 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
 
 | Thing | Value |
 |---|---|
-| Project root | `R:\` (a `subst` drive mapped to a long scratch path — **always use `R:\...` paths in commands**; Windows long paths are disabled, the real path is 180 chars) |
+| Project root | the checkout (`rb3f.config._project_root`); `R:\` when a `subst` drive maps to it (Windows long paths are disabled: use the short drive for a checkout under a long path) |
 | Python | `R:\.venv\Scripts\python.exe` (CPython 3.11, torch 2.5.1+cu124, numpy<2, scipy, librosa 0.11, soundfile, mido, pyyaml, cryptography). Install with `uv pip install --python R:\.venv\Scripts\python.exe ...`. Extra isolated envs, if a tool conflicts, go in `R:\envs\<name>` and are called via subprocess. |
 | Run convention | `R:\.venv\Scripts\python.exe -I -m rb3f <cmd>` (isolated mode; package is installed editable). Never `cd` into data folders to run Python. |
 | GPU | RTX 2070, 8 GB VRAM (no bf16 — use fp16/fp32). 16 GB RAM, i7-9700. One GPU job at a time. |

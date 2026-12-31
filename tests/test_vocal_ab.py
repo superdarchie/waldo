@@ -1,12 +1,13 @@
 """Offline vocal package rehearsal with original test signals. No remote console access."""
 import csv
+import os
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import soundfile as sf
 
-from rb3f import build, catalog, config, playtests, ps3
+from rb3f import build, catalog, config, consolelock, installcheck, playtests, ps3
 from rb3f.chart.pipeline import build_chart
 from rb3f.cli import main
 from rb3f.model import Chart, Span, VocalNote, VocalPart
@@ -185,20 +186,27 @@ def fake_build(slug, **options):
     bundle = FixturePackage(pkg)
     files = {i["name"]: i["size"] for i in bundle.items()}
     bundle.f.close()
+    mid = config.song_dir(slug) / "onyx/notes.mid"          # the chart the package is built from
+    mid.parent.mkdir(exist_ok=True)
+    mid.write_bytes(b"MThd " + slug.encode())
     config.save_json(out / "build.json", dict(slug=slug, folder=folder, shortname=slug,
                      files=files,
                      pkg_file=pkg.name, pkg_size=pkg.stat().st_size, sha256=build.sha256_file(pkg),
                      magma="require", song_id=song["song_id"], roundtrip_tracks=["PART VOCALS"],
-                     dta=dict(name=song["title"],rank=dict(vocals=150))))
+                     dta=dict(name=song["title"],rank=dict(vocals=150)), notes_mid_sha256=build.sha256_file(mid)))
     config.mark_stage(slug, "build")
 
 
 @pytest.fixture
 def simulated(home, monkeypatch):
     monkeypatch.setattr(build, "build", fake_build)
-    monkeypatch.setattr(build, "inspect_pkg", lambda p: config.load_json(p.parent / "build.json"))
+    monkeypatch.setattr(build, "inspect_pkg", lambda p: config.load_json(config.song_dir(p.stem) / "dist/build.json"))
     monkeypatch.setattr(ps3, "_pkg_module", lambda: SimpleNamespace(Pkg=FixturePackage))
     monkeypatch.setattr(ps3.time, "sleep", lambda n: None)
+    monkeypatch.setattr(ab, "LOCK_WAIT", 0)
+    monkeypatch.setattr(ab, "READERS_QUIET", 0)
+    # the end-of-song check needs Onyx; its verdict is simulated, the rest of installcheck runs
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (True, "OK"))
     console = ps3.LocalConsole(config.ROOT / "fake")
     original = console.root / "dev_hdd0/game/BLUS30463/USRDIR/MAIN/songs/songs.dta"
     original.parent.mkdir(parents=True)
@@ -211,7 +219,7 @@ def test_install_on_simulator_and_keep_feedback_separate(home, simulated, capsys
     before = old.read_bytes()
     rows, packages = ab.compare(home)
     assert len(packages) == 6 and len({i["song_id"] for i in packages}) == 6
-    ab.install(packages, con)
+    ab.install(packages, lambda: con)
     assert old.read_bytes() == before
     records = [r for r in catalog.records() if r.get("slug")]
     assert len(records) == 6 and all(r["state"] == "Installed" for r in records)
@@ -225,7 +233,7 @@ def test_install_on_simulator_and_keep_feedback_separate(home, simulated, capsys
     ab.results(home)
     assert capsys.readouterr().out.count("0:05  vocals  handoff") == 1
     _, resumed = ab.compare(home)
-    ab.install(resumed, con)
+    ab.install(resumed, lambda: con)
     assert len([url for url in con.http_log if url.startswith("/install.ps3/")]) == 6
 
 
@@ -236,16 +244,16 @@ def test_preflight_checks_last_item_before_first_upload(home, simulated):
     before = old.read_bytes()
     old.write_bytes(f'(other (name "Other") (song_id {last["song_id"]}))'.encode())
     with pytest.raises(ab.ComparisonError, match="already used"):
-        ab.install(packages, con)
+        ab.install(packages, lambda: con)
     old.write_bytes(before)
     folder = config.song_dir(last["slug"])
     config.save_json(folder / "qa/report.json", {"ok":False,"errors":["problem"]})
     with pytest.raises(ab.ComparisonError, match="validation"):
-        ab.install(packages, con)
+        ab.install(packages, lambda: con)
     config.save_json(folder / "qa/report.json", {"ok":True,"errors":[]})
     (folder / "dist" / last["pkg_file"]).write_bytes(b"changed")
     with pytest.raises(ab.ComparisonError, match="package changed"):
-        ab.install(packages, con)
+        ab.install(packages, lambda: con)
     assert not any(path.startswith("/install") for path in con.http_log)
     assert not list((con.root / "dev_hdd0/packages").iterdir())
 
@@ -345,13 +353,13 @@ def test_deluxe_refuses_other_games_and_stops_before_first_upload(home, simulate
                  RB3_PAGE.replace("BLUS30463", "Other"), RB3_PAGE.replace("70 GB", "1 MB")]:
         page.write_text(text)
         with pytest.raises(ps3.DeployError):
-            ab.install(packages, con)
+            ab.install(packages, lambda: con)
     page.write_text(RB3_PAGE)
     last = packages[-1]
     last["files"]["USRDIR/../PARAM.SFO"] = 4
     config.save_json(config.song_dir(last["slug"]) / "dist/build.json", last)
     with pytest.raises(ps3.DeployError, match="unexpected song files"):
-        ab.install(packages, con)
+        ab.install(packages, lambda: con)
     assert not list((con.root / "dev_hdd0/packages").iterdir())
     assert {f.name for f in old.parents[2].iterdir()} == {"MAIN"}
 
@@ -364,14 +372,14 @@ def test_deluxe_incomplete_staging_never_publishes(home, simulated, monkeypatch)
     with monkeypatch.context() as m:
         m.setattr(con, "sha256", lambda remote: "bad")
         with pytest.raises(ps3.DeployError, match="verification failed"):
-            ab.install(packages, con)
+            ab.install(packages, lambda: con)
     with monkeypatch.context() as m:
         def exit_game(local, remote):
             ps3.LocalConsole.upload(con, local, remote)
             page.write_text(con.XMB_PAGE)
         m.setattr(con, "upload", exit_game)
         with pytest.raises(ps3.DeployError, match="closed"):
-            ab.install(packages, con)
+            ab.install(packages, lambda: con)
     assert {f.name for f in old.parents[2].iterdir()} == {"MAIN"}
     assert not (config.CORPUS / "library.json").exists()
 
@@ -380,3 +388,103 @@ def test_install_only_without_saved_build_does_not_create_copies(home, simulated
     assert main(["vocals-ab", "--install-only"]) == 1
     assert not list(config.SONGS.glob("vab*"))
     assert not simulated[0].http_log
+
+
+# ----------------------------------------------------------------------------- console rules
+def closing_console(con, monkeypatch):
+    """`con` that records when it is opened and closed."""
+    events = []
+    monkeypatch.setattr(con, "close", lambda: events.append("close"))
+    return events, lambda: events.append("open") or con
+
+
+@pytest.mark.parametrize("page", ["xmb", "deluxe"])
+def test_install_holds_the_console_lock_for_the_whole_batch(home, simulated, monkeypatch, page):
+    con, _ = simulated
+    _, packages = ab.compare(home[:1])
+    if page == "deluxe":
+        (con.root / "cpursx.html").write_text(RB3_PAGE)
+    held = []
+    scan = ps3.scan_library
+    def locked(name, real):
+        def call(*a, **kw):
+            held.append((name, consolelock.install_lock_path().is_dir() and consolelock.ftp_paused()))
+            return real(*a, **kw)
+        return call
+    monkeypatch.setattr(ps3, "scan_library", locked("scan", scan))
+    monkeypatch.setattr(ps3, "deploy", locked("deploy", ps3.deploy))
+    monkeypatch.setattr(ps3, "deploy_rb3_folder", locked("folder", ps3.deploy_rb3_folder))
+    checks = []
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None:
+                        checks.append((slug, consolelock.install_lock_path().is_dir())) or (True, "OK"))
+    events, opener = closing_console(con, monkeypatch)
+    ab.install(packages, opener)
+    kind = "folder" if page == "deluxe" else "deploy"
+    assert held == [("scan", True)] + [(kind, True)] * 3
+    assert checks == [(p["slug"], True) for p in packages]           # every package checked under the lock
+    assert events == ["open", "close"]
+    assert not consolelock.install_lock_path().exists() and not consolelock.ftp_paused()
+
+
+def test_install_refuses_while_another_job_holds_the_console(home, simulated, monkeypatch, capsys):
+    con, _ = simulated
+    ab.compare(home[:1])
+    monkeypatch.setattr(ps3, "open_console", lambda args: pytest.fail("console opened while the link is busy"))
+    monkeypatch.setattr("builtins.input", lambda prompt: "INSTALL")
+    other = consolelock.take(wait=0)                                 # e.g. scripts/batch_songs.py --install
+    try:
+        assert main(["vocals-ab", "--install-only", "little_talks"]) == 1
+    finally:
+        other.release()
+    out = capsys.readouterr().out
+    assert "another job is using the PS3 link" in out and f"pid {os.getpid()}" in out   # names the holder
+    assert con.http_log == [] and not list((con.root / "dev_hdd0/packages").iterdir())
+
+
+@pytest.mark.parametrize("problem", ["end check", "chart changed", "hard errors"])
+def test_install_refuses_a_package_that_fails_the_checks(home, simulated, monkeypatch, problem):
+    con, old = simulated
+    _, packages = ab.compare(home[:1])
+    last = config.song_dir(packages[-1]["slug"])
+    if problem == "end check":
+        monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None:
+                            (False, "DEFECT: audio stops early") if slug == last.name else (True, "OK"))
+    if problem == "chart changed":
+        (last / "onyx/notes.mid").write_bytes(b"MThd edited after the build")
+    if problem == "hard errors":
+        config.save_json(last / "qa/report.json", {"ok": True, "errors": [], "warnings": [],
+                                                   "hard_errors": ["no_vocals"]})
+        monkeypatch.setattr(build, "qa_hard_errors", lambda report: report.get("hard_errors", []))
+    events, opener = closing_console(con, monkeypatch)
+    with pytest.raises(ab.ComparisonError, match=last.name):
+        ab.install(packages, opener)
+    assert events == [] and con.http_log == []                       # refused before the console
+    assert not list((con.root / "dev_hdd0/packages").iterdir())
+    assert {f.name for f in old.parents[2].iterdir()} == {"MAIN"}
+    assert not consolelock.install_lock_path().exists()
+
+
+def test_install_stops_between_files_when_the_lock_is_lost(home, simulated, monkeypatch):
+    con, old = simulated
+    _, packages = ab.compare(home[:1])
+    (con.root / "cpursx.html").write_text(RB3_PAGE)
+    lock = consolelock.install_lock_path()
+    uploads, taken = [], []
+    def upload(local, remote):
+        ps3.LocalConsole.upload(con, local, remote)                  # a whole file, never cut short
+        uploads.append(remote)
+        if len(uploads) == 2:                                        # another job takes the link over
+            lock.rename(lock.with_name("lost"))
+            taken.append(consolelock.take(wait=0))
+    monkeypatch.setattr(con, "upload", upload)
+    events, opener = closing_console(con, monkeypatch)
+    try:
+        with pytest.raises(consolelock.ConsoleBusy, match="between files"):
+            ab.install(packages, opener)
+    finally:
+        for other in taken:
+            other.release()
+    assert len(uploads) == 2                                          # stopped before the third file
+    assert events == ["open", "close"]
+    assert {f.name for f in old.parents[2].iterdir()} == {"MAIN"}  # nothing published in the library
+    assert not (config.CORPUS / "library.json").exists()

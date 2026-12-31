@@ -710,10 +710,14 @@ def test_windows_device_names_never_become_folders(root):
 
 
 REAL_ROOT = Path("R:/") if (os.path.exists("R:/rb3f") and os.path.exists("R:/docs")) else DEV
+UNPATCHED_LOCK_DIR = consolelock.lock_dir          # taken at import, before the test guard patches it
+REAL_LOCK_DIR = consolelock.lock_dir()            # the factory's real console markers
 
 
 def test_every_test_gets_a_private_root():
     assert Path(config.ROOT) != REAL_ROOT and not consolelock.tmp_dir().is_relative_to(REAL_ROOT)
+    for real in (REAL_ROOT, REAL_LOCK_DIR.parent):                   # the main checkout's lock, too
+        assert not consolelock.lock_dir().is_relative_to(real) and not consolelock.install_lock_path().is_relative_to(real)
     assert not config.SONGS.is_relative_to(REAL_ROOT) and not config.CONFIG_FILE.is_relative_to(REAL_ROOT)
 
 
@@ -729,3 +733,35 @@ def test_real_package_end_check(monkeypatch, tmp_path):
     assert mogg.stat().st_size > 1000
     result = installcheck.inspect_mogg(mogg, real / "onyx/notes.mid", tmp_path)
     assert result["verdict"] == "OK" or result["verdict"].startswith("DEFECT")
+
+
+# ----------------------------------------------------------------------------- one lock for every checkout
+
+
+def test_a_worktree_shares_the_main_checkouts_console_lock(tmp_path, monkeypatch):
+    """A git worktree has its own data root (config._project_root) but the same console: its
+    lock, flags and waiting marks are the main checkout's."""
+    main, wt = tmp_path / "factory", tmp_path / "review"
+    (main / ".git" / "worktrees" / "review").mkdir(parents=True)
+    (main / "rb3f").mkdir()
+    (main / ".git" / "worktrees" / "review" / "commondir").write_text("../..\n")
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {(main / '.git' / 'worktrees' / 'review').as_posix()}\n")
+    monkeypatch.setattr(config, "ROOT", wt)
+    assert UNPATCHED_LOCK_DIR() == main.resolve() / "tmp"
+    monkeypatch.setattr(config, "ROOT", main)
+    assert UNPATCHED_LOCK_DIR() == main / "tmp"                     # the main checkout itself
+    (wt / ".git").write_text("not a git file")
+    consolelock._main_checkout.cache_clear()
+    monkeypatch.setattr(config, "ROOT", wt)
+    assert UNPATCHED_LOCK_DIR() == wt / "tmp"                       # anything unexpected: its own folder
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    (wt / ".git").write_text(f"gitdir: {(other / '.git').as_posix()}\n")
+    (other / ".git" / "commondir").write_text(".\n")
+    consolelock._main_checkout.cache_clear()
+    assert UNPATCHED_LOCK_DIR() == wt / "tmp"                       # not a factory checkout
+    consolelock._main_checkout.cache_clear()
+    if (DEV / ".git").is_file():                                    # these tests run in a worktree
+        assert (consolelock._main_checkout(str(DEV)) / "rb3f").is_dir()
+        assert consolelock._main_checkout(str(DEV)) != DEV

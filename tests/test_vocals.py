@@ -722,6 +722,7 @@ def test_lyrics_file_skips_labels_names_and_flags_repeats(tmp_path):
     assert L.LYRICS_TEMPLATE.format(slug="x").startswith("#")
 
 
+@pytest.mark.skipif(not S.CMUDICT.is_file(), reason="Onyx's cmudict (tools/onyx, not in git) is not in this checkout")
 def test_contractions_split_like_rock_band():
     assert [p + j for p, j in S.word_pieces("shouldn't")] == ["should-", "n't"]
     assert [p + j for p, j in S.word_pieces("it'd")] == ["it-", "'d"]

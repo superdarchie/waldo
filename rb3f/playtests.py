@@ -1,13 +1,21 @@
-"""Household vocal playtests. Only bounded timestamps and enumerated choices cross the link."""
+"""Household vocal playtests. Only bounded timestamps and enumerated choices cross the link.
+
+A flag is {song: play id, revision, at_s, part, issue} (+ the hosted row id when synced down).
+The play id is a keyed hash (`identity`), the revision a hash of the vocal notes' timing and
+pitch (rb3f.vocals.check.vocals_hash, no lyric text); rb3f.connected decides what the hosted side
+sees."""
 from __future__ import annotations
 
 from contextlib import closing
 from functools import lru_cache
 import hashlib
+import hmac
 import json
 import math
+import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 
 from rb3f import config
@@ -17,10 +25,58 @@ ISSUES = ("great", "early", "late", "pitch", "missing", "talky", "handoff", "har
 COLUMNS = ("song", "at_s", "part", "issue", "revision")
 
 
-def identity(row):
+def _key_path():
+    return config.CORPUS / "playtests.key"
+
+
+_KEYS: dict[str, bytes] = {}
+
+
+def _key() -> bytes:
+    """This factory's secret for play ids (corpus/playtests.key, made once, never sent anywhere).
+
+    Without it a play id would be a plain hash of a shortname, folder or song ID, and the hosted
+    side could test guesses against it."""
+    path = _key_path()
+    if str(path) not in _KEYS:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
+            tmp.write_bytes(secrets.token_bytes(32))
+            try:
+                os.link(tmp, path)              # never replaces a key another process just made
+            except FileExistsError:
+                pass
+            except OSError:                     # no hard links here: a Windows rename refuses too
+                try:
+                    tmp.rename(path)
+                except FileExistsError:
+                    pass
+            finally:
+                tmp.unlink(missing_ok=True)
+            data = path.read_bytes()
+        if len(data) != 32:
+            raise ValueError(f"{path} is damaged; restore it from a backup (play ids depend on it)")
+        _KEYS[str(path)] = data
+    return _KEYS[str(path)]
+
+
+def _identity_text(row):
     keys = ("folder", "shortname") if row.get("shortname") else ("artist", "title", "album", "song_id")
-    raw = json.dumps([row.get(k) for k in keys], ensure_ascii=True)
-    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+    return json.dumps([row.get(k) for k in keys], ensure_ascii=True)
+
+
+def identity(row):
+    """The opaque play id of a library entry: an HMAC (secret key) of its folder and shortname, or
+    of artist, title, album and song ID. Stable while those stay the same; not reversible."""
+    return hmac.new(_key(), _identity_text(row).encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def _legacy_identity(row):
+    """Play ids made before the key existed (an unkeyed hash), only to read old local flags."""
+    return hashlib.sha256(_identity_text(row).encode()).hexdigest()[:24]
 
 
 def _stamp(path):
@@ -131,4 +187,5 @@ def history(key):
 
 def for_song(song):
     build = config.load_json(song / "dist/build.json", default={})
-    return history(identity({"shortname": build.get("shortname") or song.name, "folder": build.get("folder")}))
+    row = {"shortname": build.get("shortname") or song.name, "folder": build.get("folder")}
+    return history(identity(row)) + history(_legacy_identity(row))

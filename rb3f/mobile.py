@@ -162,12 +162,13 @@ def create_app(client, token: str, worker: bool, connect=False):
     def library():
         return jsonify(songs=songs_for_phone(), mode=client.mode, worker=worker)
 
-    @app.route("/api/playtests/<song_id>", methods=["GET", "POST"])
-    def playtest(song_id):
+    @app.route("/api/playtests/<play_id>", methods=["GET", "POST"])
+    def playtest(play_id):
+        """A song's playtest flags, filed under its opaque play id (rb3f.playtests.identity)."""
         if request.method == "POST":
             row = request.get_json(force=True, silent=True)
-            song = next((r for r in songs_for_phone() if r["play_id"] == song_id), None)
-            if not song or not playtests.valid(row, song.get("seconds")) or row["song"] != song_id:
+            song = next((r for r in songs_for_phone() if r["play_id"] == play_id), None)
+            if not song or not playtests.valid(row, song.get("seconds")) or row["song"] != play_id:
                 abort(400, "Check the song, time and vocal part.")
             if row["revision"] != song.get("revision", ""):
                 abort(409, "Chart changed. Refresh the library.")
@@ -175,7 +176,7 @@ def create_app(client, token: str, worker: bool, connect=False):
                 playtests.add([row])
             except ValueError:
                 abort(400, "Invalid playtest fields.")
-        return jsonify(playtests.history(song_id))
+        return jsonify(playtests.history(play_id))
 
     @app.get("/api/cover/<slug>")
     def artwork(slug):

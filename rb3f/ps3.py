@@ -22,7 +22,8 @@ corpus/library.json + corpus/library.csv (existing extra keys such as `mid`/`dec
 `deploy` and `library` take the shared console lock and pause flag first (rb3f/consolelock.py,
 the same ones scripts/batch_songs.py and the PS3 scripts use; `--wait` seconds, default 1800).
 `rb3f deploy` then checks a private copy of the package (rb3f/installcheck.py: validation,
-unchanged package, end-of-song check) and installs exactly that copy.
+unchanged package, end-of-song check) and installs exactly that copy. `rb3f vocals-ab` installs
+(rb3f/vocals/ab.py: `deploy`, or `deploy_rb3_folder` while RB3 Deluxe is open) do the same.
 
 Testing without the console: `--fake DIR` runs the same code against a local directory that
 plays the console (DIR/dev_hdd0/...; install.ps3 is simulated by extracting the pkg with
@@ -348,6 +349,8 @@ def _pkg_module():
 
 
 def open_console(args) -> Any:
+    """The console (or a --fake directory). Callers hold rb3f.consolelock.console_link() while
+    they use a real one; FtpConsole connects on its first operation."""
     if getattr(args, "fake", None):
         return LocalConsole(Path(args.fake))
     cfg = config.load_config()["ps3"]
@@ -490,11 +493,14 @@ def write_library(rows: list[dict], json_path: Path, csv_path: Path) -> None:
     tmp.replace(csv_path)
 
 
-def scan_library(con, usrdir: str) -> tuple[list[dict], list[str]]:
+def scan_library(con, usrdir: str, guard=None) -> tuple[list[dict], list[str]]:
+    """`guard` (e.g. `Held.check`) runs before each folder: a lost lock stops between files."""
     rows, errors = [], []
     for is_dir, _sz, name in con.listdir(usrdir):
         if not is_dir:
             continue
+        if guard:
+            guard()
         remote = f"{usrdir}/{name}/songs/songs.dta"
         if con.size(remote) is None:
             continue
@@ -545,10 +551,10 @@ def cmd_library(args) -> int:
         from .consolelock import ConsoleBusy
 
         try:
-            with _console_turn(args):
+            with _console_turn(args) as held:
                 con = open_console(args)
                 try:
-                    rows, errors = scan_library(con, usrdir)
+                    rows, errors = scan_library(con, usrdir, guard=held.check if held is not None else None)
                 finally:
                     con.close()
         except ConsoleBusy as e:
@@ -601,8 +607,14 @@ def rb3_song_files(info: dict) -> dict:
     return files
 
 
-def deploy_rb3_folder(info: dict, con) -> dict:
-    """Publish one preflighted new song while RB3 Deluxe is idle. Never run the XMB installer."""
+def deploy_rb3_folder(info: dict, con, pkg: Path | None = None, guard=None) -> dict:
+    """Publish one preflighted new song while RB3 Deluxe is idle. Never run the XMB installer.
+
+    `pkg`: the checked copy to install (rb3f.installcheck.checked_package); default the build's
+    own package. `guard` (e.g. `Held.check` of rb3f.consolelock) runs before every console
+    operation; when it raises, the install stops there, between whole files, never inside one.
+    The song is staged outside the game folder and only renamed into it once every file is
+    verified, so a stop leaves nothing in the library."""
     from .build import sha256_file
 
     settings = config.load_config()["ps3"]
@@ -611,9 +623,10 @@ def deploy_rb3_folder(info: dict, con) -> dict:
         raise DeployError("Running game and configured PS3 folder differ.")
     slug, folder, short = info["slug"], info["folder"], info["shortname"]
     files = rb3_song_files(info)
-    pkg = config.song_dir(slug) / "dist" / f"{slug}.pkg"
-    if sha256_file(pkg) != info["sha256"]:
+    pkg = Path(pkg) if pkg is not None else config.song_dir(slug) / "dist" / f"{slug}.pkg"
+    if pkg.name != f"{slug}.pkg" or sha256_file(pkg) != info["sha256"]:
         raise DeployError(f"{slug}: package changed since preflight")
+    step = guard or (lambda: None)
     dest = f"{game}/USRDIR/{folder}"
     prefix = f"USRDIR/{folder}/"
     metadata = "songs/songs.dta"
@@ -622,6 +635,7 @@ def deploy_rb3_folder(info: dict, con) -> dict:
     stage = f"{parent}/waldo-{secrets.token_hex(8)}.part"
 
     def ready():
+        step()
         if check_install_target(con, allow_rb3=True)["running"] != GAME_ID:
             raise DeployError("Rock Band 3 closed during the comparison. Retry the install.")
         if con.exists_dir(dest) or con.size(dest) is not None:
@@ -647,19 +661,24 @@ def deploy_rb3_folder(info: dict, con) -> dict:
         if (len(rows) != 1 or rows[0]["shortname"] != short
                 or str(rows[0]["song_id"]) != str(info["song_id"])):
             raise DeployError(f"{slug}: package song identity changed")
+        step()
         if not con.exists_dir(parent):
             con.mkdir(parent)
         log(f"Staging {slug} outside the game in {stage}")
         for sub in ("", "/songs", f"/songs/{short}", f"/songs/{short}/gen"):
+            step()
             con.mkdir(stage + sub)
         for name in sorted(files):
             rel = name[len(prefix):]
             local, remote = Path(tmp) / rel, f"{stage}/{rel}"
+            step()
             con.upload(local, remote)
+            step()
             if con.size(remote) != files[name] or con.sha256(remote) != sha256_file(local):
                 raise DeployError(f"FTP verification failed for {remote}. Song not published.")
         ready()
         con.rename(stage, dest)
+    step()
     if (any(con.size(f"{game}/{name}") != size for name, size in files.items())
             or con.read(f"{dest}/{metadata}") != dta_bytes):
         raise DeployError(f"Could not verify {dest} after the FTP rename. Check the console.")

@@ -362,7 +362,7 @@ def test_requests_expire_after_two_hours_and_can_be_declined(built, monkeypatch)
 
 
 def route_paths(app):
-    samples = {"row_id": "2", "cloud_id": JOB, "slug": "x", "filename": "app.js"}
+    samples = {"row_id": "2", "cloud_id": JOB, "slug": "x", "filename": "app.js", "play_id": "a" * 24}
     for rule in app.url_map.iter_rules():
         path = rule.rule
         for arg in rule.arguments:
@@ -371,7 +371,11 @@ def route_paths(app):
         yield rule, path, sorted(rule.methods - {"HEAD", "OPTIONS"})
 
 
-LINK_KEYS = {"rows", "console", "allow_install", "busy", "inventory", "songs", "pending", "added", "rejected", "error"}
+LINK_KEYS = set(connected.LINK_KEYS)
+# Every route the app has: a new one must be added here, so this test is extended deliberately.
+ROUTES = {"/", "/assets/<path:filename>", "/api/library", "/api/playtests/<play_id>", "/api/cover/<slug>",
+          "/api/queue", "/api/queue/<int:row_id>/retry", "/api/link", "/api/link/playtests",
+          "/api/link/install/<cloud_id>", "/api/link/import"}
 
 
 def test_cross_origin_access_only_for_the_paired_tab_on_link_routes(home):
@@ -379,6 +383,7 @@ def test_cross_origin_access_only_for_the_paired_tab_on_link_routes(home):
     app = tab.application
     other = "https://other.test"
     seen = set()
+    assert {rule.rule for rule in app.url_map.iter_rules()} == ROUTES
     for rule, path, methods in route_paths(app):
         link = path.startswith("/api/link")
         seen.add(link)
@@ -438,8 +443,10 @@ def test_hosted_payload_has_only_allowed_fields(built, monkeypatch):
     client.add_requests([{"title": "Broken", "cloud_id": JOB[:-1] + "0"}])
     broken = client.read_queue()[-1]
     client.set_status(broken["row_id"], "Error", f"OSError: cannot read {config.ROOT / 'input' / 'x.wav'}")
+    vocal_check(config.song_dir(SLUG))
     snapshot = tab.get("/api/link?library=1", headers=AUTH).json
-    assert set(snapshot) <= {"rows", "console", "allow_install", "busy", "inventory", "songs"}
+    assert set(snapshot) <= {"rows", "console", "allow_install", "busy", "inventory", "songs", "playtest_cursor"}
+    assert type(snapshot["playtest_cursor"]) is int
     allowed = set(connected.STATUS_NOTES.values()) | connected.PUBLIC_NOTES | {connected.REJECTED}
     for row in snapshot["rows"]:
         assert set(row) == {"cloud_id", "status", "qa_summary", "shortname", "reference"}
@@ -447,12 +454,85 @@ def test_hosted_payload_has_only_allowed_fields(built, monkeypatch):
         assert row["qa_summary"] in allowed
     assert {s["title"] for s in snapshot["songs"]} == {TITLE, "Other"}
     for song in snapshot["songs"]:
-        assert set(song) <= set(connected.HOSTED_SONG_FIELDS)
+        assert set(song) <= set(connected.HOSTED_SONG_FIELDS) | set(connected.HOSTED_PLAYTEST_FIELDS)
+    ours, = [s for s in snapshot["songs"] if s["title"] == TITLE]
+    assert set(ours) - set(connected.HOSTED_SONG_FIELDS) == {"play_id", "revision", "quality"}
+    assert set(ours["quality"]) == set(connected.HOSTED_QUALITY_FIELDS)        # voiced_s and the rest stay here
+    assert ours["quality"]["review_times"] == [3, 12]
     text = json.dumps(snapshot)
     console_address = config.load_config()["ps3"]["ip"]
     for secret in (str(config.ROOT), str(config.ROOT).replace("\\", "/"), console_address, "1950000077", "1950000001",
-                   "PACK9", "OTEST", SLUG + ".pkg", "Some Person", "test", "x.wav"):
-        assert secret not in text, secret
+                   "PACK9", "OTEST", SLUG + ".pkg", "Some Person", "\"test\"", "Bearer", "x.wav", "private", "voiced_s"):   # "test": the pairing token
+        assert secret not in text, (secret, text[max(0, text.find(secret) - 60):text.find(secret) + 30])
+
+
+def vocal_check(folder):
+    """A charted lead vocal and a current local vocal check for `folder` (placeholder syllables)."""
+    from rb3f.model import Chart, Span, VocalNote, VocalPart
+    from rb3f.vocals.check import vocals_hash
+
+    chart = Chart(parts={"vocals": VocalPart(phrases=[Span(0, 1920)], notes=[VocalNote(0, 480, 60, "private")])})
+    chart.save(folder / "chart/chart.json")
+    report = {"source": "chart", "chart_vocals_hash": vocals_hash(Chart.load(folder / "chart/chart.json")),
+              "comparison_times": [3, -1, "x"], "windows": [{"t0": 12.5, "flags": ["private"]}],
+              "playability": {"octave_folded_voiced_recall": .75, "voiced_without_note_s": .25,
+                              "talky_s": .5, "voiced_s": 8., "private": "private"}}
+    config.save_json(folder / "qa/vocals/check.json", report)
+    return report
+
+
+def test_playtest_payload_keys_by_name(built):
+    """What a playtest needs on the hosted side, and nothing else: an opaque play id, the chart
+    revision, and flags of (play id, revision, time, part, issue code)."""
+    from rb3f import playtests
+
+    tab, client = built.tab, built.client
+    config.save_json(config.CORPUS / "library.json", [
+        {"title": "Other", "artist": "Band", "album": "LP", "folder": "PACK9", "shortname": "other", "song_id": 1950000077}])
+    report = vocal_check(config.song_dir(SLUG))
+    songs = {s["title"]: s for s in tab.get("/api/link?library=1", headers=AUTH).json["songs"]}
+    ours, other = songs[TITLE], songs["Other"]
+    assert ours["revision"] == report["chart_vocals_hash"] and set(other) - set(connected.HOSTED_SONG_FIELDS) == {"play_id"}
+    # the play id is keyed: the hosted side cannot test guesses of a folder, shortname or song ID
+    import hashlib
+    for row, play_id in ((dict(folder="OTEST", shortname=SLUG), ours["play_id"]),
+                         (dict(folder="PACK9", shortname="other"), other["play_id"])):
+        assert connected.PLAY_ID.fullmatch(play_id)
+        guesses = [json.dumps([row["folder"], row["shortname"]]), json.dumps(["Band", "Other", "LP", 1950000077]),
+                   SLUG, "other", "OTEST", "PACK9", "1950000077", "1950000001"]
+        for guess in guesses:
+            for digest in (hashlib.sha256, hashlib.sha1, hashlib.md5):
+                assert digest(guess.encode()).hexdigest()[:24] != play_id
+    assert ours["play_id"] == playtests.identity(dict(folder="OTEST", shortname=SLUG))
+    key = playtests._key_path()
+    assert len(key.read_bytes()) == 32 and str(key) not in json.dumps(songs)
+    # flags: exactly these keys, both ways
+    assert set(connected.PLAYTEST_FLAG_FIELDS) == set(playtests.COLUMNS) | {"id"}
+    flag = dict(id=7, song=ours["play_id"], revision=ours["revision"], at_s=3, part="vocals", issue="late")
+    for extra in (dict(text="private"), dict(slug=SLUG), dict(shortname=SLUG), dict(song_id=1950000001)):
+        assert tab.post("/api/link/playtests", json=[{**flag, **extra}], headers=AUTH).status_code == 400
+    assert tab.post("/api/link/playtests", json=[{k: v for k, v in flag.items() if k != "issue"}],
+                    headers=AUTH).status_code == 400
+    assert tab.post("/api/link/playtests", json=[flag], headers=AUTH).status_code == 200
+    assert playtests.for_song(config.song_dir(SLUG)) == [dict(at_s=3, part="vocals", issue="late",
+                                                              revision=ours["revision"])]
+    # only the cursor goes back up: the hosted side already has its flags
+    snapshot = tab.get("/api/link?library=1", headers=AUTH).json
+    assert snapshot["playtest_cursor"] == 7 and "playtests" not in snapshot
+
+
+def test_hosted_quality_is_sent_only_when_well_formed():
+    good = {"octave_folded_voiced_recall": None, "voiced_without_note_s": 1.5, "talky_s": 0,
+            "review_times": [5, 99999, 2.5, True, 7, 8, 9, 10, 11, 12], "voiced_s": 3, "private": "x"}
+    assert connected.hosted_quality(good) == {"octave_folded_voiced_recall": None, "voiced_without_note_s": 1.5,
+                                              "talky_s": 0, "review_times": [5, 7, 8, 9, 10, 11]}
+    assert connected.hosted_quality(dict(good, talky_s="private")) is None
+    assert connected.hosted_quality(dict(good, talky_s=float("nan"))) is None
+    assert connected.hosted_quality("private") is None
+    base = {"title": "T", "play_id": "a" * 24}
+    assert "revision" not in connected.hosted_song(dict(base, revision="private"))
+    assert set(connected.hosted_song(dict(base, play_id="../x", revision="b" * 16, quality=good))) == \
+        set(connected.HOSTED_SONG_FIELDS)                           # no play id: no playtest fields at all
 
 
 # ----------------------------------------------------------------------------- the background scan

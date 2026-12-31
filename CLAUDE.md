@@ -15,21 +15,24 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
   server handles one transfer at a time and breaks on aborted transfers: whole-file reads/writes
   only, one job at a time. Back up before overwriting anything in the game folder
   (`scripts/ps3_rb3dx.py` shows the pattern; vanilla 1.05 backup is in `ps3/backup_pre_rb3dx`).
-  Every tool in this repo that opens FTP to the console (`rb3f deploy`/`library`, Songbook, and
-  `scripts/batch_songs.py`, `ps3_*.py`) goes through `rb3f/consolelock.py` (`tmp/ps3_install.lock`
-  owned by a process; taken over only once that process is gone); new console code must too and
-  should call `Held.check()` between whole files. Never install a song
+  Every tool in this repo that opens FTP to the console (`rb3f deploy`/`library`, `rb3f vocals-ab`
+  installs, Songbook, and `scripts/batch_songs.py`, `ps3_*.py`) goes through `rb3f/consolelock.py`
+  (`tmp/ps3_install.lock` owned by a process; taken over only once that process is gone; a git
+  worktree uses the main checkout's lock); new console code must too and should call
+  `Held.check()` between whole files. Never install a song
   whose `qa/report.json` has hard errors or that fails the end-of-song check: the song installers
-  (`rb3f deploy`, `rb3f sheets approve`, `batch_songs.py --install`) check a copy of the package
-  with `rb3f/installcheck.py` under the lock and install exactly that copy. The low-level tools
+  (`rb3f deploy`, `rb3f sheets approve`, `batch_songs.py --install`, `rb3f vocals-ab`) check a copy
+  of the package with `rb3f/installcheck.py` under the lock and install exactly that copy. The low-level tools
   (`ps3_install_folder.py`, `ps3_replace_file.py`, `ps3_upload_repairs.py`, `ps3_rb3dx.py`) take
   the lock but do not run those checks: run them by hand only on files you have checked.
 - **Songbook** (hosted request page): the hosted side can only ask for an install; the owner
   approves each one on this PC with `rb3f sheets approve`. Never send it paths, IDs, folder
-  names, the console address, error text or lyrics (`rb3f/connected.py` decides what it sees).
+  names, the console address, error text or lyrics (`rb3f/connected.py` decides what it sees;
+  playtests reach it only as a keyed play id, a chart hash, times, parts and issue codes).
 - **Paths.** Windows long paths are off on this machine. If the project sits under a long path, map
-  a short drive (`subst R: <project>`) and use `R:\` everywhere. Run Python as
-  `.venv\Scripts\python.exe -I -m rb3f ...`.
+  a short drive (`subst R: <project>`); `rb3f.config` uses `R:\` only while it maps to the
+  checkout. Run Python as `.venv\Scripts\python.exe -I -m rb3f ...` (`python -I rb3f_dev.py ...`
+  runs a worktree's own code).
 - Song IDs come from `rb3f.ps3.allocate_song_id()` (1950000000-1999999999, checked against the
   library). Duplicate or non-numeric IDs hide songs and wipe scores.
 

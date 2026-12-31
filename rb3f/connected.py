@@ -7,6 +7,7 @@ install: installs are approved and run on this PC with `rb3f sheets approve` (rb
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -22,6 +23,21 @@ ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 # folder, shortname, song ID, author, cover, lyric text or lyric source.
 HOSTED_SONG_FIELDS = ("title", "artist", "album", "year", "genre", "state", "vocal_parts", "harmony",
                       "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats")
+# Vocal playtests (rb3f.playtests), sent only when well-formed: `play_id`, the opaque keyed hash a
+# flag is filed under (it cannot be turned back into a folder, shortname or song ID); `revision`,
+# a hash of the vocal notes' timing and pitch (no lyrics), so a flag on an older chart is marked;
+# `quality`, the local vocal check's numbers the playtest panel shows: pitch match, seconds of
+# singing without a note, seconds of talkies, and up to six song times (whole seconds) to check.
+HOSTED_PLAYTEST_FIELDS = ("play_id", "revision", "quality")
+HOSTED_QUALITY_FIELDS = ("octave_folded_voiced_recall", "voiced_without_note_s", "talky_s", "review_times")
+# A playtest flag as it crosses the link in either direction (the hosted row id `id` only when it
+# is synced down to this PC: rb3f.playtests.add(remote=True)).
+PLAYTEST_FLAG_FIELDS = ("id", "song", "at_s", "part", "issue", "revision")
+# Keys of every answer on /api/link*.
+LINK_KEYS = ("rows", "console", "allow_install", "busy", "inventory", "songs", "playtest_cursor",
+             "pending", "added", "rejected", "ok", "error")
+PLAY_ID = re.compile(r"[0-9a-f]{24}")
+REVISION = re.compile(r"[0-9a-f]{16}")
 # Request state shown on the hosted page, by status. Factory notes reach it only when they are
 # one of the fixed, path-free notes in sheets.PUBLIC_NOTES / approvals.PUBLIC_NOTES.
 STATUS_NOTES = {
@@ -60,8 +76,31 @@ def probe():
         con.close()
 
 
+def _number(value) -> bool:
+    return value is None or (type(value) in (int, float) and math.isfinite(value))
+
+
+def hosted_quality(quality) -> dict | None:
+    if not isinstance(quality, dict):
+        return None
+    out = {k: quality.get(k) for k in HOSTED_QUALITY_FIELDS[:-1]}
+    times = quality.get("review_times") or []
+    if not all(_number(v) for v in out.values()) or not isinstance(times, list):
+        return None
+    out["review_times"] = [t for t in times if type(t) is int and 0 <= t <= 86400][:6]
+    return out
+
+
 def hosted_song(record: dict) -> dict:
-    return {k: record.get(k) for k in HOSTED_SONG_FIELDS}
+    song = {k: record.get(k) for k in HOSTED_SONG_FIELDS}
+    if isinstance(record.get("play_id"), str) and PLAY_ID.fullmatch(record["play_id"]):
+        song["play_id"] = record["play_id"]
+        if isinstance(record.get("revision"), str) and REVISION.fullmatch(record["revision"]):
+            song["revision"] = record["revision"]
+        quality = hosted_quality(record.get("quality"))
+        if quality is not None:
+            song["quality"] = quality
+    return song
 
 
 def hosted_row(row: dict, waiting: dict) -> dict:

@@ -105,7 +105,8 @@ def test_report_written(tmp_path, monkeypatch):
 
 
 @pytest.mark.real_data   # reads the factory's real files (read-only)
-@pytest.mark.skipif(not Path("R:/corpus/mid").exists(), reason="corpus not available")
+@pytest.mark.skipif(not ((config.CORPUS / "library.json").is_file() and (config.CORPUS / "mid").is_dir()),
+                    reason="private corpus not in this checkout")   # it reads config.CORPUS, not R:
 def test_harmonix_charts_pass():
     import json
 

@@ -2,10 +2,11 @@
 
 webMAN's FTP server serves one transfer at a time and breaks when two clients overlap, so a
 collision in the middle of an install corrupts a song. Every tool that opens an FTP connection
-to the console goes through this module (``rb3f deploy``/``library``, Songbook, and
-scripts/batch_songs.py, ps3_install_folder.py, ps3_upload_repairs.py, ps3_fetch_friend.py,
-ps3_scan_endings.py, ps3_replace_file.py, ps3_mirror.py, ps3_rb3dx.py). All markers live in
-``tmp/`` under the project root:
+to the console goes through this module (``rb3f deploy``/``library``, ``rb3f vocals-ab`` installs,
+Songbook, and scripts/batch_songs.py, ps3_install_folder.py, ps3_upload_repairs.py,
+ps3_fetch_friend.py, ps3_scan_endings.py, ps3_replace_file.py, ps3_mirror.py, ps3_rb3dx.py). All
+markers live in ``tmp/`` under the project root (``lock_dir()``: from a git worktree of the
+factory, the main checkout's ``tmp/``, so every checkout on this PC shares one lock):
 
 * install lock - the directory ``tmp/ps3_install.lock``. Creating a directory is atomic, so
   whoever created it holds the link. Inside it the holder writes ``owner.json`` (pid, the
@@ -41,6 +42,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import functools
 import json
 import os
 import secrets
@@ -72,28 +74,55 @@ class ConsoleBusy(RuntimeError):
 
 # --------------------------------------------------------------------------- paths
 def tmp_dir() -> Path:
+    """tmp/ under this checkout's data root (Songbook state lives here too)."""
     return config.ROOT / "tmp"
 
 
+@functools.lru_cache(maxsize=8)
+def _main_checkout(root: str) -> Path:
+    path = Path(root)
+    try:
+        text = (path / ".git").read_text(encoding="utf-8").strip()      # a worktree's .git is a file
+    except OSError:                                                      # a directory, or no git at all
+        return path
+    if not text.startswith("gitdir:"):
+        return path
+    gitdir = Path(text[len("gitdir:"):].strip())
+    gitdir = gitdir if gitdir.is_absolute() else path / gitdir
+    try:
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except OSError:
+        return path
+    main = common.parent
+    return main if common.name == ".git" and (main / "rb3f").is_dir() else path
+
+
+def lock_dir() -> Path:
+    """Where the console markers live: tmp/ of the factory's main checkout. A git worktree of the
+    factory has its own data root (rb3f.config._project_root) but the same console, so it uses
+    the main checkout's lock, pause flags and waiting marks."""
+    return _main_checkout(str(config.ROOT)) / "tmp"
+
+
 def install_lock_path() -> Path:
-    return tmp_dir() / "ps3_install.lock"
+    return lock_dir() / "ps3_install.lock"
 
 
 def pause_flag_path() -> Path:
     """The shared flag name older tools check."""
-    return tmp_dir() / "ps3_ftp_pause.flag"
+    return lock_dir() / "ps3_ftp_pause.flag"
 
 
 def scan_tmp_path() -> Path:
-    return tmp_dir() / "scan_moggs"
+    return lock_dir() / "scan_moggs"
 
 
 def _holder_flags() -> list[Path]:
-    return sorted(tmp_dir().glob("ps3_ftp_pause.*.flag"))
+    return sorted(lock_dir().glob("ps3_ftp_pause.*.flag"))
 
 
 def _wait_marks() -> list[Path]:
-    return sorted(tmp_dir().glob("ps3_install.lock.wait-*"))
+    return sorted(lock_dir().glob("ps3_install.lock.wait-*"))
 
 
 def _token() -> str:
@@ -479,8 +508,8 @@ def take(wait: float = 1800, stale_after: float = STALE_AFTER, poll: float = POL
     A lock whose owner process is gone is taken over. While waiting, a waiting mark asks
     long-running readers to give the link up."""
     token = _token()
-    tmp_dir().mkdir(parents=True, exist_ok=True)
-    mark = tmp_dir() / f"ps3_install.lock.wait-{token}"
+    lock_dir().mkdir(parents=True, exist_ok=True)
+    mark = lock_dir() / f"ps3_install.lock.wait-{token}"
     t0 = time.time()
     try:
         while True:
@@ -560,7 +589,7 @@ def pause_readers(quiet_seconds: float = 20, give_up_after: float = 600, poll: f
     The flag is raised inside the protected block, so an interruption at any point removes it,
     and it is refreshed while held, so one left by a dead process stops counting."""
     token = _token()
-    mine = tmp_dir() / f"ps3_ftp_pause.{token}.flag"
+    mine = lock_dir() / f"ps3_ftp_pause.{token}.flag"
     shared = pause_flag_path()
     beat = None
 

@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_pipeline_fixture import make_song  # noqa: E402
 
+from rb3f import config  # noqa: E402
 from rb3f.chart import drums as D  # noqa: E402
 from rb3f.chart import reduce_drums as R  # noqa: E402
 from rb3f.timing import TempoMap  # noqa: E402
@@ -107,7 +108,8 @@ def test_score_against():
 
 
 @pytest.mark.real_data   # reads the factory's real files (read-only)
-@pytest.mark.skipif(not Path("R:/corpus/mid").exists(), reason="corpus not available")
+@pytest.mark.skipif(not ((config.CORPUS / "library.json").is_file() and (config.CORPUS / "mid").is_dir()),
+                    reason="private corpus not in this checkout")   # it reads config.CORPUS, not R:
 def test_reducer_on_a_few_corpus_charts():
     res = R.evaluate_corpus(limit=5)
     assert res["charts"] == 5
