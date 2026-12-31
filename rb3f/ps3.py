@@ -21,6 +21,8 @@ corpus/library.json + corpus/library.csv (existing extra keys such as `mid`/`dec
 
 `deploy` and `library` take the shared console lock and pause flag first (rb3f/consolelock.py,
 the same ones scripts/batch_songs.py and the PS3 scripts use; `--wait` seconds, default 1800).
+`rb3f deploy` then checks a private copy of the package (rb3f/installcheck.py: validation,
+unchanged package, end-of-song check) and installs exactly that copy.
 
 Testing without the console: `--fake DIR` runs the same code against a local directory that
 plays the console (DIR/dev_hdd0/...; install.ps3 is simulated by extracting the pkg with
@@ -567,19 +569,27 @@ def cmd_library(args) -> int:
 
 # =========================================================================== deploy
 def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, poll: float = 5.0,
-           library_json: Path | None = None, skip_xmb_check: bool = False, reinstall: bool = False) -> dict:
+           library_json: Path | None = None, skip_xmb_check: bool = False, reinstall: bool = False,
+           pkg: Path | None = None, expect_sha256: str | None = None) -> dict:
+    """`pkg` + `expect_sha256`: install exactly this checked copy (rb3f.installcheck.checked_package);
+    refused unless both it and build.json still have the checked SHA-256."""
     sd = config.song_dir(slug)
     bj = sd / "dist" / "build.json"
     if not bj.exists():
         raise DeployError(f"{bj} not found - run `rb3f build {slug}` first")
     info = config.load_json(bj)
-    pkg = sd / "dist" / info["pkg_file"]
+    pkg = Path(pkg) if pkg is not None else sd / "dist" / info["pkg_file"]
     if not pkg.exists():
         raise DeployError(f"{pkg} missing")
+    if pkg.name != info["pkg_file"]:
+        raise DeployError(f"{pkg.name} is not the package build.json describes")
     from .build import sha256_file
 
-    if sha256_file(pkg) != info["sha256"]:
+    digest = sha256_file(pkg)
+    if digest != info["sha256"]:
         raise DeployError(f"{pkg} does not match build.json (rebuilt?) - re-run build")
+    if expect_sha256 is not None and digest != expect_sha256:
+        raise DeployError("the package changed since it was checked - run the install again")
     cfg = config.load_config()["ps3"]
     pkg_dir = cfg.get("packages_dir", "/dev_hdd0/packages")
     game_dir = cfg.get("game_dir", f"/dev_hdd0/game/{GAME_ID}")
@@ -702,20 +712,28 @@ def _console_turn(args):
 
 
 def cmd_deploy(args) -> int:
+    """Under the console lock: check a private copy of the package (rb3f/installcheck.py:
+    validation, unchanged package, end-of-song check) and install exactly that copy."""
     from .consolelock import ConsoleBusy
+    from .installcheck import Refused, checked_package
 
     try:
         if args.dry_run:
             deploy(args.slug, con=None, dry_run=True, library_json=Path(args.library_json) if args.library_json else None)
             return 0
         with _console_turn(args):
-            con = open_console(args)
-            try:
-                deploy(args.slug, con=con, dry_run=False, timeout=args.timeout, poll=args.poll,
-                       library_json=Path(args.library_json) if args.library_json else None,
-                       skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall)
-            finally:
-                con.close()
+            with checked_package(args.slug) as (copy, sha):
+                con = open_console(args)
+                try:
+                    deploy(args.slug, con=con, dry_run=False, timeout=args.timeout, poll=args.poll,
+                           library_json=Path(args.library_json) if args.library_json else None,
+                           skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall, pkg=copy,
+                           expect_sha256=sha)
+                finally:
+                    con.close()
+    except Refused as e:
+        print(f"[ps3] NOT INSTALLED: {'; '.join(e.problems)}", file=sys.stderr)
+        return 1
     except (DeployError, ConsoleBusy) as e:
         print(f"[ps3] ERROR: {e}", file=sys.stderr)
         return 1

@@ -12,8 +12,9 @@ the repair input). Nothing on the console is written, renamed or deleted.
 
 FTP discipline (webMAN MOD breaks otherwise): one connection, one transfer at a time,
 whole-file sequential downloads, no REST, no parallelism. On a failed transfer the
-connection is closed, we wait >= 30 s, reconnect and retry (3 tries). Between songs the
-flag file tmp/ps3_ftp_pause.flag is honoured: while it exists no FTP connection is open.
+connection is closed, we wait >= 30 s, reconnect and retry (3 tries). Transfers run under the
+shared console lock (rb3f/consolelock.py); between transfers the lock and the connection are
+given up while another console job raises a pause flag or waits for the lock.
 """
 from __future__ import annotations
 
@@ -28,13 +29,15 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-sys.path.insert(0, str(ROOT))
+ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent   # data
+CODE = Path(__file__).resolve().parent.parent          # the checkout this script belongs to
+sys.path.insert(0, str(CODE / "scripts"))
+sys.path.insert(0, str(CODE))
 
 import fix_mogg_end as fme  # noqa: E402
 import ps3_rb3dx as px  # noqa: E402
 from rb3f import config as rcfg  # noqa: E402
+from rb3f import consolelock  # noqa: E402
 from rb3f import dta  # noqa: E402
 
 USRDIR = px.GAME + "/USRDIR"
@@ -42,7 +45,6 @@ TMP = ROOT / "tmp" / "scan_moggs"
 WORK = ROOT / "tmp"
 SCAN = ROOT / "ps3" / "scan"
 RESULTS = SCAN / "endings.json"
-FLAG = ROOT / "tmp" / "ps3_ftp_pause.flag"
 INVENTORY = ROOT / "corpus" / "ps3_inventory.json"
 LIBRARY = ROOT / "corpus" / "library.json"
 ONYX = ROOT / "tools" / "onyx" / "onyx.exe"
@@ -77,12 +79,15 @@ def save_results(res: dict) -> None:
 
 # ----------------------------------------------------------------------------- the one FTP link
 class Link:
-    """Exactly one FTP connection, opened lazily, closed while the pause flag exists."""
+    """Exactly one FTP connection, opened lazily, under the shared console lock. Lock and
+    connection are given up between transfers while another console job raises a pause flag or
+    waits for the lock (rb3f.consolelock.ReaderSession)."""
 
     def __init__(self):
         self.f: ftplib.FTP | None = None
+        self.session = consolelock.ReaderSession(on_release=self._disconnect, poll=FLAG_POLL, say=log)
 
-    def close(self):
+    def _disconnect(self):
         if self.f is not None:
             try:
                 self.f.quit()
@@ -93,14 +98,12 @@ class Link:
                     pass
             self.f = None
 
+    def close(self):
+        """Close the connection and give the console lock back."""
+        self.session.release()
+
     def honour_flag(self):
-        if not FLAG.exists():
-            return
-        log(f"pause flag present ({FLAG}); closing FTP and waiting")
-        self.close()
-        while FLAG.exists():
-            time.sleep(FLAG_POLL)
-        log("pause flag gone; resuming")
+        self.session.ensure()
 
     def get(self) -> ftplib.FTP:
         self.honour_flag()

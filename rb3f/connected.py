@@ -75,7 +75,7 @@ def hosted_row(row: dict, waiting: dict) -> dict:
 
 
 def _rejected_path():
-    return config.ROOT / "tmp" / "songbook" / "rejected.json"
+    return consolelock.tmp_dir() / "songbook" / "rejected.json"
 
 
 def reject(cloud_id: str) -> None:
@@ -149,7 +149,7 @@ def register(app, client, library):
         # A console scan can take minutes. It runs in the background and gives way to every
         # other console job: never while the install lock is held or the pause flag is up.
         if state == "At XMB" and not scanning.is_set() and time.monotonic() >= scan_due:
-            if consolelock.ftp_paused() or consolelock.install_locked():
+            if consolelock.ftp_paused() or consolelock.install_locked() or consolelock.waiters():
                 scan_status, scan_due = BUSY, time.monotonic() + 120
             elif scan_guard.acquire(blocking=False):
                 scanning.set()

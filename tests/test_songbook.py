@@ -3,6 +3,7 @@ import io
 import json
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -223,6 +224,69 @@ def test_old_queue_with_the_retired_reference_column_still_loads(client):
     assert client.read_queue()[0]["qa_summary"] == "again"
 
 
+class FakeWorksheet:
+    """Records every call; values as the Sheets API would show them."""
+    def __init__(self, rows):
+        self.rows, self.calls = [list(r) for r in rows], []
+
+    def get_all_values(self):
+        self.calls.append("get_all_values")
+        return [list(r) for r in self.rows]
+
+    def cell(self, row, col):
+        self.calls.append(("cell", row, col))
+        return SimpleNamespace(value=self.rows[row - 1][col - 1])
+
+    def delete_columns(self, start, end=None):
+        self.calls.append(("delete_columns", start))
+        for r in self.rows:
+            del r[start - 1]
+
+    def __getattr__(self, name):            # anything else (update, batch_clear, ...) is a write
+        def write(*a, **kw):
+            self.calls.append((name, a, kw))
+        return write
+
+
+def google_queue(rows):
+    import gspread
+
+    backend = sheets.GspreadBackend.__new__(sheets.GspreadBackend)
+    backend.gspread, ws = gspread, FakeWorksheet(rows)
+    backend._ws = {"Request Queue": ws}
+    return backend, ws
+
+
+def test_google_sheet_loses_only_the_retired_column(monkeypatch):
+    pytest.importorskip("gspread")
+    old = sheets.QUEUE_HEADERS[:12] + ["Studio reference", "Cloud request"]
+    cloud = "12345678-1234-1234-1234-123456789abc"
+    backend, ws = google_queue([old, ["Signal", "Artist"] + [""] * 10 + ["link", cloud]])
+    c = sheets.SheetClient(backend, mode="google")
+    assert c.read_queue()[0]["cloud_id"] == cloud                   # either layout reads by header
+    assert c._drop_retired_columns() is True
+    writes = [call for call in ws.calls if call != "get_all_values" and call[0] != "cell"]
+    assert writes == [("delete_columns", 13)]                         # one API column delete, nothing rewritten
+    assert ws.rows[0] == sheets.QUEUE_HEADERS and c.read_queue()[0]["cloud_id"] == cloud
+    # a header that changed in the meantime is left alone
+    backend, ws = google_queue([old[:12] + ["Studio reference (moved)", "Cloud request"]])
+    assert backend.delete_column("Request Queue", 12, "Studio reference") is False
+    assert not any(call[0] == "delete_columns" for call in ws.calls if call != "get_all_values")
+
+
+def test_a_tab_whose_old_column_cannot_go_keeps_its_layout(client, monkeypatch):
+    old = sheets.QUEUE_HEADERS[:12] + ["Studio reference", "Cloud request"]
+    cloud = "12345678-1234-1234-1234-123456789abc"
+    client.backend.write_rows("Request Queue", 1, [old, ["Signal", "Artist"] + [""] * 10 + ["link", cloud]])
+    monkeypatch.setattr(client.backend, "delete_column", lambda *a: False)
+    client.ensure_layout()
+    assert client.backend.read_all("Request Queue")[0] == old          # header not rewritten over the data
+    client.add_request("Next", "Band")
+    nxt = client.read_queue()[1]
+    assert nxt["title"] == "Next" and nxt["mode"] == "Song" and nxt["cloud_id"] == ""
+    assert client.read_queue()[0]["cloud_id"] == cloud
+
+
 def test_embedded_lyrics_and_moved_rows(client):
     from mutagen.id3 import USLT
     from mutagen.wave import WAVE
@@ -349,12 +413,18 @@ def test_request_for_a_song_in_progress_waits_without_touching_it(client, monkey
     before = snapshot(sd)
     (config.INPUT / "Me - Draft Tune.wav").write_bytes(audio().read())
     monkeypatch.setattr(runner, "run", lambda *a, **kw: pytest.fail("the owner's song is not the queue's to run"))
-    client.add_request("Draft Tune", "Me")
+    # a request that also asks for settings changes none of them
+    client.add_request("Draft Tune", "Me", target_vocals="2", vocal_gender="female", genre="rock")
     for _ in range(2):
         assert sheets.process_pending(client)["linked"] == 1
     row, = client.read_queue()
     assert row["status"] == "Queued" and row["qa_summary"] == sheets.LINKED_WAITING
     assert snapshot(sd) == before and sorted(p.name for p in config.SONGS.iterdir()) == ["draft"]
+    # nor does the pipeline bridge when called directly (only `request_origin: queue` projects run)
+    result = runner.run_request({"title": "Draft Tune", "artist": "Me", "audio_path": "", "target_vocals": 2,
+                                 "vocal_gender": "female", "genre": "rock", "slug": "draft"})
+    assert result["status"] == "Error" and "left unchanged" in result["qa_summary"]
+    assert snapshot(sd) == before
 
 
 def test_request_for_a_console_song_links_to_it(client, monkeypatch):

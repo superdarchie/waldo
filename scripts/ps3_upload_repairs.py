@@ -145,48 +145,50 @@ def main():
         pending = pending[:a.limit]
 
     counts = {}
+    lock = bs.consolelock
     # Hold the "stay off the FTP link" flag for the whole batch: toggling it per file left gaps in
     # which a reader started a transfer, and the console then reset the next upload mid-file.
-    made_flag = bs.claim_ftp(quiet_seconds=10, give_up_after=300)
+    # The flag is this run's own (refreshed while held, removed at the end, also on Ctrl+C), and the
+    # run stops when the readers do not pause in time.
     try:
-        for i, (key, g, e) in enumerate(pending, 1):
-            why = check_local(e)
-            if why:
-                res = {"status": "skipped", "why": why}
-            else:
-                res = {"status": "failed", "why": "not attempted"}
-                if not bs.take_install_lock():       # one file per turn, so song installs can interleave
-                    res = {"status": "failed", "why": "console link busy for too long"}
-                else:
-                    try:
-                        for attempt in range(1, TRIES + 1):
-                            try:
-                                res = replace_one(e)
-                                break
-                            except (*ftplib.all_errors, RuntimeError) as ex:
-                                res = {"status": "failed", "why": f"{type(ex).__name__}: {ex}"[:200]}
-                                log(f"   attempt {attempt} failed: {res['why']}")
-                                time.sleep(RETRY_WAIT)   # never retry at once: the server serves one transfer
-                    finally:
-                        try:
-                            bs.INSTALL_LOCK.rmdir()
-                        except OSError:
-                            pass
-                    time.sleep(12)   # yield: a waiting song install polls every 5 s and must get a turn
-            res.update(when=time.strftime("%Y-%m-%d %H:%M:%S"), folder=e["folder"], group=g, remote=e["remote"],
-                       new_bytes=(e.get("repair") or {}).get("bytes"),
-                       new_sha256=(e.get("repair") or {}).get("sha256"), original_backup=e.get("kept"),
-                       original_sha256=e.get("sha256"), original_bytes=e.get("remote_size"))
-            ups = load_uploads()
-            ups[key] = res
-            save_uploads(ups)
-            counts[res["status"]] = counts.get(res["status"], 0) + 1
-            log(f"{i}/{len(pending)} [{g}] {e['folder']}: {res['status']}"
-                + (f" ({res.get('why')})" if res.get("why") else ""))
-    finally:
-        if made_flag:
-            bs.FTP_PAUSE_FLAG.unlink(missing_ok=True)
+        with lock.pause_readers(quiet_seconds=10, give_up_after=300):
+            upload_all(pending, counts)
+    except lock.ConsoleBusy as ex:           # only the pause itself: per-file waits are handled below
+        raise SystemExit(f"console readers did not pause ({ex}); nothing uploaded")
     log("UPLOAD SUMMARY", json.dumps(counts))
+
+
+def upload_all(pending, counts):
+    lock = bs.consolelock
+    for i, (key, g, e) in enumerate(pending, 1):
+        why = check_local(e)
+        if why:
+            res = {"status": "skipped", "why": why}
+        else:
+            res = {"status": "failed", "why": "not attempted"}
+            try:
+                with lock.install_lock():        # one file per turn, so song installs can interleave
+                    for attempt in range(1, TRIES + 1):
+                        try:
+                            res = replace_one(e)
+                            break
+                        except (*ftplib.all_errors, RuntimeError) as ex:
+                            res = {"status": "failed", "why": f"{type(ex).__name__}: {ex}"[:200]}
+                            log(f"   attempt {attempt} failed: {res['why']}")
+                            time.sleep(RETRY_WAIT)   # never retry at once: the server serves one transfer
+            except lock.ConsoleBusy:
+                res = {"status": "failed", "why": "console link busy for too long"}
+            time.sleep(12)   # yield: a waiting song install polls every 5 s and must get a turn
+        res.update(when=time.strftime("%Y-%m-%d %H:%M:%S"), folder=e["folder"], group=g, remote=e["remote"],
+                   new_bytes=(e.get("repair") or {}).get("bytes"),
+                   new_sha256=(e.get("repair") or {}).get("sha256"), original_backup=e.get("kept"),
+                   original_sha256=e.get("sha256"), original_bytes=e.get("remote_size"))
+        ups = load_uploads()
+        ups[key] = res
+        save_uploads(ups)
+        counts[res["status"]] = counts.get(res["status"], 0) + 1
+        log(f"{i}/{len(pending)} [{g}] {e['folder']}: {res['status']}"
+            + (f" ({res.get('why')})" if res.get("why") else ""))
 
 
 if __name__ == "__main__":

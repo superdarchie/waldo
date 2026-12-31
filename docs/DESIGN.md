@@ -16,9 +16,11 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
 - **One song, one folder, one song ID.** A queue request for a song that already exists in
   `songs/` or on the console is linked to it (`rb3f.catalog.link_request`); finished and
   hand-arranged songs are never rebuilt by a request.
-- **Console safety.** Every FTP use of the PS3 takes the shared lock in `rb3f/consolelock.py`
-  (the same `tmp/ps3_install.lock` + `tmp/ps3_ftp_pause.flag` as `scripts/batch_songs.py`).
-  Every install first passes `rb3f/installcheck.py` (validation, package, end-of-song check).
+- **Console safety.** Every tool here that uses the PS3's FTP goes through `rb3f/consolelock.py`
+  (`tmp/ps3_install.lock` with owner token + heartbeat, per-holder pause flags, waiting marks).
+  The song installers (`rb3f deploy`, `sheets approve`, `batch_songs.py --install`) check a copy
+  of the package with `rb3f/installcheck.py` (validation, package, end-of-song check) under the
+  lock and install exactly that copy.
   Songbook installs are approved on the factory PC (`rb3f sheets approve`), never by the
   hosted site.
 - **Charts must be fun, not literal.** Rhythm follows what is audible in the instrument's stem;

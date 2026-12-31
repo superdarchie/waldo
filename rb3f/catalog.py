@@ -156,9 +156,17 @@ def console_songs(title: str, artist: str = "") -> list[dict]:
     return [r for r in rows if isinstance(r, dict) and _matches(r, title, artist)]
 
 
+_DEVICE_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+def safe_slug(slug: str) -> str:
+    """Windows device names (con, nul, com1, ...) are not usable as folder names."""
+    return slug + "_song" if slug.lower() in _DEVICE_NAMES else slug
+
+
 def unique_slug(title: str, artist: str = "") -> str:
     """A songs/ folder name nobody uses yet. Two songs that slugify alike never share a folder."""
-    base = config.slugify(title, artist)
+    base = safe_slug(config.slugify(title, artist))
     if not config.song_dir(base).exists():
         return base
     for n in range(2, 10000):

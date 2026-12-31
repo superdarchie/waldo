@@ -159,24 +159,34 @@ class SheetClient:
     @_serialized
     def ensure_layout(self) -> None:
         self.backend.ensure_tab(self.lib_spec)
-        self._drop_retired_columns()
-        self.backend.ensure_tab(self.q_spec)
+        if self._drop_retired_columns():
+            self.backend.ensure_tab(self.q_spec)
+        else:
+            # never rewrite the header over a column that is still there: rows are read and
+            # written by header, so the tab keeps working in its older layout
+            print("[sheets] the queue tab still has a retired column; its layout was left as it is")
 
-    def _drop_retired_columns(self) -> None:
-        """Remove retired queue columns from an older tab, shifting later columns left."""
+    def _queue_header(self) -> list[str] | None:
         try:
             rows = self.backend.read_all(self.q_spec.name)
         except Exception:  # noqa: BLE001 - the tab does not exist yet; ensure_tab creates it
-            return
-        if not rows:
-            return
-        drop = {i for i, h in enumerate(rows[0]) if h.strip() in RETIRED_QUEUE_COLUMNS}
+            return None
+        return list(rows[0]) if rows else None
+
+    def _drop_retired_columns(self) -> bool:
+        """Delete retired queue columns (and only them: the backend removes the column itself,
+        so formulas, formats and notes elsewhere stay). False when one could not be removed."""
+        header = self._queue_header()
+        drop = [i for i, h in enumerate(header or []) if h.strip() in RETIRED_QUEUE_COLUMNS]
         if not drop:
-            return
-        width = max(len(r) for r in rows)
-        table = [[v for i, v in enumerate(list(r) + [""] * (width - len(r))) if i not in drop] + [""] * len(drop)
-                 for r in rows]
-        self.backend.write_rows(self.q_spec.name, 1, table)
+            return True
+        delete = getattr(self.backend, "delete_column", None)
+        if delete is None:
+            return False
+        for i in sorted(drop, reverse=True):      # right to left keeps the other indexes valid
+            delete(self.q_spec.name, i, header[i])
+        header = self._queue_header() or []
+        return not any(h.strip() in RETIRED_QUEUE_COLUMNS for h in header)
 
     def _table(self, spec: TabSpec):
         rows = self.backend.read_all(spec.name)
@@ -315,16 +325,19 @@ class SheetClient:
         for item in requests:
             if not item["title"].strip() or item.get("mode", "Song") not in intake.MODES:
                 raise ValueError("Each request needs a title and a valid mode")
-            row = {"Song Title": item["title"], "Artist": item.get("artist", ""),
-                   "Audio File (optional)": item.get("audio_file", ""), "Target Vocals": item.get("target_vocals", "Auto"),
-                   "Status": "Queued", "Updated": _now(), "Notes": item.get("notes", ""),
-                   "Vocal Gender (optional)": _parse_gender(item.get("vocal_gender")) or "",
-                   "Mode": item.get("mode", "Song"), "Genre": item.get("genre", ""),
-                   "Cloud request": item.get("cloud_id", "")}
-            rows.append([row.get(h, "") for h in self.q_spec.headers])
+            rows.append({"Song Title": item["title"], "Artist": item.get("artist", ""),
+                         "Audio File": item.get("audio_file", ""), "Target Vocals": item.get("target_vocals", "Auto"),
+                         "Status": "Queued", "Updated": _now(), "Notes": item.get("notes", ""),
+                         "Vocal Gender": _parse_gender(item.get("vocal_gender")) or "",
+                         "Mode": item.get("mode", "Song"), "Genre": item.get("genre", ""),
+                         "Cloud request": item.get("cloud_id", "")})
         with self.lock:
             tab = self.q_spec.name
-            n = len(self.backend.read_all(tab)) + 1
+            table = self.backend.read_all(tab)
+            n = len(table) + 1
+            # by the tab's own header, so a tab in an older layout lines up too
+            headers = table[0] if table else self.q_spec.headers
+            rows = [[next((v for k, v in row.items() if h.startswith(k)), "") for h in headers] for row in rows]
             if self.mode == "google":
                 self.backend.append_rows(tab, rows)
             else:
@@ -343,8 +356,9 @@ class SheetClient:
             if cloud_id:
                 updates["Cloud request"] = cloud_id
                 updates["Shortname"] = ""
+            headers, _ = self._table(self.q_spec)
             self.backend.update_cells(self.q_spec.name, [
-                (row_id, self._col(self.q_spec.headers, k) + 1, v) for k, v in updates.items()])
+                (row_id, self._col(headers, k) + 1, v) for k, v in updates.items()])
 
 
 # --------------------------------------------------------------------------- gspread backend
@@ -452,6 +466,15 @@ class GspreadBackend:
 
     def read_all(self, tab: str) -> list[list[str]]:
         return self._retry(self._worksheet(tab).get_all_values)
+
+    def delete_column(self, tab: str, index: int, expected: str) -> bool:
+        """Delete one column (0-based) with the Sheets API, only while its header still reads
+        `expected`; the rest of the sheet (formulas, formats, notes) is left alone."""
+        ws = self._worksheet(tab)
+        if str(self._retry(ws.cell, 1, index + 1).value or "").strip() != expected.strip():
+            return False
+        self._retry(ws.delete_columns, index + 1)
+        return True
 
     def append_rows(self, tab, rows):
         self._worksheet(tab).append_rows(rows, value_input_option="RAW")
@@ -897,9 +920,8 @@ def _cmd_add(args):
 def _cmd_approve(args):
     from rb3f import approvals
 
-    c = _client(args)
-    c.ensure_layout()
-    return approvals.approve(c, args.row, yes=args.yes, wait=args.wait)
+    c = _client(args)            # reads and writes by header: no layout change from here
+    return approvals.approve(c, args.row, yes=args.yes, decline=args.decline, wait=args.wait)
 
 
 def _cmd_poll(args):
@@ -985,6 +1007,7 @@ def register(subparsers) -> None:
                                         "on the PS3; only this local command can install a Songbook request")
     ap.add_argument("row", nargs="?", type=int, help="queue row of the request (see the list)")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    ap.add_argument("--decline", action="store_true", help="refuse the request for ROW instead of installing it")
     ap.add_argument("--wait", type=float, default=600,
                     help="seconds to wait for another job's console lock before giving up (default 600)")
     ap.add_argument("--local", action="store_true", help="force the local CSV files")

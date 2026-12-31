@@ -29,7 +29,7 @@ Alternatively, double-click **Start Songbook.cmd**. It installs missing Songbook
 
 **PS3 checks.** The factory checks webMAN on the console set in `config.yaml`. Quit games to the XMB. Waldo automatically reads the console's installed RB3 song metadata over FTP when paired at the XMB. Wait for **Library synced**. A fresh checkout can take several minutes. Keep FTP and webMAN on the home network.
 
-**Console lock.** The PS3's FTP server serves one transfer at a time. Every console job takes the same lock as the batch installer and the PS3 scripts (`tmp/ps3_install.lock` and the pause flag `tmp/ps3_ftp_pause.flag`, see `rb3f/consolelock.py`): `rb3f deploy`, `rb3f library`, Songbook installs and the Songbook library scan. The scan never waits: while another job holds the console it skips the round and tries again two minutes later.
+**Console lock.** The PS3's FTP server serves one transfer at a time. Every tool here that uses the console's FTP goes through `rb3f/consolelock.py`: `rb3f deploy`, `rb3f library`, Songbook installs and the Songbook library scan, `scripts/batch_songs.py` and the `scripts/ps3_*.py` tools. The lock (`tmp/ps3_install.lock`) names its owner and is refreshed every minute while held, so only a lock left by a dead process (no refresh for 20 minutes) is ever taken over. Installers also raise a pause flag that long-running readers (scans, mirrors) obey. The Songbook scan never waits: while another job holds or waits for the console it skips the round and tries again two minutes later.
 
 ### Installation
 
@@ -37,9 +37,9 @@ Songbook can only *ask* for an install. The owner approves each one on the facto
 
 1. Someone taps **Install on PS3** (or a request was ticked **Ask to install on PS3 when ready**). The factory records the request in `tmp/songbook/installs.json` and the console window prints `rb3f sheets approve <row>`. Nothing is sent to the PS3.
 2. On the factory PC, double-click **Approve Songbook installs.cmd** (or run `.\.venv\Scripts\python.exe -I -m rb3f sheets approve`), pick the queue row and type `yes`.
-3. Waldo checks the build (validation without hard errors, Magma, the unchanged package, and the end-of-song check on the package's audio), waits for the console lock (up to 10 minutes; otherwise "console busy" and the request stays), checks the XMB, uploads, and verifies the installed files and metadata. It refuses to replace an installed song.
+3. Waldo waits for the console lock (up to 10 minutes; otherwise "console busy" and the request stays), then copies the package and checks that copy (validation without hard errors, Magma, unchanged since the build, and the end-of-song check on its audio), checks the XMB, uploads exactly that copy, and verifies the installed files and metadata. It refuses to replace an installed song.
 
-Each approval installs one song once. Only songs this factory built can be installed; the hosted side cannot name a song, folder or file. No HTTP route of the local service installs anything, and there is no setting that lets the hosted site install on its own.
+Each approval installs one song once. Requests expire after two hours; `rb3f sheets approve --decline ROW` refuses one. **Cancel approval** on the hosted page only withdraws a pre-approval the factory has not received yet; a request already listed by `sheets approve` must be declined there (or left to expire). A build that failed the checks is answered with the same refusal, without asking you again, until the song is rebuilt. Only songs this factory built can be installed; the hosted side cannot name a song, folder or file. No HTTP route of the local service installs anything, and there is no setting that lets the hosted site install on its own.
 
 ### Manual startup or builds only
 

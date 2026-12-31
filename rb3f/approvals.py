@@ -4,9 +4,10 @@ The hosted Songbook (and anything holding the pairing token) can only *ask*: the
 `POST /api/link/install/<id>` records a pending request in tmp/songbook/installs.json and never
 touches the console. The owner approves one request at a time on the factory PC with
 `rb3f sheets approve [ROW]`, a separate local command that reads that file and the local
-queue, shows what will be installed and asks for "yes". Only that command opens the console,
-under the shared console lock, after the pre-install checks (rb3f.installcheck). No HTTP route
-of the local server can install anything, and an approval is used once.
+queue, shows what will be installed and asks for "yes". Only that command opens the console:
+under the shared console lock it checks a private copy of the package (rb3f.installcheck) and
+installs exactly that copy. No HTTP route of the local server can install anything, an approval
+is used once, and a request expires after two hours.
 """
 from __future__ import annotations
 
@@ -17,14 +18,16 @@ from pathlib import Path
 from rb3f import config, consolelock, installcheck, ps3
 
 INSTALLABLE = ("Built", "Install failed")
+EXPIRES = 2 * 3600          # seconds; the hosted page says a request is valid for two hours
 # Notes without paths or names; the hosted page shows exactly these (rb3f.connected).
 WAITING = "Waiting for the owner to approve the install on the factory computer."
 CONSOLE_BUSY = "The PS3 was busy with another job. Ask again later."
 REFUSED = "This package cannot be installed. The owner will check it."
+DECLINED = "The owner did not approve this install."
 INSTALLING = "Installing on the PS3."
 INSTALLED = "Verified installed files and song metadata on the PS3."
 FAILED = "The install did not finish. The owner will check the console."
-PUBLIC_NOTES = {WAITING, CONSOLE_BUSY, REFUSED, INSTALLING, INSTALLED, FAILED}
+PUBLIC_NOTES = {WAITING, CONSOLE_BUSY, REFUSED, DECLINED, INSTALLING, INSTALLED, FAILED}
 
 
 class Refused(Exception):
@@ -32,7 +35,7 @@ class Refused(Exception):
 
 
 def _path() -> Path:
-    return config.ROOT / "tmp" / "songbook" / "installs.json"
+    return consolelock.tmp_dir() / "songbook" / "installs.json"
 
 
 def _lock():
@@ -43,25 +46,45 @@ def _lock():
     return FileLock(str(path) + ".lock", timeout=15)
 
 
-def pending() -> dict:
-    """cloud_id -> {row_id, title, artist, slug, requested}."""
-    with _lock():
-        data = config.load_json(_path(), default={})
-    return data if isinstance(data, dict) else {}
+def _load() -> dict:
+    data = config.load_json(_path(), default={})
+    if not isinstance(data, dict):
+        data = {}
+    if "pending" not in data:                       # first format: the pending map itself
+        data = {"pending": data, "refused": {}}
+    data.setdefault("refused", {})
+    now = time.time()
+    data["pending"] = {k: v for k, v in data["pending"].items()
+                       if isinstance(v, dict) and now - float(v.get("at", 0)) < EXPIRES}
+    return data
 
 
 def _update(fn) -> bool:
     with _lock():
-        data = config.load_json(_path(), default={})
-        data = data if isinstance(data, dict) else {}
+        data = _load()
         changed = fn(data)
-        if changed:
-            config.save_json(_path(), data)
+        config.save_json(_path(), data)
         return bool(changed)
 
 
+def pending() -> dict:
+    """cloud_id -> {row_id, title, artist, slug, requested, at}; expired requests are left out."""
+    with _lock():
+        return _load()["pending"]
+
+
 def discard(cloud_id: str) -> None:
-    _update(lambda d: d.pop(cloud_id, None) is not None)
+    _update(lambda d: d["pending"].pop(cloud_id, None) is not None)
+
+
+def remember_refusal(slug: str) -> None:
+    """Answer requests for this exact build with the same refusal until the song is rebuilt."""
+    try:
+        sha = config.load_json(config.song_dir(slug) / "dist" / "build.json").get("sha256")
+    except (OSError, ValueError):
+        return
+    if sha:
+        _update(lambda d: d["refused"].__setitem__(slug, sha))
 
 
 def resolve(row: dict) -> str:
@@ -92,6 +115,10 @@ def resolve(row: dict) -> str:
     build = config.load_json(config.song_dir(slug) / "dist" / "build.json")
     if build.get("magma") != "require":
         raise Refused(f"songs/{slug} was not built with Magma checks")
+    with _lock():
+        refused = _load()["refused"].get(slug)
+    if refused and refused == build.get("sha256"):
+        raise Refused(f"songs/{slug}: this build already failed the pre-install checks; rebuild it")
     problems = installcheck.qa_problems(slug) + installcheck.package_problems(slug, verify_hash=False)
     if problems:
         raise Refused("; ".join(problems))
@@ -101,10 +128,11 @@ def resolve(row: dict) -> str:
 def request(row: dict, slug: str) -> bool:
     """Record a pending install request. True when it is new."""
     def add(data):
-        if row["cloud_id"] in data:
+        if row["cloud_id"] in data["pending"]:
             return False
-        data[row["cloud_id"]] = {"row_id": row["row_id"], "title": row["title"], "artist": row["artist"],
-                                 "slug": slug, "requested": time.strftime("%Y-%m-%d %H:%M")}
+        data["pending"][row["cloud_id"]] = {"row_id": row["row_id"], "title": row["title"], "artist": row["artist"],
+                                            "slug": slug, "requested": time.strftime("%Y-%m-%d %H:%M"),
+                                            "at": time.time()}
         return True
     return _update(add)
 
@@ -118,26 +146,27 @@ def install(client, row: dict, slug: str, *, wait: float = 600, quiet_seconds: f
             say=print) -> str:
     """Install one approved request. Returns installed | refused | busy | failed.
 
-    Checks first (validation, unchanged package, end-of-song check), then the console lock and
-    pause flag (rb3f.consolelock), then rb3f.ps3.deploy, which also requires the XMB and never
-    replaces an installed song. The approval is used up once the console is ours or the
-    package is refused; when the console stays busy it is kept for another try."""
+    Under the console lock and pause flag (rb3f.consolelock): copy the package, check the copy
+    (validation, unchanged package, end-of-song check), then rb3f.ps3.deploy installs exactly that
+    copy (it also requires the XMB and never replaces an installed song). The approval is used up
+    once the console is ours; when the console stays busy it is kept for another try."""
     rid = row["row_id"]
-    problems = installcheck.problems(slug)
-    if problems:
-        discard(row["cloud_id"])
-        client.set_status(rid, "Install failed", REFUSED, expected=row)
-        say(f"[songbook] not installed: {'; '.join(problems)}")
-        return "refused"
     try:
         with consolelock.console_link(wait=wait, quiet_seconds=quiet_seconds):
             discard(row["cloud_id"])
-            client.set_status(rid, "Deploying", INSTALLING, expected=row)
-            con = (con_factory or console)()
             try:
-                result = ps3.deploy(slug, con=con)
-            finally:
-                con.close()
+                with installcheck.checked_package(slug) as (copy, sha):
+                    client.set_status(rid, "Deploying", INSTALLING, expected=row)
+                    con = (con_factory or console)()
+                    try:
+                        result = ps3.deploy(slug, con=con, pkg=copy, expect_sha256=sha)
+                    finally:
+                        con.close()
+            except installcheck.Refused as e:
+                remember_refusal(slug)
+                client.set_status(rid, "Install failed", REFUSED, expected=row)
+                say(f"[songbook] not installed: {e}")
+                return "refused"
         if not result.get("installed"):
             raise ps3.DeployError("installation could not be confirmed")
     except consolelock.ConsoleBusy:
@@ -152,9 +181,15 @@ def install(client, row: dict, slug: str, *, wait: float = 600, quiet_seconds: f
     return "installed"
 
 
-def approve(client, row_id: int | None = None, *, yes: bool = False, wait: float = 600, quiet_seconds: float = 20,
-            ask=input, say=print, con_factory=None) -> int:
-    """`rb3f sheets approve`: list pending requests, or approve and run one (by queue row)."""
+def _left(item: dict) -> str:
+    minutes = max(0, int((float(item.get("at", 0)) + EXPIRES - time.time()) // 60))
+    return f"expires in {minutes // 60} h {minutes % 60:02d} min"
+
+
+def approve(client, row_id: int | None = None, *, yes: bool = False, decline: bool = False, wait: float = 600,
+            quiet_seconds: float = 20, ask=input, say=print, con_factory=None) -> int:
+    """`rb3f sheets approve`: list pending requests, approve and run one (by queue row), or
+    decline one."""
     waiting = pending()
     queue = {r["row_id"]: r for r in client.read_queue()}
     if row_id is None:
@@ -163,9 +198,9 @@ def approve(client, row_id: int | None = None, *, yes: bool = False, wait: float
             return 0
         say("Install requests waiting for your approval (queue row: song):")
         for item in sorted(waiting.values(), key=lambda e: e["row_id"]):
-            say(f"  {item['row_id']:>4}: {item['title']} - {item['artist']}  (asked {item['requested']})")
-        if yes or not sys.stdin or not sys.stdin.isatty():
-            say("Run `rb3f sheets approve ROW` to install one.")
+            say(f"  {item['row_id']:>4}: {item['title']} - {item['artist']}  (asked {item['requested']}, {_left(item)})")
+        if yes or decline or not sys.stdin or not sys.stdin.isatty():
+            say("Run `rb3f sheets approve ROW` to install one (`--decline ROW` to refuse it).")
             return 0
         try:
             answer = ask("Row to install (Enter to quit): ").strip()
@@ -177,12 +212,17 @@ def approve(client, row_id: int | None = None, *, yes: bool = False, wait: float
     cloud_id, item = next(((k, v) for k, v in waiting.items() if v["row_id"] == row_id), (None, None))
     row = queue.get(row_id)
     if item is None:
-        say(f"Row {row_id} has no install request waiting.")
+        say(f"Row {row_id} has no install request waiting (requests expire after two hours).")
         return 1
     if row is None or row["cloud_id"] != cloud_id:
         discard(cloud_id)
         say(f"Row {row_id} changed since the request; it was dropped. Ask again from Songbook.")
         return 1
+    if decline:
+        discard(cloud_id)
+        client.set_status(row_id, row["status"], DECLINED, expected=row)
+        say(f"Declined: {row['title']} - {row['artist']}.")
+        return 0
     try:
         slug = resolve(row)
         if slug != item["slug"]:
@@ -199,7 +239,7 @@ def approve(client, row_id: int | None = None, *, yes: bool = False, wait: float
         except EOFError:
             reply = ""
         if reply.strip().lower() != "yes":
-            say("Not installed. The request is still waiting.")
+            say("Not installed. The request is still waiting (`--decline` refuses it).")
             return 1
     outcome = install(client, row, slug, wait=wait, quiet_seconds=quiet_seconds, say=say, con_factory=con_factory)
     return 0 if outcome == "installed" else 1

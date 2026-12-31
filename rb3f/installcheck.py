@@ -9,6 +9,7 @@ verdict "OK" passes.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import shutil
 import tempfile
@@ -58,7 +59,8 @@ def package_problems(slug: str, verify_hash: bool = True) -> list[str]:
 
 
 def _fix_mogg_end():
-    path = config.ROOT / "scripts" / "fix_mogg_end.py"
+    # this checkout's script, not the data root's (they differ in a worktree)
+    path = Path(__file__).resolve().parent.parent / "scripts" / "fix_mogg_end.py"
     spec = importlib.util.spec_from_file_location("rb3f_fix_mogg_end", path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -113,10 +115,50 @@ def end_of_song(slug: str, pkg: Path | None = None) -> tuple[bool, str]:
     return verdict == "OK", verdict
 
 
+class Refused(Exception):
+    """The package must not be installed; `problems` says why."""
+
+    def __init__(self, problems: list[str]):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+@contextlib.contextmanager
+def checked_package(slug: str, pkg: Path | None = None):
+    """Yield (copy, sha256): a private copy of the package, checked, to install exactly as it is.
+
+    The copy is taken first and every check runs on it, so a rebuild during a lock wait or the
+    upload can never put an unchecked file on the console. Raises Refused. Run it while holding
+    the console lock, right before the install."""
+    out = qa_problems(slug) + package_problems(slug, verify_hash=False)
+    if out:
+        raise Refused(out)
+    sd = config.song_dir(slug)
+    info = config.load_json(sd / "dist" / "build.json")
+    src = Path(pkg) if pkg is not None else sd / "dist" / info["pkg_file"]
+    work = config.ROOT / "tmp"
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="checked_", dir=str(work)))
+    try:
+        copy = tmp / src.name
+        shutil.copyfile(src, copy)
+        from rb3f.build import sha256_file
+
+        sha = sha256_file(copy)
+        if sha != info.get("sha256"):
+            raise Refused(["package changed since the build; rebuild it"])
+        ok, verdict = end_of_song(slug, copy)
+        if not ok:
+            raise Refused([f"end-of-song check failed ({verdict})"])
+        yield copy, sha
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def problems(slug: str, pkg: Path | None = None) -> list[str]:
     """Everything that blocks an install; empty means the song may go to the console."""
-    out = qa_problems(slug) + package_problems(slug)
-    if out:
-        return out
-    ok, verdict = end_of_song(slug, pkg)
-    return [] if ok else [f"end-of-song check failed ({verdict})"]
+    try:
+        with checked_package(slug, pkg):
+            return []
+    except Refused as e:
+        return e.problems

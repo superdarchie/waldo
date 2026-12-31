@@ -15,9 +15,14 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
   server handles one transfer at a time and breaks on aborted transfers: whole-file reads/writes
   only, one job at a time. Back up before overwriting anything in the game folder
   (`scripts/ps3_rb3dx.py` shows the pattern; vanilla 1.05 backup is in `ps3/backup_pre_rb3dx`).
-  Every FTP use takes the shared lock in `rb3f/consolelock.py` (`tmp/ps3_install.lock` + pause
-  flag, same as `scripts/batch_songs.py`). Never deploy a song whose `qa/report.json` has hard
-  errors or that fails the end-of-song check (`rb3f/installcheck.py`, run by every installer).
+  Every tool in this repo that opens FTP to the console (`rb3f deploy`/`library`, Songbook, and
+  `scripts/batch_songs.py`, `ps3_*.py`) goes through `rb3f/consolelock.py` (`tmp/ps3_install.lock`
+  with owner token and heartbeat, pause flags); new console code must too. Never install a song
+  whose `qa/report.json` has hard errors or that fails the end-of-song check: the song installers
+  (`rb3f deploy`, `rb3f sheets approve`, `batch_songs.py --install`) check a copy of the package
+  with `rb3f/installcheck.py` under the lock and install exactly that copy. The low-level tools
+  (`ps3_install_folder.py`, `ps3_replace_file.py`, `ps3_upload_repairs.py`, `ps3_rb3dx.py`) take
+  the lock but do not run those checks: run them by hand only on files you have checked.
 - **Songbook** (hosted request page): the hosted side can only ask for an install; the owner
   approves each one on this PC with `rb3f sheets approve`. Never send it paths, IDs, folder
   names, the console address, error text or lyrics (`rb3f/connected.py` decides what it sees).

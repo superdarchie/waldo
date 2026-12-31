@@ -79,7 +79,8 @@ def sha256_file(path: Path) -> str:
 
 def load_pkg_module():
     """scripts/ps3_pkg.py is a standalone script; load it as a module."""
-    path = config.ROOT / "scripts" / "ps3_pkg.py"
+    # this checkout's script, not the data root's (they differ in a worktree)
+    path = Path(__file__).resolve().parent.parent / "scripts" / "ps3_pkg.py"
     spec = importlib.util.spec_from_file_location("rb3f_ps3_pkg", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None

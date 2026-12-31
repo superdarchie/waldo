@@ -47,7 +47,9 @@ def new_song(media: str, title: str, artist: str, album: str | None = None, year
     src = Path(media)
     if not src.is_file():
         raise SystemExit(f"input file not found: {src} (input must be a local file)")
-    slug = slug or config.slugify(title, artist)
+    from rb3f.catalog import safe_slug
+
+    slug = safe_slug(slug or config.slugify(title, artist))     # never a Windows device name
     p = Paths(slug)
     if (p.root / "song.json").exists() and not force:
         raise SystemExit(f"songs/{slug} already exists (use --force to re-ingest)")

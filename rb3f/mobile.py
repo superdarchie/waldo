@@ -103,7 +103,13 @@ def create_app(client, token: str, worker: bool, connect=False):
     @app.before_request
     def check_key():
         if request.method == "OPTIONS":
-            return "", 204
+            # Cross-origin use is allowed for the paired hosted tab on /api/link* only; every other
+            # route answers no preflight and sends no CORS headers (browsers then refuse it).
+            from rb3f.connected import ORIGIN
+
+            if connect and request.path.startswith("/api/link") and request.headers.get("Origin") == ORIGIN:
+                return "", 204
+            abort(403, "Cross-origin requests are not accepted here.")
         if request.path.startswith("/api/") and not hmac.compare_digest(
                 request.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
             abort(401, "Open the private link or scan the current QR code on the factory computer.")
@@ -118,10 +124,24 @@ def create_app(client, token: str, worker: bool, connect=False):
 
     @app.errorhandler(400)
     @app.errorhandler(401)
+    @app.errorhandler(403)
     @app.errorhandler(409)
     @app.errorhandler(413)
     def problem(error):
         return jsonify(error="Upload limit is 300 MB." if error.code == 413 else error.description), error.code
+
+    # Fixed texts: an unexpected error never sends a path or exception text to a browser.
+    @app.errorhandler(404)
+    def missing(error):
+        return jsonify(error="Not found."), 404
+
+    @app.errorhandler(405)
+    def method(error):
+        return jsonify(error="Method not allowed."), 405
+
+    @app.errorhandler(500)
+    def failed(error):
+        return jsonify(error="The factory could not finish this request. Check the factory window."), 500
 
     @app.get("/")
     def index():

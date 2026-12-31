@@ -4,9 +4,10 @@ decode a stereo mixdown, and write a facts-only summary (no lyric text).
   python -I scripts/ps3_fetch_friend.py FOLDER [FOLDER ...]            # -> corpus/friend/<FOLDER>/
   python -I scripts/ps3_fetch_friend.py --no-fetch FOLDER ...          # redo decrypt/summary only
 
-Console discipline: takes the install lock (batch_songs.take_install_lock) for the transfers,
-one FTP connection, whole-file sequential RETR, size-checked. If the pause flag appears, the
-connection is closed and the lock released until the flag is gone. Nothing is written to the PS3.
+Console discipline: holds the shared console lock (rb3f/consolelock.py) for the transfers, one
+FTP connection, whole-file sequential RETR, size-checked. When another console job raises a pause
+flag or waits for the lock, the connection is closed and the lock given back until it is done.
+Nothing is written to the PS3.
 """
 from __future__ import annotations
 
@@ -20,20 +21,20 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-sys.path.insert(0, str(ROOT))
+ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent   # data
+CODE = Path(__file__).resolve().parent.parent          # the checkout this script belongs to
+sys.path.insert(0, str(CODE / "scripts"))
+sys.path.insert(0, str(CODE))
 
-import batch_songs as bs  # noqa: E402
 import fix_mogg_end as fme  # noqa: E402
 import ps3_rb3dx as px  # noqa: E402
 from rb3f import config as rcfg  # noqa: E402
+from rb3f import consolelock  # noqa: E402
 from rb3f import dta  # noqa: E402
 
 USRDIR = px.GAME + "/USRDIR"
 OUT = ROOT / "corpus" / "friend"
 ONYX = ROOT / "tools" / "onyx" / "onyx.exe"
-FLAG = bs.FTP_PAUSE_FLAG
 
 
 def log(*a):
@@ -41,11 +42,12 @@ def log(*a):
 
 
 class Console:
-    """Install lock + one FTP connection, both given up while the pause flag exists."""
+    """Install lock (with heartbeat, released only by its owner) + one FTP connection, both given
+    up while another console job raises a pause flag or waits for the lock."""
 
     def __init__(self):
         self.f = None
-        self.locked = False
+        self.session = consolelock.ReaderSession(on_release=self._close, poll=15, say=log)
 
     def _close(self):
         if self.f is not None:
@@ -59,32 +61,16 @@ class Console:
             self.f = None
 
     def release(self):
-        self._close()
-        if self.locked:
-            try:
-                bs.INSTALL_LOCK.rmdir()
-            except OSError:
-                pass
-            self.locked = False
+        self.session.release()
 
     def get(self):
-        while True:
-            if FLAG.exists():
-                if self.f or self.locked:
-                    log("pause flag present: closing FTP, releasing install lock")
-                self.release()
-                while FLAG.exists():
-                    time.sleep(15)
-                log("pause flag gone")
-            if not self.locked:
-                if not bs.take_install_lock():
-                    raise SystemExit("install lock busy for too long; nothing fetched")
-                self.locked = True
-                if FLAG.exists():
-                    continue
-            if self.f is None:
-                self.f = px.connect()
-            return self.f
+        try:
+            self.session.ensure()
+        except consolelock.ConsoleBusy:
+            raise SystemExit("install lock busy for too long; nothing fetched")
+        if self.f is None:
+            self.f = px.connect()
+        return self.f
 
     def call(self, what, fn, tries=3):
         last = None
@@ -116,8 +102,6 @@ def fetch_folder(con: Console, folder: str) -> list[dict]:
     got = []
     for remote, size in files:
         local = OUT / folder / remote[len(base) + 1:]
-        if FLAG.exists():
-            con.release()
         con.call(f"RETR {remote}", lambda f, r=remote, l=local, s=size: px.download(f, r, l, s))
         n = local.stat().st_size
         if n != size:

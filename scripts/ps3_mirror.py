@@ -17,6 +17,12 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
+CODE = Path(__file__).resolve().parent.parent          # this script's own checkout (its rb3f package)
+if str(CODE) not in sys.path:
+    sys.path.insert(0, str(CODE))
+from rb3f import config as rcfg  # noqa: E402
+from rb3f import consolelock  # noqa: E402  (holds the shared console lock while it reads)
+
 
 def connect(host: str, port: int, timeout: float = 30.0) -> ftplib.FTP:
     ftp = ftplib.FTP()
@@ -48,10 +54,30 @@ class Mirror:
         self.includes = includes
         self.max_depth = max_depth
         self.dry_run = dry_run
-        self.ftp = connect(host, port)
+        self.ftp = None
+        # The install lock while reading; given up between files whenever another console job
+        # raises a pause flag or waits for the lock (rb3f/consolelock.py).
+        self.session = consolelock.ReaderSession(on_release=self.close)
         self.inventory = []
         self.n_dl = self.n_skip = self.n_excl = self.bytes_dl = 0
         self.errors = []
+
+    def close(self):
+        if self.ftp is not None:
+            try:
+                self.ftp.quit()
+            except Exception:
+                try:
+                    self.ftp.close()
+                except Exception:
+                    pass
+            self.ftp = None
+
+    def conn(self) -> ftplib.FTP:
+        self.session.ensure()
+        if self.ftp is None:
+            self.ftp = connect(self.host, self.port)
+        return self.ftp
 
     def _retry(self, fn, what):
         last = None
@@ -65,18 +91,16 @@ class Mirror:
                     self.ftp.close()
                 except Exception:
                     pass
-                try:
-                    self.ftp = connect(self.host, self.port)
-                except Exception as e2:  # keep looping
-                    last = e2
+                self.ftp = None          # reconnected by the next conn()
         self.errors.append(f"{what}: {last!r}")
         return None
 
     def listdir(self, remote: str):
         def run():
             lines = []
-            self.ftp.cwd(remote)
-            self.ftp.retrlines("LIST", lines.append)
+            ftp = self.conn()
+            ftp.cwd(remote)
+            ftp.retrlines("LIST", lines.append)
             return lines
 
         lines = self._retry(run, f"LIST {remote}") or []
@@ -99,8 +123,9 @@ class Mirror:
         tmp = local.with_name(local.name + ".part")
 
         def run():
+            ftp = self.conn()
             with open(tmp, "wb") as f:
-                self.ftp.retrbinary(f"RETR {remote}", f.write, blocksize=1 << 16)
+                ftp.retrbinary(f"RETR {remote}", f.write, blocksize=1 << 16)
             return True
 
         ok = self._retry(run, f"RETR {remote}")
@@ -143,7 +168,7 @@ class Mirror:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="10.0.0.246")
+    ap.add_argument("--host", default=rcfg.load_config()["ps3"]["ip"], help="console address (default: config.yaml)")
     ap.add_argument("--port", type=int, default=21)
     ap.add_argument("--remote", required=True)
     ap.add_argument("--local", required=True)
@@ -156,11 +181,12 @@ def main():
 
     m = Mirror(a.host, a.port, a.exclude, a.include, a.max_depth, a.dry_run)
     t0 = time.time()
-    m.walk(a.remote, Path(a.local))
     try:
-        m.ftp.quit()
-    except Exception:
-        pass
+        m.walk(a.remote, Path(a.local))
+    except consolelock.ConsoleBusy as e:
+        m.errors.append(f"console link busy: {e}")
+    finally:
+        m.session.release()             # closes FTP and gives the lock back
     if a.inventory:
         Path(a.inventory).parent.mkdir(parents=True, exist_ok=True)
         Path(a.inventory).write_text(json.dumps(m.inventory, indent=1), encoding="utf-8")

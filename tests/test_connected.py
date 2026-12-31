@@ -289,14 +289,95 @@ def test_refused_installs(built, monkeypatch, scenario):
         assert console.http_log == []                               # refused before the console
 
 
+def test_a_refused_build_is_not_offered_again_until_it_is_rebuilt(built, monkeypatch):
+    tab, client = built.tab, built.client
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (False, "DEFECT: audio stops early"))
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    assert approve(built) == 1 and client.read_queue()[0]["status"] == "Install failed"
+    asked = []
+    for _ in range(3):                                              # the requester keeps asking
+        assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 409
+        asked.append(approve(built, yes=False, ask=lambda q: pytest.fail("never prompted")))
+    assert asked == [1, 1, 1] and approvals.pending() == {}
+    info = config.load_json(config.song_dir(SLUG) / "dist/build.json")  # the owner rebuilds the song
+    pkg = config.song_dir(SLUG) / "dist/letitgrow.pkg"
+    pkg.write_bytes(pkg.read_bytes() + b" ")
+    config.save_json(config.song_dir(SLUG) / "dist/build.json", dict(info, sha256=build.sha256_file(pkg)))
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+
+
+def test_requests_expire_after_two_hours_and_can_be_declined(built, monkeypatch):
+    tab, client = built.tab, built.client
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    lines = []
+    assert approvals.approve(client, None, say=lines.append) == 0
+    assert any("expires in 1 h 59 min" in line or "expires in 2 h 00 min" in line for line in lines)
+    path = approvals._path()
+    data = config.load_json(path)
+    data["pending"][JOB]["at"] -= approvals.EXPIRES + 1             # two hours later
+    config.save_json(path, data)
+    assert approvals.pending() == {} and approve(built) == 1          # expired: nothing to approve
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    assert approve(built, decline=True) == 0
+    assert approvals.pending() == {} and client.read_queue()[0]["qa_summary"] == approvals.DECLINED
+    assert built.console.http_log == []
+
+
+def route_paths(app):
+    samples = {"row_id": "2", "cloud_id": JOB, "slug": "x", "filename": "app.js"}
+    for rule in app.url_map.iter_rules():
+        path = rule.rule
+        for arg in rule.arguments:
+            path = path.replace(f"<int:{arg}>", samples[arg]).replace(f"<path:{arg}>", samples[arg])
+            path = path.replace(f"<{arg}>", samples[arg])
+        yield rule, path, sorted(rule.methods - {"HEAD", "OPTIONS"})
+
+
+LINK_KEYS = {"rows", "console", "allow_install", "busy", "inventory", "songs", "pending", "added", "rejected", "error"}
+
+
+def test_cross_origin_access_only_for_the_paired_tab_on_link_routes(home):
+    tab, client, _ = home
+    app = tab.application
+    other = "https://other.test"
+    seen = set()
+    for rule, path, methods in route_paths(app):
+        link = path.startswith("/api/link")
+        seen.add(link)
+        for origin in (other, connected.ORIGIN):
+            pre = tab.options(path, headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                                             "Access-Control-Request-Headers": "authorization"})
+            cors = {k for k in pre.headers.keys() if k.lower().startswith("access-control-allow")}
+            if link and origin == connected.ORIGIN:
+                assert pre.status_code == 204 and pre.headers["Access-Control-Allow-Origin"] == origin, path
+            else:
+                assert pre.status_code == 403 and not cors, (path, origin)
+            for method in methods:
+                r = tab.open(path, method=method, headers={"Origin": origin, "Authorization": "Bearer test"},
+                             data={} if method == "POST" else None)
+                cors = {k for k in r.headers.keys() if k.lower().startswith("access-control-allow")}
+                if not (link and origin == connected.ORIGIN):
+                    assert not cors, (path, method, origin)
+                if link:
+                    body = r.get_json()
+                    assert isinstance(body, dict) and set(body) <= LINK_KEYS, (path, method, body)
+                    assert str(config.ROOT) not in json.dumps(body)
+    assert seen == {True, False}
+    # error answers on the link routes are JSON with fixed texts too
+    for path, method in (("/api/link/nothing", "GET"), ("/api/link/install/" + JOB, "GET"),
+                         ("/api/link/install/not-an-id", "POST"), ("/api/link/import", "POST")):
+        r = tab.open(path, method=method, headers=AUTH)
+        assert r.status_code >= 400 and set(r.get_json()) == {"error"}, path
+
+
 def test_install_waits_for_the_console_lock_then_reports_busy(built, monkeypatch):
     tab, client, console = built.tab, built.client, built.console
     assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
-    consolelock.install_lock_path().mkdir(parents=True)             # the batch installer holds the link
+    other = consolelock.take(wait=0)                                # the batch installer holds the link
     assert approve(built) == 1
     assert console.http_log == [] and client.read_queue()[0]["status"] == "Built"
     assert list(approvals.pending()) == [JOB]                       # kept for another try
-    consolelock.release_install_lock()
+    other.release()
     seen = []
     deploy = ps3.deploy
 
@@ -392,9 +473,8 @@ def test_scan_skips_while_another_job_has_the_console(home, monkeypatch, holder)
     fill_console(console)
     clock = SimpleNamespace(monotonic=lambda: 1000)
     monkeypatch.setattr(connected, "time", clock)
-    if holder == "lock":
-        consolelock.install_lock_path().mkdir(parents=True)
-    else:
+    held = consolelock.take(wait=0) if holder == "lock" else None
+    if holder == "flag":
         consolelock.pause_flag_path().parent.mkdir(parents=True, exist_ok=True)
         consolelock.pause_flag_path().touch()
     calls = []
@@ -408,14 +488,16 @@ def test_scan_skips_while_another_job_has_the_console(home, monkeypatch, holder)
     # still busy two minutes later: skipped again
     clock.monotonic = lambda: 1130
     assert "busy" in tab.get("/api/link", headers=AUTH).json["inventory"] and not calls
-    consolelock.release_install_lock()
+    if held:
+        held.release()
     consolelock.pause_flag_path().unlink(missing_ok=True)
     clock.monotonic = lambda: 1300
     assert len(wait_for_songs(tab, 3)["songs"]) == 3 and calls      # the next round scans
 
 
-def test_scan_excludes_flag_only_readers_and_never_takes_over_a_lock(home):
+def test_scan_excludes_readers_and_takes_over_only_dead_locks(home, monkeypatch):
     tab, _, console = home
+    monkeypatch.setattr(consolelock, "HEARTBEAT", 0.05)
     # scripts/ps3_scan_endings.py honours only the pause flag: the scan raises it and waits
     # until that reader's download folder is quiet, like an installer does
     with consolelock.polite_read(quiet_seconds=0, give_up_after=1, poll=0.01):
@@ -428,21 +510,26 @@ def test_scan_excludes_flag_only_readers_and_never_takes_over_a_lock(home):
         with consolelock.polite_read(quiet_seconds=0, give_up_after=0.1, poll=0.01):
             pytest.fail("must not scan while another reader transfers")
     assert not consolelock.ftp_paused() and not consolelock.install_lock_path().exists()
-    # a lock old enough to look stale still belongs to someone: only installers take it over
+    (downloads / "SONG__song.mogg").unlink()
+    # a live holder's lock is never taken; one whose holder died (no heartbeat for 20 min) is
+    with consolelock.install_lock(wait=0, export=False):
+        with pytest.raises(consolelock.ConsoleBusy):
+            with consolelock.polite_read(quiet_seconds=0):
+                pass
     consolelock.install_lock_path().mkdir()
     old = time.time() - consolelock.STALE_AFTER - 60
     os.utime(consolelock.install_lock_path(), (old, old))
-    with pytest.raises(consolelock.ConsoleBusy):
-        with consolelock.polite_read(quiet_seconds=0):
-            pass
-    assert consolelock.install_lock_path().is_dir()
-    # a long scan keeps its lock fresh
-    consolelock.release_install_lock()
-    (downloads / "SONG__song.mogg").unlink()
     with consolelock.polite_read(quiet_seconds=0):
+        assert consolelock.owner()["pid"] == os.getpid()
+        # a long scan keeps its lock fresh (heartbeat)
         os.utime(consolelock.install_lock_path(), (old, old))
         consolelock.PoliteConsole(console).listdir("/dev_hdd0")
+        for _ in range(100):
+            if consolelock.install_locked():
+                break
+            time.sleep(0.02)
         assert consolelock.install_locked()
+    assert not consolelock.install_lock_path().exists()
 
 
 def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
@@ -472,6 +559,6 @@ def test_scan_defers_while_playing_and_resumes_at_xmb(home, monkeypatch):
         assert started.wait(2)
         assert "Reading PS3" in snapshot["inventory"] and holds == [True]
         # another process wanting the console sees the lock and waits for the scan
-        assert not consolelock.take_install_lock(give_up_after=0)
+        assert consolelock.take(wait=0) is None
     finally:
         finish.set()

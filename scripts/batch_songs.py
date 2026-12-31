@@ -27,12 +27,13 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent   # data
+CODE = Path(__file__).resolve().parent.parent          # the checkout this script belongs to
+sys.path.insert(0, str(CODE))
 
-# The console lock, the pause flag and the pre-install checks live in the package, so that this
-# script, the PS3 scripts that import it and `rb3f` itself (deploy, library, Songbook) share one
-# implementation and the same paths (tmp/ps3_install.lock, tmp/ps3_ftp_pause.flag).
+# The console lock, the pause flag and the pre-install checks live in the package (this
+# checkout's), so that this script, the PS3 scripts and `rb3f` itself share one implementation
+# and the same markers under ROOT/tmp (rb3f/consolelock.py).
 from rb3f import consolelock, installcheck  # noqa: E402
 
 STAGES = ["separate", "beats", "analyze", "vocals", "sections", "chart", "validate", "build"]
@@ -74,47 +75,42 @@ def rb3f(*args: str) -> int:
 
 
 def install(slug: str) -> str:
-    """End-of-song check on the built audio, then folder install. Never installs a failed build."""
+    """End-of-song check on the built audio, then folder install. Never installs a failed build.
+
+    Under the console lock and pause flag: check a private copy of the package (validation, the
+    package build.json describes, the end-of-song check on its .mogg; rb3f/installcheck.py, shared
+    with Songbook and `rb3f deploy`), keep that exact copy as dist/<slug>_vN.pkg and install it.
+    ps3_install_folder.py runs as a child and uses this process's lock (RB3F_CONSOLE_LOCK)."""
     import shutil
+
+    from rb3f.build import sha256_file
 
     pkg = ROOT / "songs" / slug / "dist" / f"{slug}.pkg"
     if not pkg.exists():
         return "built but no pkg found"
-    # validation without hard errors, the package build.json describes, and the end-of-song
-    # check on the .mogg inside that package (rb3f/installcheck.py, shared with Songbook)
-    problems = installcheck.problems(slug, pkg)
-    if problems:
-        return "built, NOT installed (" + "; ".join(problems) + ")"
-    n = 1
-    while (ROOT / "dist" / f"{slug}_v{n}.pkg").exists():
-        n += 1
-    out = ROOT / "dist" / f"{slug}_v{n}.pkg"
-    shutil.copy2(pkg, out)
-    if not take_install_lock():
-        return "built, NOT installed (another install held the console link for too long)"
-    made_flag = False
     try:
-        made_flag = claim_ftp()
-        for attempt in range(3):
-            r = subprocess.run([sys.executable, "-I", "-u", str(ROOT / "scripts" / "ps3_install_folder.py"), "--pkg",
-                                str(out), "--reinstall", "--allow-running"], capture_output=True, text=True)
-            if r.returncode == 0 and "is on the console" in r.stdout:
-                return f"ok, installed {out.name}"
-            time.sleep(60)          # the console's FTP server handles one transfer at a time
-        return "built, install FAILED: " + (r.stdout + r.stderr)[-200:].replace(chr(10), " | ")
-    finally:
-        if made_flag:
-            FTP_PAUSE_FLAG.unlink(missing_ok=True)
-        consolelock.release_install_lock()
-
-
-# Names kept for scripts/ps3_upload_repairs.py and scripts/ps3_fetch_friend.py, which import this
-# module. One install at a time: the console's FTP server serves a single transfer.
-FTP_PAUSE_FLAG = consolelock.pause_flag_path()
-SCAN_TMP = consolelock.scan_tmp_path()
-INSTALL_LOCK = consolelock.install_lock_path()
-take_install_lock = consolelock.take_install_lock
-claim_ftp = consolelock.claim_ftp
+        with consolelock.console_link():
+            with installcheck.checked_package(slug, pkg) as (copy, sha):
+                n = 1
+                while (ROOT / "dist" / f"{slug}_v{n}.pkg").exists():
+                    n += 1
+                out = ROOT / "dist" / f"{slug}_v{n}.pkg"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(copy, out)
+                if sha256_file(out) != sha:
+                    return "built, NOT installed (the copy in dist/ does not match the checked package)"
+                for attempt in range(3):
+                    r = subprocess.run([sys.executable, "-I", "-u", str(CODE / "scripts" / "ps3_install_folder.py"),
+                                        "--pkg", str(out), "--reinstall", "--allow-running"],
+                                       capture_output=True, text=True)
+                    if r.returncode == 0 and "is on the console" in r.stdout:
+                        return f"ok, installed {out.name}"
+                    time.sleep(60)          # the console's FTP server handles one transfer at a time
+                return "built, install FAILED: " + (r.stdout + r.stderr)[-200:].replace(chr(10), " | ")
+    except installcheck.Refused as e:
+        return "built, NOT installed (" + "; ".join(e.problems) + ")"
+    except consolelock.ConsoleBusy as e:
+        return f"built, NOT installed (console link busy: {e})"
 
 
 def main():
