@@ -23,6 +23,10 @@ ALTER TABLE requests ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0;
 --> statement-breakpoint
 ALTER TABLE requests ADD COLUMN upload_started INTEGER NOT NULL DEFAULT 0;
 --> statement-breakpoint
+ALTER TABLE requests ADD COLUMN dupkey TEXT;
+--> statement-breakpoint
+CREATE INDEX requests_dupkey ON requests(dupkey);
+--> statement-breakpoint
 CREATE INDEX requests_requester ON requests(requester, status);
 --> statement-breakpoint
 ALTER TABLE playtests ADD COLUMN filer TEXT;

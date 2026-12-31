@@ -547,3 +547,50 @@ def test_lyrics_txt_next_to_a_single_recording(client, tmp_path):
     (tmp_path / "given.txt").write_text("na na", encoding="utf-8")
     slug = new_song(str(shared / "two.wav"), "Two", "Duo", lyrics=str(tmp_path / "given.txt"))
     assert (config.song_dir(slug) / "lyrics.txt").read_text(encoding="utf-8") == "na na"
+
+
+def test_pace_uses_real_tempo_sustain_and_both_difficulties():
+    from rb3f.model import DrumGem, DrumPart
+
+    # At 120 then 60 bpm the four attacks land on 0, 0.5, 1.0 and 2.0 seconds.
+    # The chord rings through the second hit. Gaps after release are 0, .25 and 1.
+    guitar = FivePart(diffs={"X": [FiveGem(960, 0, "R"), FiveGem(480, 0, "R"),
+                                   FiveGem(0, 720, "GR"), FiveGem(1440, 0, "G")],
+                            "H": [FiveGem(0, 480, "R"), FiveGem(1440, 0, "G")]})
+    drums = DrumPart(diffs={"X": [DrumGem(0, "KR"), DrumGem(0, "Y"), DrumGem(480, "K")]})
+    vocal = VocalPart(notes=[VocalNote(0, 720, 62, "private")])
+    c = Chart(tempo_map=[[0, 120], [960, 60]], events=Events(0, 5280, 5760),
+              parts={"guitar": guitar, "drums": drums, "vocals": vocal})
+    result = catalog.chart_stats(c)["pace"]
+    assert result["guitar"]["X"] == dict(nps=0.4, idle_ms=417, run_nps=0.8, burst=2, at_s=0)
+    assert result["guitar"]["H"] == dict(nps=0.2, idle_ms=1500, run_nps=0.4, burst=1, at_s=0)
+    assert result["drums"]["X"]["burst"] == 2 and result["drums"]["X"]["idle_ms"] == 500
+    assert result["vocals"]["X"]["idle_ms"] is None and "H" not in result["vocals"]
+    assert "private" not in json.dumps(result)
+
+
+def test_pace_rolling_window_without_bin_or_boundary_errors(client):
+    from rb3f.midi_io import write_midi
+
+    # A later dense passage straddles both 5- and 10-second boundaries.
+    times = [0, 4.875, 5, 5.25, 5.5, 5.75, 9.875, 10, 10.125, 10.25, 10.5]
+    guitar = FivePart(diffs={"X": [FiveGem(round(t*960), 0, "G") for t in times]})
+    c = Chart(parts={"guitar": guitar}, events=Events(0, 12000, 12480))
+    pace = catalog.chart_stats(c)["pace"]["guitar"]["X"]
+    assert (pace["at_s"], pace["burst"], pace["run_nps"]) == (5.25, 5, 1.2)  # earliest of three tied runs
+    # A metadata-only scan can find an existing local chart by the folder + shortname pair.
+    mid = config.CORPUS / "mid/EXAMPLE__signal.mid"
+    mid.parent.mkdir(parents=True, exist_ok=True)
+    write_midi(c, mid)
+    assert catalog.enrich({"folder": "EXAMPLE", "shortname": "signal"})["pace"]["guitar"]["X"] == pace
+    assert "pace" not in catalog.enrich({"folder": "OTHER", "shortname": "signal"})
+
+
+def test_installed_song_precedes_an_unfinished_request(client):
+    config.save_song("first", {"title": "Tidé Song", "artist": "Sun & Rain", "request_origin": "queue"})
+    config.save_json(config.CORPUS / "library.json", [
+        {"title": "TIDE song!", "artist": "Sun and Rain", "shortname": "same", "folder": "PACK"}])
+    assert catalog.link_request("Tide Song", "Sun & Rain").installed
+    config.save_song("first", {"title": "Tidé Song", "artist": "Another", "request_origin": "queue"})
+    assert catalog.link_request("Tide Song").kind == "ambiguous"
+    assert catalog.link_request("Tide Song", "Another").kind == "resume"

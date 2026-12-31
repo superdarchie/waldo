@@ -171,8 +171,10 @@ const daily = {status:429,body:{error:"Members can add or retry 5 songs a day. T
 const full = {status:429,body:{error:"The request queue is full right now. Try again later."}};
 const retries = {status:429,body:{error:"Members can retry a request 3 times. Ask the owner to look at this one."}};
 const flood = {status:429,body:{error:"Members can save 20 moments per song and 60 a day. Try again tomorrow."}};
+// Every call asks for new titles, so the duplicate rule never refuses them.
+let serial = 0;
 const add = (call,role,n=1,title="Song") =>
-  call("queue",submission(Array.from({length:n},(_,i)=>({title:title+" "+i}))),role);
+  call("queue",submission(Array.from({length:n},()=>({title:title+" "+(serial++)}))),role);
 const withAudio = (rows) => {
   const form=submission(rows);
   form.set("audio",new Blob(["sample"]),"recording.wav");
@@ -354,7 +356,9 @@ test("default deny: a signed-in non-member reaches no route except join; only pa
   const song="a".repeat(24);
   assert.equal((await library(call,song)).status,200);
   const samples=["/api/playtests/"+song,"/api/queue/1/retry","/api/queue/1/cancel","/api/cancel-install/"+job.attempt,
-    "/api/upload/"+job.attempt,"/api/install/"+job.attempt,"/api/invites/"+pending+"/revoke","/api/members/"+member.id+"/remove"];
+    "/api/upload/"+job.attempt,"/api/install/"+job.attempt,"/api/invites/"+pending+"/revoke","/api/members/"+member.id+"/remove",
+    ...["cover","preview","album"].map(kind=>"/api/media/"+kind+"/"+song),"/api/album/"+song,"/api/album/"+song+"/choose",
+    "/api/album/"+song+"/reset","/api/media-ready/cover/"+song,"/api/media-ready/preview/"+song];
   const source=readFileSync("worker.mjs","utf8");
   const handler=source.slice(source.indexOf("export async function handle"),source.indexOf("export async function serve"));
   const [before]=handler.split("// The gate.");
@@ -517,16 +521,18 @@ test("playtests: per-member caps per song and per day, also in parallel; the own
   assert.ok(!pulled.includes('"m"') && !pulled.includes("filer"));
 });
 
-test("migration 0003 upgrades a database that already has requests and playtests",async()=>{
+test("migration 0004 (members) upgrades a database that already has requests and playtests",async()=>{
   const song="e".repeat(24);
   const env=local((db,file)=>{
-    if (!file.startsWith("0003")) return;
+    if (!file.startsWith("0004")) return;
     db.prepare("INSERT INTO requests(attempt,payload,updated,status,received) VALUES(?,?,?,?,1)")
       .run("11111111-1111-1111-1111-111111111111",'{"title":"Old","artist":"","mode":"Song"}',"2026-01-01 00:00 UTC","Error");
     db.prepare("INSERT INTO requests(attempt,payload,updated,status) VALUES(?,?,?,?)")
       .run("22222222-2222-2222-2222-222222222222",'{"title":"Old queued","artist":"","mode":"Song"}',"2026-01-01 00:00 UTC","Queued");
     db.prepare("INSERT INTO playtests(song,at_s,part,issue,revision) VALUES(?,?,?,?,?)").run(song,12,"vocals","late","");
+    db.prepare("INSERT INTO song_media(token,kind,requested,ready) VALUES(?,?,?,1)").run(song,"album",Date.now());
   });
+  assert.equal(count(env,"SELECT COUNT(*) AS n FROM song_media"),1);
   const call=caller(env);
   await admit(call,"m");
   const rows=await (await call("queue")).json();
@@ -671,4 +677,166 @@ test("the pinned owner account id is shown to the owner only",async()=>{
   for (const text of seen) assert.ok(!text.includes("acct-owner-77"));
   env.FACTORY_OWNER_ID="acct-owner-77";
   assert.deepEqual((await (await own("members")).json()).owner,{id:"acct-owner-77",fixed:true});
+});
+
+test("ignore installed copies, repeated requests and repeated batch lines without losing new songs", async()=>{
+  const installed={title:"Sea & Sun",artist:"André",state:"Installed"};
+  const sync=await call("report",JSON.stringify({rows:[],console:"At XMB",songs:[installed]}));
+  assert.equal(sync.status,200);
+  const old={title:"SEA and sun!",artist:"Andre"}, fresh={title:"Sea and Sun",artist:"Other Artist"};
+  assert.equal((await call("queue",submission([old]))).status,409);
+  assert.equal((await call("queue",submission([{title:old.title}]))).status,409);
+  const mixed=await call("queue",submission([old,fresh,fresh]));
+  const {added,skipped}=await mixed.json();
+  assert.equal(added,1);
+  assert.equal(skipped.length,2);
+  assert.equal((await call("queue",submission([fresh]),"guest")).status,409);
+  assert.equal((await call("queue",submission([{...old,mode:"Media"}]))).status,201);
+  const queue=await (await call("queue")).json();
+  assert.equal(queue.filter(r=>r.artist==="Other Artist").length,1);
+});
+
+test("authenticated on-demand media, fixed selectors, owner relay, expiry and cache",async()=>{
+  const cover="3".repeat(24),preview="4".repeat(24);
+  const data={rows:[],console:"At XMB",songs:[{cover,preview,play_id:"5".repeat(24)}]};
+  await call("report",JSON.stringify(data));
+  const request="media/preview/"+preview, pending="media-pending", ready="media-ready/preview/"+preview;
+  const audio=new Blob(["mock"],{type:"audio/mpeg"});
+  assert.equal((await call(request,"{}","")).status,401);
+  assert.equal((await call("media/preview/"+cover,"{}","guest")).status,404);
+  assert.equal((await call(ready,audio)).status,409);
+  assert.equal((await call(request,"{}","guest")).status,202);
+  assert.equal((await call(request)).status,202);
+  assert.equal((await call(pending,null,"guest")).status,403);
+  assert.deepEqual(await (await call(pending)).json(),[{kind:"preview",token:preview}]);
+  assert.equal((await call(ready,audio,"guest")).status,403);
+  assert.equal((await call(ready,"oops")).status,400);
+  assert.equal((await call(ready,new Blob([new Uint8Array(300001)],{type:"audio/mpeg"}))).status,413);
+  assert.equal((await call(ready,audio)).status,200);
+  assert.deepEqual(await (await call(pending)).json(),[]);
+  const reply=await call(request,null,"guest");
+  assert.equal(reply.headers.get("Content-Type"),"audio/mpeg");
+  assert.equal(await reply.text(),"mock");
+  assert.equal((await call("media/cover/"+cover,"{}","guest")).status,202);
+  assert.equal((await call("media-ready/cover/"+cover,new Blob(["image"],{type:"image/jpeg"}))).status,200);
+  env.DB.prepare("UPDATE song_media SET requested=0").run();
+  assert.equal((await call(request)).status,404);
+  await call(pending);
+  assert.equal(env.BUCKET.get(request),undefined);
+  assert.equal(await (await call("media/cover/"+cover)).text(),"image");
+});
+
+test("cover lookup needs an exact album and artist, accepts only image hosts, and supports restore",async t=>{
+  const play_id="7".repeat(24), path="album/"+play_id;
+  const sync=()=>call("report",JSON.stringify({rows:[],console:"At XMB",songs:[{play_id,album:"Sample",artist:"Test Band"}]}));
+  let name="Other", redirect="https://example.test/download/mbid-1/cover.jpg", calls=0;
+  t.mock.method(globalThis,"fetch",async url=>{
+    calls++;
+    if (String(url).startsWith("https://musicbrainz.org/")) return Response.json({"release-groups":[{
+      id:"01234567-0123-0123-0123-0123456789ab",title:"Sample","artist-credit":[{artist:{name}}]}]});
+    if (String(url).startsWith("https://coverartarchive.org/")) return Response.redirect(redirect,307);
+    assert.equal(String(url),"https://archive.org/download/mbid-1/cover.jpg");
+    return new Response("mock JPEG",{headers:{"Content-Type":"image/jpeg"}});
+  });
+  await sync();
+  assert.equal(calls,0);
+  assert.equal((await call(path,"{}","")).status,401);
+  assert.equal((await call(path,"{}")).status,404);
+  assert.equal(calls,1);
+  name="Test Band";
+  assert.equal((await call(path,"{}")).status,404);
+  assert.equal(calls,3);
+  redirect="https://archive.org/download/mbid-1/cover.jpg";
+  assert.equal((await call(path,"{}")).status,200);
+  await sync();
+  const album=async ()=>(await (await call("library")).json()).songs[0].albumArt;
+  assert.equal(await album(),play_id);
+  const image="media/album/"+play_id;
+  assert.equal(await (await call(image,null,"guest")).text(),"mock JPEG");
+  assert.equal((await call(path+"/choose","not a thumbnail")).status,400);
+  const jpeg=new Blob([new Uint8Array([255,216,255,224,255,217])],{type:"image/jpeg"});
+  assert.equal((await call(path+"/choose",jpeg,"guest")).status,200);
+  assert.equal((await (await call(image)).arrayBuffer()).byteLength,6);
+  assert.equal((await call(path+"/reset","{}")).status,200);
+  assert.equal(await album(),undefined);
+  assert.equal((await call(image)).status,404);
+});
+
+test("paired tab sends a requested preview to the signed-in household without forwarding the local key",async()=>{
+  const {runInNewContext}=await import("node:vm");
+  const {readFileSync}=await import("node:fs");
+  const token="9".repeat(24), paired="w".repeat(32), path="media/preview/"+token;
+  const snapshot={console:"At XMB",rows:[],songs:[{preview:token}]};
+  await call("report",JSON.stringify(snapshot));
+  assert.equal((await call(path,"{}","guest")).status,202);
+  const complete=Promise.withResolvers(), element={replaceChildren(){},append(){}};
+  const window={};
+  const fetch=async (url,opts={})=>{
+    try {
+      if (url.startsWith("http://127.0.0.1:5678/api/link")) {
+        assert.equal(opts.headers.Authorization,"Bearer "+paired);
+        assert.equal(opts.redirect,"error");
+        if (url.endsWith("/"+path)) return new Response("short sample",{headers:{"Content-Type":"audio/mpeg"}});
+        return Response.json(snapshot);
+      }
+      assert.ok(!JSON.stringify(opts).includes(paired));
+      assert.ok(url.startsWith("/api/"));
+      const result=await call(url.slice(5),opts.body);
+      if (url==="/api/media-ready/preview/"+token) complete.resolve(result.status);
+      return result;
+    } catch(e) {complete.reject(e);throw e;}
+  };
+  runInNewContext(readFileSync("link.js","utf8"),{window,fetch,location:{hash:""},sessionStorage:{getItem:()=>"5678."+paired},
+    document:{getElementById:()=>element,createElement:()=>({})},setTimeout(){},FormData,Blob});
+  window.songbook.status({owner:true,worker:true});
+  assert.equal(await complete.promise,200);
+  assert.equal(await (await call(path,null,"guest")).text(),"short sample");
+});
+
+test("duplicates sent at the same moment as other requests: one copy goes in and duplicates never use a limit",async()=>{
+  const env=local(), call=caller(env);
+  await admit(call,"m");
+  const one=title=>call("queue",submission([{title,artist:"Band"}]),"m");
+  const rs=await Promise.all([one("Same"),one("same!"),one("SAME"),one("Other A"),one("Other B"),one("Same")]);
+  const statuses=rs.map(r=>r.status);
+  assert.equal(statuses.filter(s=>s===201).length,3);
+  assert.equal(statuses.filter(s=>s===409).length,3);
+  const titles=(await (await call("queue",null,"m")).json()).map(r=>r.title.toLowerCase().replace(/!/,"")).sort();
+  assert.deepEqual(titles,["other a","other b","same"]);
+  assert.equal(count(env,"SELECT COUNT(*) AS n FROM filings WHERE requester='m'"),3);
+  // The member is now exactly at the open limit: a new title is refused by the limit, a repeat by the duplicate rule.
+  assert.deepEqual(await reply(await one("Third")),open);
+  assert.equal((await one("Same")).status,409);
+  // A batch with an internal repeat and a repeat of a queued song adds only its new rows.
+  env.DB.prepare("UPDATE requests SET status='Built'").run();
+  const batch=await call("queue",submission([{title:"New",artist:"Band"},{title:"New",artist:"Band"},{title:"Gone",artist:"Band"}]),"m");
+  assert.deepEqual([batch.status,(await batch.json()).added],[201,2]);
+  assert.equal(count(env,"SELECT COUNT(*) AS n FROM filings WHERE requester='m'"),5);
+});
+
+test("media routes: members view covers and previews by exact selector only; the factory relay is owner-only",async()=>{
+  const env=local(), call=caller(env);
+  await admit(call,"m");
+  const cover="6".repeat(24), preview="7".repeat(24), play="8".repeat(24), stray="9".repeat(24);
+  assert.equal((await call("report",JSON.stringify({rows:[],console:"At XMB",songs:[{cover,preview,play_id:play}]}))).status,200);
+  assert.equal((await call("queue",withAudio([{title:"Private upload"}]),"m")).status,201);
+  const [job]=await (await call("factory")).json();
+  // Objects that exist in storage but are not ready media for that selector are never served.
+  env.BUCKET.put("media/cover/"+stray,"stray",{httpMetadata:{contentType:"image/jpeg"}});
+  for (const path of ["media/cover/"+stray,"media/album/"+play,"media/preview/"+cover,"media/cover/"+job.attempt.replace(/-/g,"").slice(0,24)])
+    assert.equal((await call(path,null,"m")).status,404,path);
+  for (const path of ["/api/media/upload/"+job.attempt,"/api/media/cover/../../upload/"+job.attempt,"/api/media/library/"+play,
+    "/api/media/cover/"+cover+"/x","/api/media/COVER/"+cover])
+    assert.notEqual((await call(path,null,"m")).status,200,path);
+  for (const path of ["media-pending","media-ready/cover/"+cover]) {
+    const r=await reply(await call(path,path.startsWith("media-ready")?"x":null,"m"));
+    assert.deepEqual(r,{status:403,body:{error:"Only the owner can connect the factory or install."}});
+  }
+  // The intended flow still works for a member: ask, the owner's tab relays, the member views.
+  assert.equal((await call("media/cover/"+cover,"{}","m")).status,202);
+  assert.deepEqual(await (await call("media-pending")).json(),[{kind:"cover",token:cover}]);
+  const jpeg=new Blob(["image"],{type:"image/jpeg"});
+  assert.equal((await call("media-ready/cover/"+cover,jpeg)).status,200);
+  assert.equal(await (await call("media/cover/"+cover,null,"m")).text(),"image");
+  assert.deepEqual(await reply(await call("media/cover/"+cover,null,"stranger")),{status:403,body:gate});
 });

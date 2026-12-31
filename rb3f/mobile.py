@@ -17,10 +17,11 @@ from PIL import Image
 from werkzeug.exceptions import HTTPException
 
 from rb3f import catalog, config, intake, playtests, sheets
+from rb3f.song_media import LibraryMedia
 
 MAX_UPLOAD = 300 * 1024 * 1024    # whole request (local service); the hosted site caps at 24 MB
 PUBLIC_FIELDS = ("title", "artist", "album", "year", "genre", "state", "author", "vocal_parts", "harmony",
-                 "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats", "lyrics_source")
+                 "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats", "pace", "lyrics_source")
 QUEUE_FIELDS = ("row_id", "title", "artist", "status", "updated", "mode", "qa_summary", "shortname")
 
 
@@ -118,7 +119,7 @@ def create_app(client, token: str, worker: bool, connect=False):
     def headers(response):
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                  "Referrer-Policy": "no-referrer",
-                                 "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; "
+                                 "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
                                                             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
         return response
 
@@ -147,16 +148,26 @@ def create_app(client, token: str, worker: bool, connect=False):
     def index():
         return app.send_static_file("index.html")
 
+    media = LibraryMedia()
+
     def songs_for_phone():
+        nonlocal media
+        index = LibraryMedia()
         songs = []
         for record in catalog.records():
             item = {key: record.get(key) for key in PUBLIC_FIELDS}
             item.update(playtests.phone_fields(record))
-            slug = record.get("slug")
-            if slug and Path(slug).name == slug and slug != ".." and (config.song_dir(slug) / "onyx/cover.png").is_file():
-                item["cover"] = slug
+            index.describe(record, item)
             songs.append(item)
+        media = index
         return songs
+
+    @app.get("/api/media/<kind>/<token>")
+    def asset(kind, token):
+        data = media.read(kind, token)
+        if not data:
+            abort(404)
+        return app.response_class(data, mimetype="image/jpeg" if kind == "cover" else "audio/mpeg")
 
     @app.get("/api/library")
     def library():
@@ -199,6 +210,7 @@ def create_app(client, token: str, worker: bool, connect=False):
         from rb3f import connected
 
         connected.register(app, client, songs_for_phone)
+        app.add_url_rule("/api/link/media/<kind>/<token>", "linked_media", asset)
 
         @app.post("/api/link/import")
         def receive():

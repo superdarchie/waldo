@@ -175,3 +175,25 @@ body.locked header .primary,body.locked main>:not(#gate) {display:none !importan
 .people strong,.people span {display:block;overflow-wrap:anywhere}
 .people span,.people .none {color:var(--dim);font-size:14px}
 .people button {flex:none}
+/* Song detail. Keep both difficulties visible together even on narrow phones. */
+.speed {display:block;font-size:.875rem;color:var(--mint);margin-top:3px}
+#listen {margin-top:14px;color:var(--dim);font-size:.875rem}
+#listen audio {display:block;width:100%;height:44px}
+#lookup {margin-top:10px;font-size:.875rem}
+#mediaStatus:empty {display:none}
+#pace {margin-top:18px;border-block:1px solid var(--line);padding:16px 0}
+#pace .bar {gap:8px}
+#pace h3 {font-size:1.125rem;letter-spacing:-.02em}
+#pace select {background:var(--base);max-width:50%}
+#pace table {margin-top:8px}
+#pace th {font-size:.875rem;font-weight:500;text-transform:none}
+#pace th:first-child {width:48%}
+#pace td {font-size:.938rem;width:26%}
+#pace strong {color:var(--mint);font-size:1.15rem}
+#pace small {display:block;color:var(--dim);font-size:.8125rem;font-weight:400}
+#info #pace p {margin-top:8px}
+#info #pace>p {margin:0}
+#pace .advice {color:var(--ink)}
+#pace details {margin-top:10px}
+#skipped {color:var(--mint);margin-bottom:18px}
+#revert {margin-top:12px}
