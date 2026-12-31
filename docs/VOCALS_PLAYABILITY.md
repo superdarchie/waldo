@@ -1,5 +1,7 @@
 # How to compare Waldo vocals
 
+For the optional pitch vote, note models, harmony assignment and reference comparisons, see [Compare experimental vocals](VOCAL_LAB.md).
+
 **Start with the solo handoffs.** When the other singer answers, a solo player should get that answer. A sustained note should keep its duration, and two simultaneous lines should stay singable by one player per part. Count how often the player gets the right pitch at the right time. Check the feel with the same recording, mix and difficulty on the console.
 
 ## What the duet tells us

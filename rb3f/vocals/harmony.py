@@ -20,7 +20,7 @@ from rb3f.vocals.common import HOP, frame_db, log
 
 
 def backing_notes(backing_wav, x_back16: np.ndarray, lead_db: np.ndarray, lead_ref_db: float,
-                  min_dur: float = 0.12) -> list[dict]:
+                  min_dur: float = 0.12, tracker: str = "fcpe") -> list[dict]:
     from pathlib import Path
 
     from basic_pitch import ICASSP_2022_MODEL_PATH
@@ -55,7 +55,7 @@ def backing_notes(backing_wav, x_back16: np.ndarray, lead_db: np.ndarray, lead_r
     # second pass: the most salient backing line from an F0 tracker (basic-pitch fragments
     # vibrato-heavy sung notes and misses quiet overdubs)
     try:
-        out.extend(_f0_line_notes(x_back16, bdb, lead_ref_db, min_dur))
+        out.extend(_f0_line_notes(x_back16, bdb, lead_ref_db, min_dur, tracker))
     except Exception as e:                  # pragma: no cover - optional pass
         log(f"backing f0 pass skipped: {type(e).__name__}")
     out.sort(key=lambda n: (n["t"], n["pitch"]))
@@ -63,11 +63,11 @@ def backing_notes(backing_wav, x_back16: np.ndarray, lead_db: np.ndarray, lead_r
     return out
 
 
-def _f0_line_notes(xb: np.ndarray, bdb: np.ndarray, lead_ref_db: float, min_dur: float) -> list[dict]:
+def _f0_line_notes(xb: np.ndarray, bdb: np.ndarray, lead_ref_db: float, min_dur: float, tracker="fcpe") -> list[dict]:
     from rb3f.vocals.notes import _smooth_voiced, stable_regions
     from rb3f.vocals.pitch import track
 
-    trk = track(xb, gate_db=-30.0)
+    trk = track(xb, gate_db=-30.0, tracker=tracker)
     midi = trk["midi"]
     v = ~np.isnan(midi)
     out = []

@@ -275,7 +275,7 @@ def reference_lyric_lines(ref_part) -> list[dict]:
 
 
 def evaluate_song(slug: str, reference: str, align_test: bool = False, out: str | None = None,
-                  candidate: str | None = None) -> dict:
+                  candidate: str | None = None, baseline: str | None = None) -> dict:
     from rb3f.vocals.tochart import parts_from_vocals
 
     p = config.song_dir(slug)
@@ -305,13 +305,14 @@ def evaluate_song(slug: str, reference: str, align_test: bool = False, out: str 
                 n["t0"] -= off
                 n["t1"] -= off
         r = score(ref_notes, ref_phr, en, ep, ref_h, eh)
-        r["analysis_settings"] = {k: (vj.get("summary") or {}).get(k) for k in ("pitch_tracker", "octaves", "talkies")}
+        r["analysis_settings"] = {k: (vj.get("summary") or {}).get(k)
+                                  for k in ("pitch_tracker", "octaves", "talkies", "note_model", "harmony_routing")}
         r["offset_s"] = round(off, 3)
         r["counts"] = {"ref_notes": len(ref_notes), "est_notes": len(en), "ref_phrases": len(ref_phr),
                        "est_phrases": len(ep), "est_octave_shifted_phrases": len(info["octave_shifts"])}
         return r, off
 
-    vj = config.load_json(p / "analysis" / "vocals.json")
+    vj = config.load_json(baseline or p / "analysis" / "vocals.json")
     main, offset = run(vj)
     result = {"slug": slug, "reference": str(reference).split("\\")[-1], "lyrics_source": vj.get("lyrics_source"),
               "main": main}

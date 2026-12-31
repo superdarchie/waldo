@@ -139,6 +139,55 @@ def form_streams(events: list[dict], max_voices: int = MAX_VOICES, max_jump: flo
     return streams, {"streams": len(streams), "dropped_4th_voice": dropped}
 
 
+def form_streams_joint(events: list[dict], max_voices: int = MAX_VOICES) -> tuple[list[list[dict]], dict]:
+    """Assign attacks arriving within 35 ms as a chord. Held voices remain occupied.
+
+    A greedy nearest-pitch choice for the first new note can strand the next
+    singer. Minimize total movement, including register order, for the group.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    pending = sorted(events, key=lambda e: e["t0"])
+    streams, active = [], []
+    i = dropped = chords = 0
+    while i < len(pending):
+        start = pending[i]["t0"]
+        j = i + 1
+        while j < len(pending) and pending[j]["t0"] - start <= 0.035:
+            j += 1
+        group = pending[i:j]
+        i = j
+        active = [k for k in active if start - streams[k][-1]["t1"] <= MAX_GAP]
+        free = [k for k in active if streams[k][-1]["t1"] <= start]
+        free.sort(key=lambda k: -streams[k][-1]["pitch"])
+        slots = max_voices - (len(active) - len(free))
+        strongest = sorted(group, key=lambda e: (-e.get("conf", 0.5), -e["pitch"]))[:slots]
+        dropped += len(group) - len(strongest)
+        if not strongest:
+            continue
+        batch = sorted(strongest, key=lambda e: -e["pitch"])
+        chords += int(len(batch) > 1)
+        # One fresh voice option per attack. A held singer is never a candidate.
+        costs = np.full((len(batch), len(free) + len(batch)), MAX_JUMP + 2.0)
+        for r, event in enumerate(batch):
+            for c, k in enumerate(free):
+                prev = streams[k][-1]
+                jump = abs(event["pitch"] - prev["pitch"])
+                order = abs(r - c) if len(batch) == len(free) else 0
+                costs[r, c] = (jump + 0.5 * (start - prev["t1"]) + 2 * order
+                               if jump <= MAX_JUMP else 1e6)
+        rows, cols = linear_sum_assignment(costs)
+        for r, c in zip(rows, cols):
+            if c < len(free):
+                k = free[c]
+            else:
+                k = len(streams)
+                streams.append([])
+                active.append(k)
+            streams[k].append(dict(batch[r], stream=k))
+    return streams, {"streams": len(streams), "dropped_4th_voice": dropped, "joint_attacks": chords}
+
+
 def _held_together(groups: list[list[dict]], min_overlap: float = 0.2) -> bool:
     """Do at least two of these streams sound at the same time (>= min_overlap s)?"""
     for i, g in enumerate(groups):

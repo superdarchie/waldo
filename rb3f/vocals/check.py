@@ -170,6 +170,34 @@ def _playability(notes, trk, inph):
             "octave_folded_voiced_recall": share(folded, voiced)}, gaps
 
 
+def authoring_profile(chart, tm) -> dict:
+    """Descriptive reference ranges only. A style outlier is not a validation error."""
+    from rb3f import config
+    from rb3f.corpus_profile import analyse_vocals
+
+    profile = config.load_json(config.CORPUS / "profile.json", default={})
+    ref = profile.get("subsets", {}).get("harmonix", {}).get("vocals") or {}
+    metrics = analyse_vocals(chart, tm)
+    if not ref or not metrics:
+        return {}
+    fields = {}
+    for name in ("phrase_sec", "notes_per_phrase", "phrase_gap_sec", "note_beats",
+                 "pitch_range", "talky_share", "slide_share", "nps", "harm2_coverage", "harm3_coverage"):
+        if name.endswith("_coverage") and not metrics[name[:5] + "_notes"]:
+            continue
+        value = metrics.get(name)
+        dist = ref.get(name)
+        if value is None or not dist:
+            continue
+        pooled = isinstance(value, list)
+        if pooled and not value:
+            continue
+        fields[name] = {"value": round(float(np.median(value) if pooled else value), 4),
+                        "statistic": "median" if pooled else "song",
+                        "reference": {k: dist[k] for k in ("p10", "p50", "p90", "n")}}
+    return {"reference_songs": ref["songs"], "metrics": fields}
+
+
 def check(chart, tm, trk: dict) -> dict:
     return _check_part(chart.parts["vocals"], tm, trk)
 
@@ -391,6 +419,7 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True, candidate
     reference = reference or ReferenceTracks(song_dir, vj)
     trk = reference.lead
     rep = check(ch, tm, trk)
+    rep["authoring"] = authoring_profile(ch, tm)
     if ("coverage" in (vj.get("duet") or {}) and {"harm1", "harm2"} <= ch.parts.keys()
             and reference.has("vocals_lead") and reference.has("vocals_backing")):
         rep["duet"] = check_duet(ch, tm, reference.singer_a, reference.backing)
@@ -410,7 +439,7 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True, candidate
             log(f"vocal check: words doubtful at {t0:.0f}-{t1:.0f} s ({sh:.0%} of {n} words read differently "
                 "by the two recognisers)")
     rep["source"] = "candidate" if candidate else "chart"
-    rep["analysis_settings"] = {k: sm.get(k) for k in ("pitch_tracker", "octaves", "talkies")}
+    rep["analysis_settings"] = {k: sm.get(k) for k in ("pitch_tracker", "octaves", "talkies", "note_model", "harmony_routing")}
     out = Path(out_dir) if out_dir else song_dir / "qa" / ("vocals_candidate" if candidate else "vocals")
     out.mkdir(parents=True, exist_ok=True)
     for f in out.glob("window_*.png"):

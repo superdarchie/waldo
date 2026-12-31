@@ -14,7 +14,7 @@ def cmd_vocals(a):
             language_search=not a.no_language_search, out_path=a.out,
             duet={"on": True, "off": False, "auto": None}[a.duet], lyrics_check=a.lyrics_check, redecode=a.redecode,
             asr2=not a.no_asr2, ignore_lyrics=a.ignore_lyrics, pitch_tracker=a.pitch_tracker,
-            octaves=a.octaves, talkies=a.talkies)
+            octaves=a.octaves, talkies=a.talkies, note_model=a.note_model, harmony_routing=a.harmony_routing)
     if a.out:
         print(f"vocals done in {time.time() - t0:.1f} s (written to {a.out} only)")
         return
@@ -89,15 +89,32 @@ def cmd_eval(a):
 def cmd_compare(a):
     from rb3f.vocals.compare import compare_song
 
+    if a.reference and len(a.slugs) != 1:
+        raise SystemExit("A reference MIDI applies to one song at a time.")
     for slug in a.slugs:
-        compare_song(slug, swift=a.swift)
+        compare_song(slug, swift=a.swift, include=a.include, reference_midi=a.reference)
+
+
+def cmd_models(a):
+    from rb3f.vocals.model_files import install
+
+    for model in a.models:
+        install(model)
 
 
 def register(sub):
+    p = sub.add_parser("vocals-models", help="install optional pinned inference models in models/vocal_lab")
+    p.add_argument("models", nargs="+", choices=["rmvpe", "game", "some"],
+                   help="GAME and SOME weights use CC BY-NC-SA 4.0")
+    p.set_defaults(func=cmd_models)
+
     p = sub.add_parser("vocals", help="lyrics (lyrics.txt or ASR) -> alignment -> syllables -> pitch -> analysis/vocals.json")
     p.add_argument("slug")
     p.add_argument("--fresh-asr", action="store_true", help="re-run ASR even if vocals.json holds a transcript")
-    p.add_argument("--pitch-tracker", choices=["fcpe", "swift"], help="vocal pitch model (default fcpe)")
+    p.add_argument("--pitch-tracker", choices=["fcpe", "swift", "rmvpe", "consensus"], help="vocal pitch model (default fcpe)")
+    p.add_argument("--note-model", choices=["contour", "game", "some", "rosvot"],
+                   help="optional source of note boundaries inside sung syllables")
+    p.add_argument("--harmony-routing", choices=["auto", "joint"], help="assign simultaneous backing notes together")
     p.add_argument("--octaves", choices=["auto", "range"],
                    help="range keeps the detected register except for folding into RB3's playable range")
     p.add_argument("--talkies", choices=["auto", "conservative", "off"],
@@ -149,6 +166,9 @@ def register(sub):
     p = sub.add_parser("vocals-compare", help="check the current chart and fresh one-change vocal variants side by side")
     p.add_argument("slugs", nargs="+", help="local song folders with stems and chart.json")
     p.add_argument("--swift", action="store_true", help="include the optional SwiftF0 tracker")
+    p.add_argument("--include", nargs="+", default=[], choices=["rmvpe", "consensus", "game", "some", "rosvot", "joint"],
+                   help="also compare individual experiments on the same stems")
+    p.add_argument("--reference", help="also score generated variants against one local MIDI at a shared offset")
     p.set_defaults(func=cmd_compare)
 
     p = sub.add_parser("vocals-eval", help="compare vocals.json / tochart output with a reference RB3 MIDI (numbers only)")

@@ -5,29 +5,60 @@ import csv
 from importlib.util import find_spec
 
 from rb3f import config
-from rb3f.vocals import check, pipeline
+from rb3f.vocals import check, model_files, pipeline
 from rb3f.vocals.common import log
 
 
-def compare_song(slug: str, swift: bool = False) -> list[dict]:
+def compare_song(slug: str, swift: bool = False, include=(), reference_midi=None) -> list[dict]:
     song = config.song_dir(slug)
     if not (song / "chart" / "chart.json").exists():
         raise SystemExit(f"{slug}: vocals-compare needs an existing chart/chart.json")
-    if swift and find_spec("swift_f0") is None:
+    if (swift or "consensus" in include) and find_spec("swift_f0") is None:
         raise SystemExit("--swift needs swift-f0==0.3.0. Install the vocal-comparison extra or omit --swift.")
     defaults = {"pitch_tracker": "fcpe", "octaves": "auto", "talkies": "auto"}
+    # A locally saved experiment must not silently change the baseline or other variants.
+    song_options = config.load_json(song / "song.json", default={})
+    for key, value in (("note_model", "contour"), ("harmony_routing", "auto")):
+        if key in song_options:
+            defaults[key] = value
     variants = {"default": defaults, "range": dict(defaults, octaves="range"),
                 "conservative": dict(defaults, talkies="conservative")}
     if swift:
         variants["swift"] = dict(defaults, pitch_tracker="swift")
+    for name in include:
+        if name in ("rmvpe", "consensus"):
+            model_files.require("rmvpe")
+            variants[name] = dict(defaults, pitch_tracker=name)
+        elif name == "joint":
+            variants[name] = dict(defaults, harmony_routing=name)
+        else:
+            if name in ("game", "some"):
+                model_files.require(name)
+            variants[name] = dict(defaults, note_model=name)
 
     output = song / "qa" / "vocals_compare"
+    candidates = song / "analysis" / "vocal_candidates"
     rows = []
 
     def record(name, candidate=None):
         report = check.run(song, output / name, png=False, candidate=candidate, reference=reference)
         counts = report["notes"]
         row = {"variant": name, **report["playability"], **counts, "outside_phrases_s": report["uncovered_s"]}
+        row["backing_missed_s"] = report.get("harmony", {}).get("backing_without_harmony_note_s")
+        profile = report.get("authoring", {}).get("metrics", {})
+        for metric in ("phrase_sec", "notes_per_phrase", "pitch_range", "talky_share", "slide_share", "nps"):
+            row["chart_" + metric] = profile.get(metric, {}).get("value")
+        row["model_splits"] = analysis["summary"].get("model_splits") if candidate else None
+        if reference_midi and candidate:
+            from rb3f.vocals.evaluate import evaluate_song
+
+            scores = evaluate_song(slug, reference_midi, candidate=candidate,
+                                   baseline=candidates / "default" / "vocals.json",
+                                   out=output / name / "reference.json")["candidate"]
+            row["pitch_time_f1"] = scores["pitch_time"]["within1_octave_folded"]["f1"]
+            row["onset_50ms_f1"] = scores["onset_50ms_f1"]
+            row["onset_100ms_f1"] = scores["onset_100ms"]["f1"]
+            row["harmonies_onset_f1"] = scores["harmony"]["onset_100ms"]["f1"]
         for part in ("harm1", "harm2"):
             own = report.get("duet", {}).get(part, {})
             row[part + "_solo_folded_share"] = own.get("solo_octave_folded_share")
@@ -36,7 +67,7 @@ def compare_song(slug: str, swift: bool = False) -> list[dict]:
         rows.append(row)
 
     for name, settings in variants.items():
-        path = song / "analysis" / "vocal_candidates" / name / "vocals.json"
+        path = candidates / name / "vocals.json"
         log(f"{slug} / {name}")
         analysis = pipeline.analyse(slug, out_path=path, update_song=False, **settings)
         if name == "default":
@@ -48,7 +79,7 @@ def compare_song(slug: str, swift: bool = False) -> list[dict]:
 
     summary = output / "summary.csv"
     with summary.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=list(rows[-1]))
         writer.writeheader()
         writer.writerows(rows)
     log(f"{slug}   folded recall   missed seconds   talky seconds   syllables   continuations")

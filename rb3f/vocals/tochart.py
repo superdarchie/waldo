@@ -575,7 +575,8 @@ def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, 
           for m in meta]
     resp = (vj.get("backing") or {}).get("response_spans") or []
     events, i1 = S.prepare_events(back, ln, exempt=resp)
-    streams, i2 = S.form_streams(events)
+    joint = (vj.get("summary") or {}).get("harmony_routing") == "joint"
+    streams, i2 = S.form_streams_joint(events) if joint else S.form_streams(events)
     info.update(i1)
     info.update(i2)
     notes = lead["notes"]

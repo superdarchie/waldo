@@ -1,4 +1,4 @@
-"""F0 tracking of a vocal stem with FCPE (default) or optional SwiftF0.
+"""F0 tracking with FCPE (default), SwiftF0, RMVPE or a three-way vote.
 
 `track(x16)` -> dict of 10 ms frame arrays: `f0` (Hz, 0 = unvoiced), `midi` (float, nan when
 unvoiced), `db` (frame RMS dBFS). Frames sit at k * 10 ms of the padded audio.
@@ -10,6 +10,8 @@ import numpy as np
 from rb3f.vocals.common import HOP, SR16, frame_db, log, release_gpu, torch_device
 
 F0_MIN, F0_MAX = 65.0, 1100.0
+TRACKERS = {"fcpe": "torchfcpe 0.0.4 (bundled FCPE weights)", "swift": "SwiftF0 (ONNX)",
+            "rmvpe": "RMVPE (rmvpe-lite ONNX v1.0)", "consensus": "FCPE + SwiftF0 + RMVPE"}
 
 
 def hz_to_midi(f):
@@ -79,9 +81,57 @@ def swift_f0(x16: np.ndarray) -> np.ndarray:
     return _swift_frames(result, n)
 
 
+def rmvpe_f0(x16: np.ndarray) -> np.ndarray:
+    """RMVPE frame salience decoded around its peak. Discard chunk context after inference."""
+    import librosa
+    from rb3f.vocals.model_files import require, session
+
+    model = session(require("rmvpe") / "rmvpe.onnx")
+    bank = librosa.filters.mel(sr=SR16, n_fft=1024, n_mels=128, fmin=30, fmax=8000, htk=True)
+    hop = int(SR16 * HOP)
+    n = (len(x16) + hop - 1) // hop
+    result = np.zeros(n, np.float32)
+    for i in range(0, n, 2400):
+        start, end = max(0, i - 100), min(n, i + 2500)
+        wave = x16[start * hop:end * hop].astype(np.float32, copy=False)
+        if len(wave) < 1024:
+            wave = np.pad(wave, (0, 1024 - len(wave)))
+        mag = np.abs(librosa.stft(wave, n_fft=1024, hop_length=hop, pad_mode="reflect"))
+        mel = np.log(np.maximum(bank @ mag, 1e-5))
+        mel = np.pad(mel, ((0, 0), (0, -mel.shape[1] % 32)))
+        prediction = model.run(["hidden"], {"mel": mel[None]})[0]
+        size = min(n - i, 2400)
+        scores = prediction[0, i - start:i - start + size]
+        bins = scores.argmax(axis=1)[:, None] + np.arange(-4, 5)
+        weights = np.take_along_axis(np.pad(scores, ((0, 0), (4, 4))), bins + 4, axis=1)
+        center = (bins * weights).sum(axis=1) / np.maximum(weights.sum(axis=1), 1e-9)
+        hz = 10 * np.exp2((1997.379408437619 + center * 20) / 1200)
+        valid = (scores.max(axis=1) >= 0.03) & (hz >= F0_MIN) & (hz <= F0_MAX)
+        result[i:i + size] = np.where(valid, hz, 0.)
+    return result
+
+
+def consensus(primary: np.ndarray, swift: np.ndarray, rmvpe: np.ndarray) -> tuple[np.ndarray, dict]:
+    """Replace an outlier or dropout only when both other trackers agree in absolute register."""
+    if not (len(primary) == len(swift) == len(rmvpe)):
+        raise ValueError("Pitch trackers must use the same 10 ms grid")
+    a, b, c = (hz_to_midi(x) for x in (primary, swift, rmvpe))
+    agreed = np.abs(b - c) <= 0.75
+    rescue = agreed & ~np.isfinite(a)
+    replace = agreed & (np.abs(a - b) > 0.75) & (np.abs(a - c) > 0.75)
+    result = np.where(rescue | replace, np.sqrt(swift * rmvpe), primary)
+    return result, {"changed_s": round(float(replace.sum()) * HOP, 2),
+                    "recovered_s": round(float(rescue.sum()) * HOP, 2)}
+
+
 def track(x16: np.ndarray, device: str | None = None, gate_db: float = -38.0, tracker: str = "fcpe") -> dict:
     """F0 + energy of one stem. Frames quieter than (stem p95 level + gate_db) are unvoiced."""
-    if tracker == "swift":
+    vote = None
+    if tracker == "consensus":
+        f0, vote = consensus(fcpe_f0(x16, device), swift_f0(x16), rmvpe_f0(x16))
+    elif tracker == "rmvpe":
+        f0 = rmvpe_f0(x16)
+    elif tracker == "swift":
         f0 = swift_f0(x16)
     elif tracker == "fcpe":
         f0 = fcpe_f0(x16, device)
@@ -95,7 +145,7 @@ def track(x16: np.ndarray, device: str | None = None, gate_db: float = -38.0, tr
     f0 = np.where(db < ref + gate_db, 0.0, f0).astype(np.float32)
     midi = hz_to_midi(f0)
     log(f"f0 ({tracker}): {n} frames, voiced {np.mean(f0 > 0) * 100:.1f}%, level p95 {ref:.1f} dBFS")
-    return {"f0": f0, "midi": midi, "db": db, "ref_db": ref, "tracker": tracker}
+    return {"f0": f0, "midi": midi, "db": db, "ref_db": ref, "tracker": tracker, "vote": vote}
 
 
 def smooth_midi(midi: np.ndarray, win: int = 9) -> np.ndarray:

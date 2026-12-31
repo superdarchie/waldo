@@ -25,7 +25,7 @@ import numpy as np
 from rb3f import config
 from rb3f.vocals import coverage as COV
 from rb3f.vocals import duet as D
-from rb3f.vocals import harmony, notes, phrases as PH, pitch, pitchonly as PO, words as W
+from rb3f.vocals import harmony, note_models, notes, phrases as PH, pitch, pitchonly as PO, words as W
 from rb3f.vocals import lyrics as L
 from rb3f.vocals.common import HOP, SongPaths, cached_mono16, log, release_gpu
 
@@ -121,6 +121,8 @@ def _syllables_and_notes(words: list[dict], trk: dict) -> None:
     for w in words:
         for s in w["syllables"]:
             notes.analyse_syllable(s, trk)
+            if "boundaries" in trk and not w.get("spoken_hint"):
+                note_models.refine(s, trk)
 
 
 def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
@@ -840,7 +842,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None,
             lyrics_check: bool = False, redecode: bool = False, asr2: bool = True,
             ignore_lyrics: bool = False, pitch_tracker: str | None = None, octaves: str | None = None,
-            talkies: str | None = None) -> dict:
+            talkies: str | None = None, note_model: str | None = None, harmony_routing: str | None = None) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -850,7 +852,9 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if not p.stem(lead_name).exists():
         raise SystemExit(f"missing {p.stem(lead_name)} - run `rb3f separate {slug}` / `rb3f beats {slug}` first")
     song = config.load_json(p.song_json, default={}) if p.song_json.exists() else {}
-    pitch_tracker = _option(song, "pitch_tracker", pitch_tracker, ("fcpe", "swift"))
+    pitch_tracker = _option(song, "pitch_tracker", pitch_tracker, tuple(pitch.TRACKERS))
+    note_model = _option(song, "note_model", note_model, note_models.CHOICES)
+    harmony_routing = _option(song, "harmony_routing", harmony_routing, ("auto", "joint"))
     octaves = _option(song, "octaves", octaves, ("auto", "range"))
     talkies = _option(song, "talkies", talkies, ("auto", "conservative", "off"))
     language = language or song.get("language") or "en"
@@ -1045,6 +1049,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
         words = sorted(words + extra, key=lambda w: w["t0"])
     trk_of = {"A": trk, "B": trk_b}
+    if note_model != "contour":
+        trk["boundaries"] = note_models.boundaries(x, words, note_model, language)
     other_phr: list[dict] = []
     if dm is not None:
         # second singer's words: voice check / placeholders on her own track
@@ -1066,6 +1072,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             w["singer"] = "A"
         for w in words_b:
             w["singer"] = "B"
+        if note_model != "contour":
+            trk_b["boundaries"] = note_models.boundaries(xb_d, words_b, note_model, language)
         # each singer's notes stop where the other sings alone (no tube carried on by bleed)
         trk_of = {"A": D.without(trk, dm["b_solo"]), "B": D.without(trk_b, dm["a_solo"])}
         _syllables_and_notes(words, trk_of["A"])
@@ -1182,7 +1190,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     back = []
     if harmonies and p.stem("vocals_backing").exists():
         xb = cached_mono16(p, "vocals_backing")
-        back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"])
+        back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"], tracker=pitch_tracker)
     back = sorted(back + extra_back, key=lambda b: (b["t"], b["pitch"]))
     # 6a. lyrics: the parenthesised parts are the words of the backing's lines
     if back_lyr_words:
@@ -1241,6 +1249,10 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         "summary": {"phrases": len(out_ph), "words": sum(len(ph["words"]) for ph in out_ph), "syllables": n_syl,
                     "melisma_syllables": n_mel, "spoken_phrases": sum(1 for ph in out_ph if ph["spoken"]),
                     "pitch_tracker": pitch_tracker, "octaves": octaves, "talkies": talkies,
+                    "note_model": note_model, "harmony_routing": harmony_routing,
+                    "model_splits": sum(s.get("extra_boundaries", 0) for ph in phr if not ph.get("spoken")
+                                        for w in ph["words"] for s in w["syllables"] if len(s.get("notes", [])) > 1),
+                    "pitch_vote": trk.get("vote"),
                     "octave_fixes": n_oct, "median_pitch": med,
                     "gender_guess": None,             # filled below (rb3f.vocals.gender)
                     "singer_hints": sorted({ph["singer_hint"] for ph in out_ph if ph["singer_hint"]}),
@@ -1248,7 +1260,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                     "key": (config.load_json(p.analysis / "chords.json", default={}) or {}).get("key")
                     if (p.analysis / "chords.json").exists() else None,
                     "beatgrid": have_grid, "wall_s": round(time.time() - t_start, 1)},
-        "method": {"f0": "SwiftF0 (ONNX)" if pitch_tracker == "swift" else "torchfcpe 0.0.4 (bundled FCPE weights)",
+        "method": {"f0": pitch.TRACKERS[pitch_tracker], "note_boundaries": note_model,
                    "align": "torchaudio WAV2VEC2_ASR_LARGE_LV60K_960H CTC",
                    "asr": None if asr_raw is None else f"faster-whisper 1.2.1 {asr_raw.get('model')} ({asr_raw.get('compute_type')})",
                    "syllables": "CMUdict 0.7b counts + pyphen 0.19 en_US", "backing": "basic-pitch 0.4.0 ONNX"},
