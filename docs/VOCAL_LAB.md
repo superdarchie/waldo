@@ -2,6 +2,18 @@
 
 To play labeled copies on the PS3, use [Compare Vocals.cmd](VOCAL_AB.md). The commands below are for analysis only.
 
+## Find Solo notes during quiet passages
+
+When a vocal target continues after the singer stops, run this from the Windows checkout. Change the folder name to check another song.
+
+```powershell
+& .\.venv\Scripts\python.exe -I -u rb3f_dev.py vocals-check we_know_the_way --solo-gaps
+```
+
+Waldo prints up to ten time ranges and starting bar numbers from the saved Solo chart. It checks for targets with at least 0.30 seconds of unclear pitch or 0.15 seconds of very quiet audio. A gap with substantial quiet time in both the lead analysis and the full vocal stem is worth checking first. Breath, speech, background singing and imperfect separation can confuse the detector. Listen to each candidate before making changes. The check leaves the saved chart, QA reports and PS3 untouched.
+
+## Compare vocal models
+
 Start with one solo and one duet you can sing from memory. Use local stems, a beat grid, an existing chart and, when available, your own corrected lyrics. See the [listening protocol and definitions](VOCALS_PLAYABILITY.md). All extra models are opt-in. Normal builds still use FCPE, contour segmentation and the existing harmony routing.
 
 ## Windows setup

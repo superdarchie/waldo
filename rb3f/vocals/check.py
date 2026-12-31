@@ -202,6 +202,63 @@ def check(chart, tm, trk: dict) -> dict:
     return _check_part(chart.parts["vocals"], tm, trk)
 
 
+def solo_gaps(chart, track, mix_db):
+    """Find continuous Solo targets with no clear lead pitch, including tails of good notes."""
+    from rb3f.vocals.coverage import MIN_SILENT, SILENT_DB
+
+    tm = chart.tempo()
+    length = min(len(track["voiced"]), len(mix_db))
+    active = mix_db[mix_db > -70]
+    mix_ref = float(np.percentile(active, 95)) if len(active) else -20.0
+    quiet = ((mix_db[:length] < mix_ref + SILENT_DB)
+             & (track["db"][:length] < track["ref_db"] + SILENT_DB))
+    pitched = np.zeros(length, bool)
+    speech = np.zeros(length, bool)
+    for note in chart.parts["vocals"].notes:
+        a = max(0, round(tm.tick_to_sec(note.tick) / HOP))
+        b = max(a, round(tm.tick_to_sec(note.tick + note.dur) / HOP))
+        talky = note.pitch is None or any(flag in (note.flags or "") for flag in "#^")
+        (speech if talky else pitched)[a:b] = True
+    # Audible speech, phrase padding and empty rests never count as missing pitch.
+    suspect = (pitched & ~track["voiced"][:length]) | (speech & quiet)
+    groups = []
+    for a, b in runs(suspect):
+        if groups and (a - groups[-1][1]) * HOP <= .08:
+            groups[-1] = (groups[-1][0], b)
+        else:
+            groups.append((a, b))
+    findings = []
+    for a, b in groups:
+        duration = float(suspect[a:b].sum()) * HOP
+        silent = float((suspect[a:b] & quiet[a:b]).sum()) * HOP
+        if duration < .30 and silent < MIN_SILENT:
+            continue
+        findings.append(dict(start=round(a * HOP, 2), end=round(b * HOP, 2),
+                             bar=tm.bar_of(tm.sec_to_tick(a * HOP)), quiet_s=round(silent, 2),
+                             unvoiced_s=round(duration, 2)))
+    return sorted(findings, key=lambda r: (-r["quiet_s"], -r["unvoiced_s"], r["start"]))
+
+
+def review_solo(song_dir: Path):
+    """Read-only review. No edits, package operation or connection to the console."""
+    from rb3f.model import Chart
+
+    def stamp(t):
+        return f"{int(t // 60)}:{t % 60:05.2f}"
+
+    chart = Chart.load(song_dir / "chart/chart.json")
+    if not getattr(chart.parts.get("vocals"), "notes", []):
+        raise ValueError("The local chart has no Solo notes.")
+    log(f"Checking {song_dir.name} Solo against the vocal stems. This can take a few minutes.")
+    mix_db = frame_db(read_mono(song_dir / "stems/vocals.wav"))
+    findings = solo_gaps(chart, crepe_track(lead_audio(song_dir)), mix_db)
+    log(f"Possible Solo gaps: {len(findings)}. Showing up to ten, ranked by quiet time.")
+    for r in findings[:10]:
+        log(f"{stamp(r['start'])} - {stamp(r['end'])}  bar {r['bar']}  "
+            f"{r['unvoiced_s']:.2f}s without clear pitch, {r['quiet_s']:.2f}s quiet in both checks")
+    log("Listen before editing. A missing pitch can also be breath or a quiet voice.")
+
+
 def _check_part(v, tm, trk: dict) -> dict:
     n_fr = len(trk["midi"])
     fr = lambda t: max(0, min(n_fr, int(round(t / HOP))))

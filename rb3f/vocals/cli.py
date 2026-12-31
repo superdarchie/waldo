@@ -75,8 +75,22 @@ def cmd_lyrics(a):
 
 def cmd_check(a):
     from rb3f import config
-    from rb3f.vocals.check import run
+    from rb3f.vocals.check import review_solo, run
 
+    if a.solo_gaps:
+        if a.candidate or a.out:
+            print("--solo-gaps reads the saved chart and prints times only. Omit --candidate and --out.")
+            return 1
+        try:
+            folder = config.song_dir(a.slug)
+            if not (folder / "chart/chart.json").is_file():
+                from rb3f.vocals.ab import resolve
+                folder = resolve(a.slug)
+            review_solo(folder)
+            return 0
+        except (OSError, RuntimeError, ValueError, ImportError, KeyError) as exc:
+            print(f"Solo check stopped. {exc}")
+            return 1
     run(config.song_dir(a.slug), a.out, png=not a.no_png, candidate=a.candidate)
 
 
@@ -177,6 +191,7 @@ def register(sub):
     p.add_argument("--candidate", help="check a scratch vocals.json in memory, writing to qa/vocals_candidate by default")
     p.add_argument("--out", help="output folder (default songs/<slug>/qa/vocals for the current chart)")
     p.add_argument("--no-png", action="store_true")
+    p.add_argument("--solo-gaps", action="store_true", help="print Solo notes over quiet passages without writing files")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("vocals-compare", help="check the current chart and fresh one-change vocal variants side by side")

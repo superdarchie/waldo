@@ -285,3 +285,40 @@ def test_compare_changes_one_factor_at_a_time_and_shares_the_judge(tmp_path, mon
     current = next(r for r in rows if r["part"] == "vocals" and r["variant"] == "current")
     assert float(current["voiced_without_note_s"]) == 1 and float(current["target_s"]) == 1
     assert all(r["voiced_s"] == "" for r in rows if r["part"] == "harm3")
+
+
+def test_solo_gap_review_finds_tail_inside_otherwise_good_note_and_ignores_rests():
+    chart = _chart([VocalNote(0, 1920, 60, "la"), VocalNote(2880, 960, None, "la", "#")])
+    track = _track(np.r_[np.full(140, 60.), np.full(260, np.nan)])
+    track.update(db=np.r_[np.full(140, -15.), np.full(160, -90.), np.full(100, -18.)], ref_db=-15.)
+    assert check.check(chart, chart.tempo(), track)["notes"]["ok"] == 1
+    assert check.solo_gaps(chart, track, track["db"]) == [
+        dict(start=1.4, end=2., bar=1, quiet_s=.6, unvoiced_s=.6)]
+    # A voice still audible on the full vocal stem weakens the evidence of silence.
+    assert check.solo_gaps(chart, track, np.full(400, -18.))[0]["quiet_s"] == 0
+
+
+def test_solo_gap_review_ignores_breath_and_detects_silent_speech():
+    chart = _chart([VocalNote(0, 960, 60, "la"), VocalNote(2880, 960, None, "la", "#")])
+    track = _track(np.r_[np.full(90, 60.), np.full(310, np.nan)])
+    track.update(db=np.r_[np.full(90, -15.), np.full(310, -90.)], ref_db=-15.)
+    assert check.solo_gaps(chart, track, track["db"]) == [
+        dict(start=3., end=4., bar=2, quiet_s=1., unvoiced_s=1.)]
+
+
+def test_solo_gap_cli_reads_only_chart_and_stems(tmp_path, monkeypatch, capsys):
+    from rb3f.cli import main
+    monkeypatch.setattr(config, "SONGS", tmp_path)
+    path = tmp_path / "we_know_the_way" / "chart/chart.json"
+    path.parent.mkdir(parents=True)
+    _chart([VocalNote(0, 960, 60, "private")]).save(path)
+    before = path.read_bytes()
+    track = _track(np.full(100, np.nan))
+    track.update(db=np.full(100, -90.), ref_db=-15.)
+    monkeypatch.setattr(check, "read_mono", lambda path: np.zeros(16000))
+    monkeypatch.setattr(check, "crepe_track", lambda x: track)
+    assert main(["vocals-check", "we_know_the_way", "--solo-gaps"]) == 0
+    out = capsys.readouterr().out
+    assert "0:00.00 - 0:01.00" in out and "private" not in out
+    assert path.read_bytes() == before
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == [path]
