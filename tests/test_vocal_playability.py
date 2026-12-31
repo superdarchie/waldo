@@ -268,4 +268,5 @@ def test_compare_changes_one_factor_at_a_time_and_shares_the_judge(tmp_path, mon
     assert cp.read_bytes() == chart_before
     assert not (song / "analysis" / "vocals.json").exists() and not (song / "qa" / "vocals").exists()
     lines = (song / "qa" / "vocals_compare" / "summary.csv").read_text().splitlines()
+    assert "harm1_silent_notes" in lines[0] and "harm2_missed_s" in lines[0]
     assert [line.split(",")[0] for line in lines[1:]] == ["current", "default", "range", "conservative"]

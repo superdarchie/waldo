@@ -31,6 +31,8 @@ def compare_song(slug: str, swift: bool = False) -> list[dict]:
         for part in ("harm1", "harm2"):
             own = report.get("duet", {}).get(part, {})
             row[part + "_solo_folded_share"] = own.get("solo_octave_folded_share")
+            row[part + "_silent_notes"] = own.get("notes", {}).get("silent")
+            row[part + "_missed_s"] = own.get("playability", {}).get("voiced_without_note_s")
         rows.append(row)
 
     for name, settings in variants.items():

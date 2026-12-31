@@ -70,6 +70,7 @@ $candidate = ".\songs\$slug\analysis\vocal_candidates\range\vocals.json"
 ## What changed in charting
 
 * For duet detection, Waldo removes backing audio that was copied into a silent lead passage for solo play. If a second singer gets a separate pass, their audio stays on their own stem. Solo arrangements retain the copied backing. On a synthetic 2.5-second reply, the old detector counted zero seconds of B solo and 2.2 seconds of overlap. The corrected detector found 2.5 seconds of B solo and zero overlap. The exported HARM1 stopped taking a fragment of B's reply.
+* In the same test, the combined vocal signal gave all four notes a pass both times. Checking each stem separately caught one HARM1 note over silence before the fix and none afterward. HARM2 missed 0.15 seconds of voicing before and 0.03 seconds afterward. The CSV includes each part's silent notes and missed seconds to expose this case.
 * At a handoff, a 100–350 ms apparent overlap can come from the unvoiced end of the previous word. Waldo checks for a confident new attack, leaves the preceding voiced frames intact, and shortens only the unvoiced tail before routing the reply. Explicit spoken hints and genuine overlaps retain their original handling.
 * The checker drops the duplicate endpoint of each padded 30-second torchcrepe chunk. Re-run older reports for consistent timing. An edit to HARM1 or a talky flag now invalidates the QA hash.
 
