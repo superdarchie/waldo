@@ -768,9 +768,11 @@ def fit_boundaries(phrases: list[list[int]], lead_notes: list[list], harm: list[
             q_end = q[0] + q[1]
             # new (end of p, start of q): every lead note stays inside its own phrase (q starts at
             # or before its first note, p ends at or after its last) and the harmony note fits one
+            # (a lead note never ends at the next phrase's start: overdrive may begin there, and the
+            # compiler rejects overdrive that "begins during a note" - Harmonix: 0 such notes)
             if b + gap <= starts_q and b + gap < q_end:             # move it after the note
                 new = (b, b + gap)
-            elif a - gap >= ends_p and a - gap > p[0]:              # or before it
+            elif a - ends_p >= GAP and a - gap > p[0]:              # or before it
                 new = (a - gap, a)
             else:
                 new = None
@@ -798,6 +800,7 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     lead = parts["vocals"]
     notes = [n for k in ("vocals", "harm1", "harm2", "harm3") if parts.get(k) for n in parts[k]["notes"]]
     info["phrase_invariant_fixed"], info["phrase_invariant_unresolved"] = enclose_notes(lead["phrases"], notes)
+    info["phrase_starts_cleared"] = clear_phrase_starts(lead["phrases"], notes)
     if parts.get("harm1") is not None:
         parts["harm1"]["phrases"] = [list(x) for x in lead["phrases"]]      # HARM1 markers = PART VOCALS markers
     for k in ("harm2", "harm3"):                   # anything still outside after that is dropped, never shipped
@@ -808,6 +811,37 @@ def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     if info["phrase_invariant_unresolved"]:
         print(f"[vocals] {info['phrase_invariant_unresolved']} notes could not be put inside a phrase marker")
     return parts, info
+
+
+EDGE = GAP // 2          # ticks kept between a note's end and the next phrase marker's start
+
+
+def clear_phrase_starts(phrases: list[list[int]], notes: list[list]) -> int:
+    """No note may still sound at a phrase marker's start - a note ending exactly there included -
+    nor run past a marker's end into the next one: vocal overdrive coincides with phrase markers,
+    and the compiler rejects overdrive that begins or ends during a note (Harmonix: no note ends
+    at an overdrive start in 1479 overdrive phrases). Such a note is shortened to end EDGE ticks
+    before that start (kept >= MIN_NOTE; else the marker start moves to the note's end + EDGE when
+    the phrase's own first note allows it). In place; returns the number of notes / markers changed."""
+    k = 0
+    starts = sorted(p[0] for p in phrases)
+    for n in notes:
+        a, b = n[0], n[0] + max(1, n[1])
+        for s0 in starts:
+            if a < s0 <= b and s0 - a > 0:
+                if s0 - EDGE - a >= MIN_NOTE:
+                    n[1] = s0 - EDGE - a
+                    k += 1
+                else:
+                    ph = next(p for p in phrases if p[0] == s0)
+                    first = min((m[0] for m in notes if ph[0] <= m[0] < ph[0] + ph[1] and m is not n), default=None)
+                    ns = b + EDGE
+                    if first is None or ns <= first:
+                        e = ph[0] + ph[1]
+                        ph[0], ph[1] = ns, e - ns
+                        k += 1
+                break
+    return k
 
 
 def _enclosed(phrases: list[list[int]], n: list) -> bool:
@@ -829,11 +863,12 @@ def enclose_notes(phrases: list[list[int]], notes: list[list]) -> tuple[int, int
         k = next((i for i, (s, d) in enumerate(phrases) if s <= a < s + d), None)
         if k is not None:                                    # starts inside, runs past the end
             nxt = phrases[k + 1][0] if k + 1 < len(phrases) else None
-            if nxt is None or b <= nxt:
+            if nxt is None or b + EDGE <= nxt:
                 phrases[k][1] = b - phrases[k][0]
                 fixed += 1
-            elif nxt - a >= MIN_NOTE:
-                n[1] = nxt - a - (GAP if nxt - GAP - a >= MIN_NOTE else 0)
+            elif nxt - EDGE - a >= MIN_NOTE:
+                n[1] = nxt - EDGE - a
+                phrases[k][1] = max(phrases[k][1], a + n[1] - phrases[k][0])
                 fixed += 1
             else:
                 bad += 1
@@ -841,9 +876,9 @@ def enclose_notes(phrases: list[list[int]], notes: list[list]) -> tuple[int, int
         j = next((i for i, (s, _d) in enumerate(phrases) if s > a), None)          # next phrase
         prv = (j - 1) if j is not None else len(phrases) - 1                         # previous one
         opts = []                     # (cost, how): the note starts in a rest between phrases
-        if j is not None and b <= phrases[j][0] + phrases[j][1]:
+        if j is not None and b <= phrases[j][0] + phrases[j][1] and                 (prv < 0 or a - (phrases[prv][0] + phrases[prv][1]) >= EDGE):
             opts.append((max(0, phrases[j][0] - b), "pull"))          # pull the next start back to it
-        if prv >= 0 and (j is None or b <= phrases[j][0]):
+        if prv >= 0 and (j is None or b + EDGE <= phrases[j][0]):
             opts.append((a - (phrases[prv][0] + phrases[prv][1]), "extend"))   # extend the previous end
         if not opts:
             bad += 1

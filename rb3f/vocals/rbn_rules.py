@@ -256,3 +256,31 @@ def corpus_rates(author: str = "Harmonix") -> dict:
             tot[r] += k
     return {"charts": charts, "rules": {r: {"charts_hit": hit[r], "share": round(hit[r] / max(1, charts), 3),
                                             "issues": tot[r]} for r in sorted(hit)}}
+
+
+def od_edge_issues(parts) -> list[tuple[str, str, str, int]]:
+    """Vocal overdrive the RB compiler (Magma) rejects, for PART VOCALS and each HARM part as
+    written: an overdrive span that is not exactly one of the part's phrase markers, and overdrive
+    that begins or ends while a note sounds (a note ending exactly at the overdrive start counts:
+    Magma's "begins during a note"; Harmonix has none in 1479 overdrive phrases). Hard errors on
+    our charts. Harmonix's own MIDI (another toolchain) has 109 of 1028 PART VOCALS overdrive spans
+    off a phrase marker and 3 ending inside a note, so in corpus mode those two are warnings; the
+    start rule stays hard everywhere.
+    `parts`: {name: VocalPart} (a Chart's .parts, or the tracks of a written MIDI)."""
+    out = []
+    for name in ("vocals", "harm1", "harm2", "harm3"):
+        p = parts.get(name)
+        if p is None or not p.overdrive:
+            continue
+        spans = {(s.tick, s.dur) for s in p.phrases}
+        notes = [(n.tick, n.tick + max(1, n.dur)) for n in p.notes]
+        for o in p.overdrive:
+            a, b = o.tick, o.tick + o.dur
+            if (o.tick, o.dur) not in spans:
+                out.append(("vocal_od_phrase", "vocal overdrive is not exactly a phrase marker of this part", name, a))
+            if any(s < a <= e for s, e in notes):
+                out.append(("vocal_od_during_note", "vocal overdrive begins during a note (a note sounds at, or "
+                            "ends exactly on, its start)", name, a))
+            if any(s < b < e for s, e in notes):
+                out.append(("vocal_od_end_in_note", "vocal overdrive ends during a note", name, b))
+    return out

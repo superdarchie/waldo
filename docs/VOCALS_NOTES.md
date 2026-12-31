@@ -1330,3 +1330,28 @@ HARM1's markers are re-copied from PART VOCALS afterwards. Counts are in
 has nothing left to fix (0 / 0); the boundary fix alone removes the errors. Regression tests: the
 straddling-note case with phrases 1/64 apart (which fails on the old code), and the invariant on
 a conversion with a response held across a rest.
+
+### 17.2 Fix: vocal overdrive beginning as a note ends (jersey_giant, Magma)
+
+On jersey_giant, Magma rejected PART VOCALS / HARM1 overdrive that "begins during a note". The
+overdrive span was exactly a phrase marker, but the previous phrase's last note ended exactly on
+it. Cause: the §17.1 boundary fix allowed the "move before" case with touching phrases, which put
+the new boundary right at the last lead note's end. The older round-9 code kept a 1/64 margin.
+
+**Changes:**
+* `fit_boundaries` moves a boundary before a harmony note only when the last lead note ends at
+  least 1/64 earlier.
+* `enclose_notes` keeps EDGE (1/128) between a note's end and the next marker.
+* A final `clear_phrase_starts` pass in the conversion shortens any note still sounding at, or
+  ending exactly on, a phrase start.
+* `place_vocal_overdrive` never picks a phrase whose start or end a PART VOCALS / HARM1 note
+  still sounds at.
+
+**Validator (hard errors, on the MIDI as written, so HARM1 / HARM2 built by the writer are
+checked):**
+
+| rule | what it catches | corpus mode (Harmonix MIDI) |
+|---|---|---|
+| `vocal_od_during_note` | a note sounds at an overdrive start, or ends exactly on it | hard error (Harmonix: 0 in 1479) |
+| `vocal_od_end_in_note` | overdrive ends inside a note | warning (3 in Harmonix) |
+| `vocal_od_phrase` | overdrive span is not exactly a phrase marker of its track | warning (11 % in Harmonix) |
