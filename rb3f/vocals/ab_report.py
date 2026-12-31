@@ -29,8 +29,11 @@ Keep the same difficulty and mix. Sing each suggested ten-second passage in the 
 """
 
 
-def listening_sheet(rows):
-    out = [HEADER]
+def listening_sheet(rows, *, revision=False):
+    out = [HEADER if not revision else HEADER.split("<h1>")[0] + """
+<h1>D Playtest</h1>
+<p>D uses B’s pitch tracker. Times highlight ten-second passages that differ from your saved chart.
+Check Solo for early starts and long holds. In Harmonies listen for replies and singer changes.</p>"""]
     for _, group in groupby(rows, key=lambda r: r["source"]):
         versions = list(group)
         first = versions[0]
@@ -51,6 +54,20 @@ def listening_sheet(rows):
             out.append(f'<tr><th scope="row">{label}</th>')
             out.extend(f'<td>{escape(value(row))}</td>' for row in versions)
             out.append('</tr>')
+        if revision:
+            def metric(label, value):
+                out.append(f'<tr><th scope="row">{label}</th><td>{escape(value)}</td></tr>')
+
+            metric("Notes on H1 / H2 / H3", " / ".join(str(first[k]) for k in ("harm1", "harm2", "harm3")))
+            if first["cue_times"]:
+                metric("Feedback passages", first["cue_times"])
+            if first["phrases_s"] is not None:
+                metric("Median phrase", f'{first["phrases_s"]:.2f} s · '
+                       f'{first["reference_phrases_s"]:.2f} s across {first["reference_songs"]} Harmonix charts')
+            if first["guitar_tail_s"] is not None:
+                metric("Quiet guitar tap removed", f'{first["guitar_tail_s"]:.2f} s')
+            if first["chart_scores"]:
+                metric("Reference MIDI", first["chart_scores"] + " (onset F1 / pitch F1 / lyric match)")
         out.append('</tbody></table><div class="cues">')
         for label, key in (("Solo", "solo_at"), ("Harmonies", "harmonies_at")):
             out.append(f'<span><b>{label}</b> &nbsp;{escape(first[key]) or "No target changes"}</span>')

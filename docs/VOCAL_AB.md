@@ -1,4 +1,39 @@
-# Play Little Talks and Where You Are side by side
+# Vocal playtests
+
+## D Playtest
+
+Close the Songbook factory after the current job finishes. Use **Playtest Vocals.cmd** on the same Windows checkout as the original comparisons. It builds a separate D copy of **Twist and Shout**, **Where You Are**, **Little Talks** and **Jersey Giant** when the source projects are present. It skips missing titles and stops on ambiguous titles. An unchanged project reuses its saved D build. The originals and the A/B/C builds stay intact.
+
+The launcher reads optional private feedback from `songs/Waldo-Cues.json`. If that file is absent and you saved it in your Windows Downloads folder, the launcher copies it into `songs` once. Edit the copy in `songs` for later runs. The file maps normalized titles to arrays of cues. Each cue uses a `match` of at least two consecutive words. A match bookmarks the passage in `dist/vocal-tests/playtest.html` and the Songbook feedback suggestions. The report shows times and counts only. The following example uses practice syllables.
+
+```json
+{
+  "practicesong": [
+    {"match": "la ma", "share": true},
+    {"match": "da fa", "reply": "ta"},
+    {"match": "ra pa", "previous": "ba", "replace": "na"}
+  ]
+}
+```
+
+- **Solo** keeps a single playable melody across character turns. D uses B's pitch tracker, checks nearby onsets and stops extending a held word through an aligned answer. Listen for dropped words and early repeated entries.
+- **Harmonies** use singer tags and named section headers. The first three names get separate lanes, then additional characters reuse lanes in order. A shared cue covers the matched words through the end of their lyric line. If a separate pitch is unavailable, an explicit sharing cue uses unison. Replies already on the lead line are tagged for a second player where no other role is given. A new reply after a supplied lyric line needs audible support in the aligned window. In recognition-only projects a reply cue can identify existing words. It cannot supply an absent lyric line.
+- **Corrections** change only the specified word immediately before the matching context, before alignment. Unmatched cues leave the text alone. For longer corrections, use a complete, locally supplied `lyrics.txt`. Keep private data under the ignored `songs` directory.
+- **Guitar** checks the final detached tap against the stem level, attack and ending. D leaves marked passages protected and records any removal time. New guitar generation applies the same audio check before creating difficulties.
+
+For an optional benchmark, place an authorized, readable MIDI chart of the same recording in the original project's `reference.mid`. The original and D share one estimated offset. See the D project's `qa/vocals/reference.json` for onset, pitch, word and harmony scores. A different edit or performance makes timing scores unreliable. The report also shows the Harmonix reference median where the local profile is available. After a confirmed install the launcher lists possible Beatles game and package paths by name on the internal PS3 drive. It reads directory names only for this check. An installed game can exist without the installer or a standalone MIDI.
+
+Run the following from PowerShell in the checkout to inspect the list, build one song or resume an interrupted transfer. Use only the command you need.
+
+```powershell
+& .\.venv\Scripts\python.exe -I rb3f_dev.py vocals-ab --revision --plan
+& .\.venv\Scripts\python.exe -I -u rb3f_dev.py vocals-ab --revision --guided little_talks
+& .\.venv\Scripts\python.exe -I -u rb3f_dev.py vocals-ab --revision --install-only
+```
+
+Keep Deluxe idle at its main menu. Enter **INSTALL** only inside Waldo. Wait for **Transfers complete** before refreshing the library. Restart Songbook after the session.
+
+## Play Little Talks and Where You Are side by side
 
 Close the local Songbook factory after any running job finishes. Double-click **Compare Vocals.cmd** in your Waldo checkout. Use your existing Windows factory with its vocal tools, Onyx and Magma. The first run installs missing comparison dependencies and downloads the pinned RMVPE and GAME models. GAME weights are for noncommercial use. The [vocal lab guide](VOCAL_LAB.md) lists the models and licenses.
 

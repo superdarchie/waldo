@@ -245,6 +245,26 @@ def score(ref_notes, ref_phr, est_notes, est_phr, ref_h=None, est_h=None) -> dic
     return res
 
 
+def compare_charts(reference, original, candidate):
+    """Compare two saved charts to one local reference, sharing a single clock offset."""
+    def extract(ch, delta=0.):
+        tm = ch.tempo()
+        pv = ch.parts.get("vocals")
+        if not pv or not pv.notes:
+            raise ValueError("No PART VOCALS notes to compare.")
+        harmonies = {k: _notes_sec(ch.parts[k], tm, delta) for k in ("harm2", "harm3") if k in ch.parts}
+        return _notes_sec(pv, tm, delta), _phrases_sec(pv, tm, delta), harmonies
+
+    rn, rp, rh = extract(reference)
+    onsets = lambda ns: np.array([n["t0"] for n in ns])
+    offset = estimate_offset(onsets(rn), onsets(extract(original)[0]))
+    result = {"offset_s": round(offset, 3)}
+    for key, ch in (("original", original), ("playtest", candidate)):
+        ns, phr, harms = extract(ch, -offset)
+        result[key] = score(rn, rp, ns, phr, rh, harms)
+    return result
+
+
 def reference_lyric_lines(ref_part) -> list[dict]:
     """Words of the reference PART VOCALS grouped by its phrases (in memory, for --align-test)."""
     notes = sorted(ref_part.notes, key=lambda n: n.tick)
