@@ -20,13 +20,17 @@ audio:
 author: RB3 Custom Factory           # shown in the Library "Author" column
 
 # Folders searched (recursively) for the audio file of a queued song, in addition to R:\input.
-# The factory never downloads audio; use files you own.
+# Use files you own.
 music_library:
   - C:/Users/you/Music
   # - D:/Music/FLAC
 
+# Optional shared Drive folder of your recordings. Enable Drive API and give
+# the service account below Viewer access. Independent of the Sheets switch.
+drive_folder_id: ""
+
 google_sheets:
-  enabled: false                     # false -> local queue.csv / corpus/library.csv are used
+  enabled: false                     # false -> local queue.csv / corpus/songbook.csv are used
   spreadsheet_id: ""                 # the long id in https://docs.google.com/spreadsheets/d/<ID>/edit
   credentials_file: credentials/google_service_account.json   # relative to R:\ (or absolute); a SECRET
   library_tab: Library

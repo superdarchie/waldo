@@ -13,7 +13,7 @@ def decode_to_wav(src: Path, dst: Path, sr: int = SR) -> None:
     """Decode any audio/video container to 16-bit stereo WAV at `sr` (first audio stream)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".tmp.wav")
-    cmd = [config.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+    cmd = [config.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file", "-i", str(src),
            "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(sr), "-c:a", "pcm_s16le", str(tmp)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 or not tmp.exists():
@@ -56,6 +56,11 @@ def new_song(media: str, title: str, artist: str, album: str | None = None, year
         shutil.copy2(src, dst)
     decode_to_wav(dst, p.decoded)
 
+    from rb3f.intake import embedded_lyrics, sidecars
+
+    nearby = sidecars(src)
+    cover = cover or nearby["cover"]
+    lyrics = lyrics or nearby["lyrics"]
     cover_rel = None
     if cover:
         c = Path(cover)
@@ -70,12 +75,9 @@ def new_song(media: str, title: str, artist: str, album: str | None = None, year
             raise SystemExit(f"lyrics file not found: {lp}")
         shutil.copy2(lp, p.root / "lyrics.txt")
         lyrics_source = "file"
-    else:
-        # convention: lyrics.txt next to the audio file
-        side = src.with_name("lyrics.txt")
-        if side.is_file():
-            shutil.copy2(side, p.root / "lyrics.txt")
-            lyrics_source = "file"
+    elif text := embedded_lyrics(src):
+        (p.root / "lyrics.txt").write_text(text, encoding="utf-8")
+        lyrics_source = "file"
 
     import soundfile as sf
 

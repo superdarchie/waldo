@@ -7,7 +7,13 @@ name = "rb3f"
 version = "0.1.0"
 description = "Rock Band 3 custom song factory (local audio -> PS3 custom)"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["pyyaml", "numpy", "mido", "mutagen", "rapidfuzz", "filelock", "imageio-ffmpeg", "soundfile"]
+
+[project.optional-dependencies]
+songbook = ["flask>=3.1", "waitress>=3", "qrcode>=8", "gspread>=6", "pillow"]
+
+[tool.setuptools.package-data]
+rb3f = ["web/*"]
 
 [project.optional-dependencies]
 vocal-comparison = ["swift-f0==0.3.0", "mir_eval>=0.8,<0.9", "rapidfuzz>=3",

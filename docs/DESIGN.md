@@ -6,8 +6,9 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
 
 ## 0. Ground rules
 
-- **Input is a local media file the user supplies** (`input/`). The factory does not download
-  recordings or lyrics. Lyrics come from a user-supplied `lyrics.txt` next to the audio, or from
+- **Input is a local media file the user supplies** (`input/`). Songbook can stage the user's
+  uploads or import files from an explicitly shared Drive folder before ingestion. Lyrics
+  come from a user-supplied file next to the audio, an embedded lyrics tag, or from
   speech recognition on the user's own file. Never print lyric text to stdout/logs/reports beyond
   counts and timings (lyrics live only in the song's own working files).
 - **Charts must be fun, not literal.** Rhythm follows what is audible in the instrument's stem;

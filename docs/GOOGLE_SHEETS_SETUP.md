@@ -1,8 +1,11 @@
 # Google Sheets setup (about 10 minutes, no coding)
 
 You will type songs into a Google Sheet and the factory will pick them up. Until you finish
-this guide the factory works from local files (`R:\queue.csv`, `R:\corpus\library.csv`) with
+this guide the factory works from local files (`R:\queue.csv`, `R:\corpus\songbook.csv`) with
 no Google account at all - you can skip this whole document if that is enough.
+
+[Open Songbook on your phone](../README.md) from anywhere with no Google setup.
+Install `.[songbook]` on the factory computer as described there before using these commands.
 
 Google changes its console now and then; if a label differs slightly, look for the closest match.
 (Wording below checked against Google's and gspread's docs in 2026.)
@@ -18,7 +21,7 @@ Google changes its console now and then; if a label differs slightly, look for t
    (or type "Google Sheets API" in the top search box).
 2. Click **Google Sheets API**, then **Enable**.
 
-(The Drive API is not required.)
+Only enable **Google Drive API** if you also want [imports from a shared folder](../README.md#optional-shared-google-drive).
 
 ## 3. Create a service account and a JSON key
 1. Menu > **IAM & Admin** > **Service Accounts**. Pick the `rb3-factory` project if asked.
@@ -69,20 +72,37 @@ R:\.venv\Scripts\python.exe -I -m rb3f sheets setup
 R:\.venv\Scripts\python.exe -I -m rb3f sheets sync-library
 ```
 `setup` creates the **Library** and **Request Queue** tabs (headers, frozen row, Status dropdown,
-colours) and is safe to re-run to repair them. `sync-library` lists your PS3 songs.
+colours). New columns are appended to the original layout. Use dedicated tabs with the standard
+column order. Setup manages their headers, filters, validation and conditional formatting.
+`sync-library` lists PS3 inventory and locally built packages.
 
 If you see "Spreadsheet not found", the sheet was not shared with the service account e-mail or
 the ID is wrong. If you see "Using local files ... instead of Google Sheets", read the reason in
 that line (not enabled, empty ID, or the key file is missing).
 
-## 8. Use it
-- On **Request Queue** type a **Song Title** and **Artist** (leave Status empty or pick `Queued`).
-  Optionally type a path or file name in **Audio File** to pick the file yourself, and set
-  **Target Vocals**.
-- The factory only builds from audio you own: it searches the `music_library` folders and
-  `R:\input` (tags first, then file names). If nothing matches, Status becomes `Needs audio`
-  and QA Summary says what was searched; drop the file in a folder and it is retried on the next poll.
-- Run the worker: `R:\.venv\Scripts\python.exe -I -m rb3f sheets poll` (add `--once` for one pass,
-  `--interval 60` to change the delay). `sheets queue` prints what is waiting.
-- Set a row back to `Queued` to retry an `Error` or `QA Failed` row. Do not sort the Request Queue
-  tab while the poller runs.
+## 8. Use the spreadsheet on your phone
+
+Share the spreadsheet with your roommate as an Editor. In the Google Sheets app, open
+**Request Queue** and add one row per song. Fill in **Song Title** and optionally **Artist** and leave
+**Status** blank or set it to `Queued`. Add new rows at the bottom. Keep the rows in place
+while a worker is running. Sort and filter **Library** freely between syncs.
+
+- **Mode** defaults to Song. Choose Song + MP3 for an extra copy, or Media for MP3 extraction
+  without lyrics or a chart. Enter an optional RB3 genre, a lead vocal gender and a maximum
+  voice count. Auto lets Waldo choose.
+- **Audio File** accepts an exact filename or a path inside a configured music folder or
+  `input/`. Leave it empty to search by tags and filename. Put shared recordings in a synced
+  music folder available to the computer. A missing file triggers **Needs audio**. The worker
+  retries on the next pass. Optional **Studio reference** links are for version review only.
+- **QA Summary** reports progress and errors. Set **Status** back to Queued to retry a failed
+  request after fixing the issue. **Built** means the package is ready for a separate installation.
+  Leave **Cloud request** unchanged for rows submitted through the hosted site.
+- In **Library**, filter **Harmony** by Yes, **Vocals** by count, or **Genre**, **Busiest**
+  and **Solos** by name. Grouped numbers read guitar, bass, drums, keys, vocals.
+
+Run one worker in the Waldo checkout. Start [connected Songbook](../README.md#connect-the-home-factory)
+to import hosted requests into the configured queue. Requests entered directly in Sheets stay
+in Sheets. For a local interface to the whole queue, use
+`R:\.venv\Scripts\python.exe -I -m rb3f sheets serve --lan`. For Sheets alone, run `R:\.venv\Scripts\python.exe -I -m rb3f sheets poll`
+(add `--once` for one pass). Check the terminal for **google** mode. When the computer is off,
+requests in Sheets wait for it to start again.

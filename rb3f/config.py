@@ -30,6 +30,7 @@ DEFAULTS: dict[str, Any] = {
     "audio": {"sample_rate": 44100, "min_lead_in_sec": 3.0, "tail_silence_sec": 4.0},
     "author": "RB3 Custom Factory",
     "music_library": [],          # folders searched for a queued song's audio file
+    "drive_folder_id": "",        # optional shared folder of user-provided files
     "google_sheets": {"enabled": False, "spreadsheet_id": "", "credentials_file": "credentials/google_service_account.json",
                       "library_tab": "Library", "queue_tab": "Request Queue"},
 }
