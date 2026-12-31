@@ -1143,7 +1143,7 @@ def test_harmony_note_across_touching_phrases_moves_the_boundary_or_is_trimmed()
     lead = [[100, 300, 60, "la", ""], [1600, 200, 62, "lo", ""]]
     h = [[800, 500, 64, "ah", ""]]
     assert TC.fit_boundaries(ph, lead, h) == (1, 0)
-    assert ph[0][0] + ph[0][1] >= 1300 + G // 2 - 1 and ph[1][0] == ph[0][0] + ph[0][1]
+    assert ph[0][0] + ph[0][1] == 1300 and ph[1][0] == ph[0][0] + ph[0][1]
     assert sum(ph[1]) == 2000
     # the lead sings on both sides of the boundary: the note is trimmed to its larger side
     ph = [[0, 1000], [1000, 1000]]
@@ -1257,3 +1257,38 @@ def test_whisper_loop_is_cut_to_the_sung_notes():
     kept, cut = AM.trim_loops(ws, lambda a, b: 6)
     assert len(kept) == 6 and cut == 14 and [AM.norm(w["w"]) for w in kept] == ["la", "lo"] * 3
     assert kept[-1]["t1"] <= ws[-1]["t1"] + 1e-6
+
+
+
+def test_moved_boundary_never_leaves_a_lead_note_before_its_phrase():
+    # regression (baby_its_cold_outside / evil_woman): phrases 1/64 apart, the next lead note right
+    # after the straddling harmony note - the old move put the next phrase start 15 ticks after it
+    G = TC.GAP
+    ph = [[0, 1000], [1000 + G, 1000]]
+    lead = [[100, 300, 60, "La", ""], [1300 + G, 200, 62, "Lo", ""]]
+    h = [[800, 500, 64, "ah", ""]]
+    TC.fit_boundaries(ph, lead, h)
+    for n in lead + h:
+        assert TC._enclosed(ph, n), (n, ph)
+    assert ph[0][0] + ph[0][1] <= ph[1][0]
+
+
+def test_enclose_notes_extends_or_pulls_markers_and_parts_keep_the_invariant():
+    ph = [[0, 1000], [1500, 1000]]
+    notes = [[900, 300, 60, "la", ""],          # runs past the end: the end grows
+             [1400, 200, 60, "Lo", ""],         # starts in the rest before a phrase: its start comes back
+             [2600, 100, 60, "lu", ""]]         # after the last phrase: that phrase grows
+    assert TC.enclose_notes(ph, notes) == (3, 0)
+    assert all(TC._enclosed(ph, n) for n in notes)
+    assert ph == [[0, 1200], [1400, 1300]]
+    # the conversion's output always satisfies it
+    lead_ph = [_phrase([_word("la", [_syl("la", 2.0 + k * 0.5, 2.4 + k * 0.5, 60)]) for k in range(8)]),
+               _phrase([_word("lo", [_syl("lo", 7.0 + k * 0.5, 7.4 + k * 0.5, 62)]) for k in range(8)])]
+    vj = _vj(lead_ph)
+    # a response held across the rest between the two lines (harmony across the boundary)
+    vj["backing"]["notes"] = [{"t": 5.6 + k * 0.5, "dur": 0.45, "pitch": 67, "conf": 0.8} for k in range(4)] +                              [{"t": 2.0 + k * 0.5, "dur": 0.4, "pitch": 64, "conf": 0.8} for k in range(16)]
+    parts, info = TC.parts_from_vocals(vj, TM120)
+    ph = parts["vocals"]["phrases"]
+    assert all(TC._enclosed(ph, n) for k in ("vocals", "harm1", "harm2", "harm3") if parts.get(k)
+               for n in parts[k]["notes"])
+    assert info["phrase_invariant_unresolved"] == 0

@@ -764,17 +764,19 @@ def fit_boundaries(phrases: list[list[int]], lead_notes: list[list], harm: list[
                 continue
             ends_p = max((m[0] + max(1, m[1]) for m in lead_notes if p[0] <= m[0] < x), default=p[0])
             starts_q = min((m[0] for m in lead_notes if q[0] <= m[0] < q[0] + q[1]), default=q[0] + q[1])
-            if b + GAP <= starts_q and b + GAP < q[0] + q[1]:       # move it after the note
-                nb = b + GAP // 2
-            elif a - GAP >= ends_p and a - GAP > p[0]:              # or before it
-                nb = a - GAP // 2
+            gap = q[0] - x                                          # the rest kept between the two
+            q_end = q[0] + q[1]
+            # new (end of p, start of q): every lead note stays inside its own phrase (q starts at
+            # or before its first note, p ends at or after its last) and the harmony note fits one
+            if b + gap <= starts_q and b + gap < q_end:             # move it after the note
+                new = (b, b + gap)
+            elif a - gap >= ends_p and a - gap > p[0]:              # or before it
+                new = (a - gap, a)
             else:
-                nb = None
-            if nb is not None:
-                gap = q[0] - x
-                p[1] = nb - p[0]
-                q[1] = q[0] + q[1] - (nb + gap)
-                q[0] = nb + gap
+                new = None
+            if new is not None:
+                p[1] = new[0] - p[0]
+                q[0], q[1] = new[1], q_end - new[1]
                 moved += 1
             elif x - GAP - a >= MIN_NOTE and x - a >= b - x:
                 n[1] = x - GAP - a
@@ -788,6 +790,75 @@ def fit_boundaries(phrases: list[list[int]], lead_notes: list[list], harm: list[
 
 
 def parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
+    """Pure conversion (no file access): vocals.json dict -> ({vocals, harm1?, harm2, harm3}, info).
+    Ends with the phrase invariant: every PART VOCALS / HARM1 / HARM2 / HARM3 note lies inside a
+    PART VOCALS (= HARM1) phrase marker (`enclose_notes`; the compiler and the validator reject
+    anything else), whatever note-timing step ran before."""
+    parts, info = _parts_from_vocals(vj, tempo_map)
+    lead = parts["vocals"]
+    notes = [n for k in ("vocals", "harm1", "harm2", "harm3") if parts.get(k) for n in parts[k]["notes"]]
+    info["phrase_invariant_fixed"], info["phrase_invariant_unresolved"] = enclose_notes(lead["phrases"], notes)
+    if parts.get("harm1") is not None:
+        parts["harm1"]["phrases"] = [list(x) for x in lead["phrases"]]      # HARM1 markers = PART VOCALS markers
+    for k in ("harm2", "harm3"):                   # anything still outside after that is dropped, never shipped
+        if parts.get(k) is not None:
+            parts[k]["notes"] = [n for n in parts[k]["notes"] if _enclosed(lead["phrases"], n)]
+            if not parts[k]["notes"]:
+                parts[k] = None
+    if info["phrase_invariant_unresolved"]:
+        print(f"[vocals] {info['phrase_invariant_unresolved']} notes could not be put inside a phrase marker")
+    return parts, info
+
+
+def _enclosed(phrases: list[list[int]], n: list) -> bool:
+    return any(s <= n[0] and n[0] + max(1, n[1]) <= s + d for s, d in phrases)
+
+
+def enclose_notes(phrases: list[list[int]], notes: list[list]) -> tuple[int, int]:
+    """Make every note sit inside one phrase marker ([tick, dur], sorted, in place). A note that
+    runs past its phrase end extends that end (never into the next phrase); one that starts in the
+    rest before a phrase pulls that phrase's start back to it (never into the previous one), else
+    extends the previous phrase over it. Where neither fits, the note is trimmed to its phrase
+    (kept >= MIN_NOTE). Returns (fixed, unresolved)."""
+    phrases.sort(key=lambda p: p[0])
+    fixed = bad = 0
+    for n in sorted(notes, key=lambda n: n[0]):
+        if not phrases or _enclosed(phrases, n):
+            continue
+        a, b = n[0], n[0] + max(1, n[1])
+        k = next((i for i, (s, d) in enumerate(phrases) if s <= a < s + d), None)
+        if k is not None:                                    # starts inside, runs past the end
+            nxt = phrases[k + 1][0] if k + 1 < len(phrases) else None
+            if nxt is None or b <= nxt:
+                phrases[k][1] = b - phrases[k][0]
+                fixed += 1
+            elif nxt - a >= MIN_NOTE:
+                n[1] = nxt - a - (GAP if nxt - GAP - a >= MIN_NOTE else 0)
+                fixed += 1
+            else:
+                bad += 1
+            continue
+        j = next((i for i, (s, _d) in enumerate(phrases) if s > a), None)          # next phrase
+        prv = (j - 1) if j is not None else len(phrases) - 1                         # previous one
+        opts = []                     # (cost, how): the note starts in a rest between phrases
+        if j is not None and b <= phrases[j][0] + phrases[j][1]:
+            opts.append((max(0, phrases[j][0] - b), "pull"))          # pull the next start back to it
+        if prv >= 0 and (j is None or b <= phrases[j][0]):
+            opts.append((a - (phrases[prv][0] + phrases[prv][1]), "extend"))   # extend the previous end
+        if not opts:
+            bad += 1
+            continue
+        _c, how = min(opts)
+        if how == "pull":
+            e = phrases[j][0] + phrases[j][1]
+            phrases[j][0], phrases[j][1] = a, e - a
+        else:
+            phrases[prv][1] = b - phrases[prv][0]
+        fixed += 1
+    return fixed, bad
+
+
+def _parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
     """Pure conversion (no file access): vocals.json dict -> ({vocals, harm2, harm3}, info)."""
     lead, meta, info = build_lead(vj, tempo_map)
     duet = any(hl.get("role") == "second_singer" for hl in vj.get("harmony_lines") or [])
