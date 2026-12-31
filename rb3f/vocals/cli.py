@@ -95,6 +95,12 @@ def cmd_compare(a):
         compare_song(slug, swift=a.swift, include=a.include, reference_midi=a.reference)
 
 
+def cmd_ab(a):
+    from rb3f.vocals.ab import run
+
+    return run(a)
+
+
 def cmd_models(a):
     from rb3f.vocals.model_files import install
 
@@ -103,6 +109,15 @@ def cmd_models(a):
 
 
 def register(sub):
+    p = sub.add_parser("vocals-ab", help="make isolated Original, Experimental and Consensus vocal packages")
+    p.add_argument("slugs", nargs="*", help="existing projects (default: little_talks where_you_are)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="check source projects without building")
+    mode.add_argument("--project-only", action="store_true", help="validate and write Onyx projects without packaging")
+    mode.add_argument("--guided", action="store_true", help="set up models, build, then offer PS3 installation")
+    mode.add_argument("--results", action="store_true", help="list synced Songbook feedback by version")
+    p.set_defaults(func=cmd_ab)
+
     p = sub.add_parser("vocals-models", help="install optional pinned inference models in models/vocal_lab")
     p.add_argument("models", nargs="+", choices=["rmvpe", "game", "some"],
                    help="GAME and SOME weights use CC BY-NC-SA 4.0")

@@ -1,5 +1,7 @@
 # Compare experimental vocals
 
+To play labeled copies on the PS3, use [Compare Vocals.cmd](VOCAL_AB.md). The commands below are for analysis only.
+
 Start with one solo and one duet you can sing from memory. Use local stems, a beat grid, an existing chart and, when available, your own corrected lyrics. See the [listening protocol and definitions](VOCALS_PLAYABILITY.md). All extra models are opt-in. Normal builds still use FCPE, contour segmentation and the existing harmony routing.
 
 ## Windows setup

@@ -1,0 +1,402 @@
+"""Build isolated, labelled vocal comparisons from local Waldo projects."""
+from __future__ import annotations
+
+from collections import Counter
+import csv
+import hashlib
+from importlib.util import find_spec
+import json
+from pathlib import Path
+import shutil
+import tempfile
+
+from rb3f import build, config, playtests, ps3, validate
+from rb3f.chart.overdrive import place_vocal_overdrive
+from rb3f.model import Chart
+from rb3f.vocals import check, model_files, pipeline, tochart
+from rb3f.vocals.ab_report import listening_sheet
+
+DEFAULTS = ("little_talks", "where_you_are")
+LABELS = ("A Original", "B Experimental", "C Consensus")
+EXPERIMENT = dict(note_model="game", octaves="range", talkies="conservative", harmony_routing="joint")
+CHART = "chart/chart.json"
+ANALYSIS = "analysis/vocals.json"
+
+
+class ComparisonError(RuntimeError):
+    pass
+
+
+def resolve(name):
+    """Prefer a precise project folder. Otherwise allow a unique normalized title."""
+    if not name or any(c in name for c in "/\\:") or name in (".", ".."):
+        raise ComparisonError("Use song folder names, without paths.")
+    direct = config.song_dir(name)
+    if (direct / "song.json").is_file():
+        matches = [direct]
+    else:
+        matches = []
+        for path in config.SONGS.glob("*/song.json"):
+            song = config.load_json(path)
+            if not song.get("vocal_test") and config.slugify(song.get("title", "")) == config.slugify(name):
+                matches.append(path.parent)
+    if not matches:
+        raise ComparisonError(f"{name}: no local project under {config.SONGS}. A PS3 inventory entry alone has no stems.")
+    if len(matches) > 1:
+        raise ComparisonError(f"{name}: specify a folder from {', '.join(p.name for p in matches)}.")
+    root = matches[0].resolve()
+    if root.parent != config.SONGS.resolve():
+        raise ComparisonError("Project must be inside songs.")
+    song = config.load_song(root.name)
+    if song.get("vocal_test") or not song.get("title") or not song.get("artist"):
+        raise ComparisonError(f"{root.name}: choose an original project with a title and artist.")
+    missing = [p for p in (CHART, "stems/vocals.wav", "analysis/beatgrid.json") if not (root / p).is_file()]
+    if missing:
+        raise ComparisonError(f"{root.name}: missing {', '.join(missing)}")
+    chart = Chart.load(root / CHART)
+    if "vocals" not in chart.parts or not chart.parts["vocals"].notes:
+        raise ComparisonError(f"{root.name}: no playable original vocals.")
+    return config.song_dir(root.name)
+
+
+def inputs(root):
+    song = config.load_song(root.name)
+    song.pop("stages", None)
+    cover = song.pop("cover", None)
+    names = [CHART, "lyrics.txt", "audio/mix.wav", "onyx/cover.png"]
+    names.extend(f"stems/{stem}.wav" for stem in (*build.STEMS, "vocals_lead", "vocals_backing"))
+    files = {name: root / name for name in names if (root / name).is_file()}
+    for path in (root / "analysis").glob("*.json"):
+        files["analysis/" + path.name] = path
+    if "onyx/cover.png" not in files and cover and (root / cover).is_file():
+        files["art/source" + Path(cover).suffix] = root / cover
+        song["cover"] = "art/source" + Path(cover).suffix
+    # Re-running the same comparison resumes it. Changed inputs get a new identity.
+    options = EXPERIMENT.copy()
+    # The measured ensemble pass lost words in this arrangement (VOCALS_NOTES §16.5).
+    if root.name == "where_you_are" or config.slugify(song["title"]) == "whereyouare":
+        options["ensemble"] = False
+    hashes = {k: build.sha256_file(p) for k, p in files.items()}
+    data = [1, root.name, song, hashes, options]
+    key = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return song, files, hashes, key, options
+
+
+def layout(chart):
+    return {k: v.to_json() for k, v in chart.parts.items() if k in playtests.PARTS}
+
+
+def listen_times(charts):
+    """Find passages with changed targets on a common 50 ms grid. Prefer B/C for a close comparison."""
+    tracks = []
+    for chart in charts:
+        tm = chart.tempo()
+        frames = {}
+        for part in playtests.PARTS:
+            lane = chart.parts.get(part)
+            if lane is None and part == "harm1" and any(
+                    k in chart.parts and chart.parts[k].notes for k in ("harm2", "harm3")):
+                lane = chart.parts["vocals"]  # standard harmony layouts mirror the lead
+            for n in lane.notes if lane else []:
+                start = round(tm.tick_to_sec(n.tick) * 20)
+                end = round(tm.tick_to_sec(n.tick + n.dur) * 20)
+                target = "speech" if n.pitch is None or set(n.flags or "") & set("#^") else n.pitch
+                for t in range(start, max(start + 1, end)):
+                    frames[part, t] = (target, t == start)
+        tracks.append(frames)
+    moments = {"solo": [], "harmonies": []}
+    for a, b in reversed(list(zip(tracks, tracks[1:]))):
+        counts = {k: Counter() for k in moments}
+        for key in a.keys() | b.keys():
+            if a.get(key) != b.get(key):
+                part, frame = key
+                counts["solo" if part == "vocals" else "harmonies"][frame // 200] += 1
+        for mode, bins in counts.items():
+            for window in sorted(bins, key=lambda w: (-bins[w], w)):
+                if window * 10 not in moments[mode]:
+                    moments[mode].append(window * 10)
+                    break
+    return moments
+
+
+def prepare(root, snapshot, label, reference):
+    song, files, hashes, key, experiment = snapshot
+    slug = f"vab{key[:12]}{label[0].lower()}"
+    dest = config.song_dir(slug)
+    title = f"{song['title']} ({label} {key[:4].upper()})"
+    if dest.exists():
+        saved = config.load_song(slug)
+        test = saved.get("vocal_test", {})
+        if (dest.is_symlink() or test.get("key") != key or saved.get("title") != title
+                or test.get("chart") != build.sha256_file(dest / CHART)):
+            raise ComparisonError(f"{slug}: existing folder conflicts with this comparison. Nothing overwritten.")
+        print(f"Reusing {title}")
+        return dest
+
+    print(f"Preparing {title}", flush=True)
+    # Stage privately and publish only complete copies. No links to editable source files.
+    with tempfile.TemporaryDirectory(dir=config.SONGS, prefix="vtmp") as temp:
+        folder = Path(temp)
+        for name, src in files.items():
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+            if build.sha256_file(target) != hashes[name]:
+                raise ComparisonError(f"{root.name}: an input changed while preparing the comparison.")
+        metadata = dict(song, slug=slug, song_id=ps3.allocate_song_id(), stages={})
+        # Keep the original title during lyric alignment so header stripping still works.
+        config.save_song(folder.name, metadata)
+        if label != LABELS[0]:
+            options = dict(experiment, pitch_tracker="fcpe" if label == LABELS[1] else "consensus")
+            pipeline.analyse(folder.name, out_path=folder / ANALYSIS, update_song=False, **options)
+            tochart.write_into_chart(folder.name)
+            metadata = config.load_song(folder.name)
+            metadata.update(options)
+            # A pitch experiment must not change the singer or backing mix.
+            if "vocal_gender" not in song:
+                metadata.pop("vocal_gender", None)
+        chart = Chart.load(folder / CHART)
+        if label != LABELS[0]:
+            # Re-evaluate OD at the new phrase boundaries, including HARM1.
+            place_vocal_overdrive(chart, chart.tempo())
+            chart.save(folder / CHART)
+        original = Chart.load(root / CHART)
+        for ch in (chart, original):
+            for k in playtests.PARTS:
+                ch.parts.pop(k, None)
+        if chart.to_json() != original.to_json():
+            raise ComparisonError(f"{title}: non-vocal chart data changed.")
+        metadata.update(title=title, vocal_test={"key": key, "label": label, "source": root.name,
+                                                "chart": build.sha256_file(folder / CHART)})
+        config.save_song(folder.name, metadata)
+        check.run(folder, png=False, reference=reference)
+        if dest.exists():
+            raise ComparisonError(f"{slug}: another process created the destination.")
+        folder.rename(dest)
+    return dest
+
+
+def require_qa(folder):
+    report = validate.validate(folder.name)
+    if report.get("ok") is not True or report.get("errors") != [] or build.qa_hard_errors(report):
+        raise ComparisonError(f"{folder.name}: {validate.qa_summary(report)}. See {folder / 'qa/report.json'}.")
+
+
+def package(folder, project_only):
+    slug = folder.name
+    song = config.load_song(slug)
+    receipt = folder / "dist/build.json"
+    if not receipt.exists():
+        require_qa(folder)
+        build.build(slug, magma="require", project_only=project_only, copy_to_dist=False)
+        if project_only:
+            return {}
+    info = config.load_json(receipt)
+    qa = config.load_json(folder / "qa/report.json")
+    if (qa.get("ok") is not True or qa.get("errors") != [] or build.qa_hard_errors(qa)
+            or info.get("magma") != "require" or info.get("pkg_file") != f"{slug}.pkg"
+            or info.get("slug") != slug or str(info["song_id"]) != str(song["song_id"])
+            or info["dta"].get("name") != song["title"] or not info.get("shortname") or not info.get("folder")
+            or info["sha256"] != build.sha256_file(folder / "dist" / info["pkg_file"])):
+        raise ComparisonError(f"{slug}: validation, label, identity or package changed. Installation blocked.")
+    chart = Chart.load(folder / CHART)
+    wanted = {"PART VOCALS"} | {k.upper() for k in ("harm1", "harm2", "harm3")
+                                if k in chart.parts and chart.parts[k].notes}
+    if wanted & {"HARM2", "HARM3"}:
+        wanted.add("HARM1")  # midi_io mirrors PART VOCALS when no explicit HARM1 is present
+    if not wanted.issubset(info.get("roundtrip_tracks", ())):
+        raise ComparisonError(f"{slug}: a vocal track is missing from the packaged MIDI.")
+    return info
+
+
+def check_collisions(packages, inventory):
+    """Never treat one matching field as proof a package is ours."""
+    for index, info in enumerate(packages):
+        for other in [*inventory, *packages[:index]]:
+            for field in ("song_id", "shortname", "folder"):
+                if str(info[field]).casefold() == str(other.get(field)).casefold():
+                    raise ComparisonError(f"{info['slug']}: {field} {info[field]} already used. Nothing overwritten.")
+
+
+def compare(roots, project_only=False):
+    rows, packages = [], []
+    for root in roots:
+        snapshot = inputs(root)
+        original = config.load_json(root / ANALYSIS, default={})
+        if snapshot[0].get("duet") is True:
+            original.setdefault("summary", {})["duet"] = {"detected": True}
+        reference = check.ReferenceTracks(root, original)
+        charts = []
+        seen = {}
+        for label in LABELS:
+            folder = prepare(root, snapshot, label, reference)
+            chart = Chart.load(folder / CHART)
+            charts.append(chart)
+            report = config.load_json(folder / "qa/vocals/check.json")
+            if report["chart_vocals_hash"] != check.vocals_hash(chart):
+                raise ComparisonError(f"{folder.name}: stale vocal check.")
+            pm = report["playability"]
+            song = config.load_song(folder.name)
+            signature = json.dumps(layout(chart), sort_keys=True)
+            same = seen.get(signature)
+            info = {}
+            if same:
+                print(f"{label} matches {same}. Skipping duplicate package.")
+            else:
+                seen[signature] = label
+                info = package(folder, project_only)
+                if info:
+                    packages.append(info)
+            rows.append(dict(source=root.name, song=snapshot[0]["title"], artist=song["artist"],
+                             version=label, title=song["title"], slug=folder.name,
+                             song_id=song["song_id"], same_as=same,
+                             package=f"songs/{folder.name}/dist/{info['pkg_file']}" if info else None,
+                             parts=sum(bool(getattr(chart.parts.get(k), "notes", []))
+                                       for k in ("vocals", "harm2", "harm3")),
+                             missed_s=pm["voiced_without_note_s"], recall=pm["octave_folded_voiced_recall"],
+                             three_part_s=report["harmony_counts"]["three_part_s"]))
+        moments = listen_times(charts)
+        for row in rows[-len(LABELS):]:
+            for mode, times in moments.items():
+                row[mode + "_at"] = " / ".join(f"{t // 60}:{t % 60:02d}" for t in times)
+            path = config.song_dir(row["slug"]) / "qa/vocals/check.json"
+            saved = config.load_json(path)
+            saved["comparison_times"] = sorted(set(moments["solo"] + moments["harmonies"]))
+            config.save_json(path, saved)
+    # Include builds that have never been installed, even if the SONG ID changed since packaging.
+    batch = {p["slug"] for p in packages}
+    others = [config.load_json(p) for p in config.SONGS.glob("*/dist/build.json") if p.parents[1].name not in batch]
+    check_collisions(packages, others)
+    other_ids = [{"song_id": config.load_json(p).get("song_id")} for p in config.SONGS.glob("*/song.json")
+                 if p.parent.name not in batch]
+    check_collisions(packages, other_ids)
+    cached = config.load_json(config.CORPUS / "library.json", default=[])
+    check_collisions(packages, [r for r in cached if not any(same_identity(p, r) for p in packages)])
+    return rows, packages
+
+
+def same_identity(info, row):
+    return all(str(info[field]) == str(row.get(field)) for field in ("folder", "shortname", "song_id"))
+
+
+def install(packages, con):
+    """Preflight the entire batch, then serialize normal, verified, non-replacing installs."""
+    settings = config.load_config()["ps3"]
+    usrdir = settings["game_dir"] + "/USRDIR"
+    ps3.check_xmb(con)
+    inventory, errors = ps3.scan_library(con, usrdir)
+    if errors or not inventory:
+        raise ComparisonError("Cannot verify the PS3 library. Check webMAN FTP and sync Songbook first.")
+    pending = []
+    for info in packages:
+        slug = info["slug"]
+        folder = config.song_dir(slug)
+        song = config.load_song(slug)
+        if any(same_identity(info, row) for row in inventory):
+            if not song.get("stages", {}).get("deploy", {}).get("done"):
+                raise ComparisonError(f"{slug}: existing PS3 entry. Verify the previous install before retrying.")
+            print(f"Already installed, leaving {song['title']} alone.")
+            continue
+        if (not (folder / "dist/build.json").exists() or package(folder, False) != info
+                or build.sha256_file(folder / CHART) != song["vocal_test"]["chart"]):
+            raise ComparisonError(f"{slug}: comparison changed after preparation.")
+        pkg = folder / "dist" / info["pkg_file"]
+        actual = build.inspect_pkg(pkg)
+        if not same_identity(info, actual) or actual["dta"]["name"] != song["title"]:
+            raise ComparisonError(f"{slug}: package metadata differs from the comparison.")
+        path = settings["packages_dir"] + "/" + pkg.name
+        if (con.exists_dir(usrdir + "/" + info["folder"]) or con.size(path) is not None
+                or con.size(path + ".part") is not None):
+            raise ComparisonError(f"{slug}: an existing folder or pending upload would be overwritten.")
+        pending.append(info)
+    check_collisions(pending, inventory)
+    if pending:
+        ps3.check_xmb(con, need_mb=sum(p["pkg_size"] for p in pending) * 3 / 1e6 + 50)
+    for info in pending:
+        result = ps3.deploy(info["slug"], con=con)
+        if not result.get("installed"):
+            raise ComparisonError(f"{info['slug']}: installation could not be confirmed.")
+        print(f"Verified {info['dta']['name']}")
+
+
+def report(rows):
+    path = config.DIST / "vocal-tests" / "comparison.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@"))
+                             else v for k, v in row.items()})
+            result = f"same as {row['same_as']}" if row["same_as"] else row["package"] or "project only"
+            print(f"{row['title']}  |  Vocal parts {row['parts']}  |  {row['missed_s']}s missed  |  {result}")
+            if row["version"] == LABELS[-1]:
+                print(f"  Solo  {row['solo_at'] or 'no target changes'}"
+                      f"  |  Harmonies  {row['harmonies_at'] or 'no target changes'}")
+    html = path.with_suffix(".html")
+    html.write_text(listening_sheet(rows), encoding="utf-8")
+    print(f"Open {html} for the side-by-side comparison. Data saved in {path}.")
+
+
+def results(roots):
+    for root in roots:
+        print(config.load_song(root.name)["title"])
+        for path in sorted(config.SONGS.glob("vab*/dist/build.json")):
+            folder = path.parents[1]
+            song = config.load_song(folder.name)
+            if (song.get("vocal_test") or {}).get("source") != root.name:
+                continue
+            flags = playtests.for_song(folder)
+            print(f"  {song['title']}  |  {len(flags)} saved moments")
+            revision = check.vocals_hash(Chart.load(folder / CHART))
+            for flag in sorted(flags, key=lambda r: r["at_s"]):
+                minutes, seconds = divmod(flag["at_s"], 60)
+                note = "" if flag["revision"] == revision else " (different or unknown chart)"
+                print(f"    {minutes}:{seconds:02d}  {flag['part']}  {flag['issue']}{note}")
+
+
+def run(args):
+    from filelock import FileLock, Timeout
+
+    try:
+        roots = [resolve(name) for name in (args.slugs or DEFAULTS)]
+        if len(set(roots)) != len(roots):
+            raise ComparisonError("Select each project only once.")
+        if args.results:
+            results(roots)
+            return 0
+        for root in roots:
+            song = config.load_song(root.name)
+            print(f"{root.name}  |  {song['title']} by {song['artist']}  |  {', '.join(LABELS)}")
+        if args.plan:
+            return 0
+        with FileLock(str(config.ROOT / "queue.worker.lock"), timeout=0):
+            if not args.project_only and not config.ONYX.is_file():
+                raise ComparisonError(f"Use the Windows factory checkout with Onyx and Magma at {config.ONYX}.")
+            if find_spec("swift_f0") is None:
+                raise ComparisonError("Install Waldo's vocal-comparison extra first.")
+            for model in ("game", "rmvpe"):
+                if args.guided:
+                    model_files.install(model)
+                model_files.require(model)
+            rows, packages = compare(roots, args.project_only)
+            report(rows)
+            if not packages or not args.guided:
+                return 0
+            print("Leave the PS3 on the XMB. Originals will not be replaced.")
+            ip = config.load_config()["ps3"]["ip"]
+            confirm = input(f"Type INSTALL to install up to {len(packages)} test packages on {ip}, or press Enter to stop: ")
+            if confirm.strip() == "INSTALL":
+                con = ps3.open_console(args)
+                try:
+                    install(packages, con)
+                finally:
+                    con.close()
+            else:
+                print("Saved locally. No console connection made.")
+        return 0
+    except Timeout:
+        print("Close the running Songbook factory window before building comparisons. Restart it afterward.")
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError, EOFError) as exc:
+        print(f"Comparison stopped. {exc}")
+    return 1

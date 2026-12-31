@@ -1,0 +1,280 @@
+"""Offline vocal package rehearsal with original test signals. No remote console access."""
+import csv
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from rb3f import build, catalog, config, playtests, ps3
+from rb3f.chart.pipeline import build_chart
+from rb3f.cli import main
+from rb3f.model import Chart, Span, VocalNote, VocalPart
+from rb3f.vocals import ab, check, pipeline
+import test_pipeline_fixture as fixture
+
+
+def source(slug, title):
+    root = fixture.make_song(config.SONGS, slug)
+    song = config.load_song(slug)
+    song.update(title=title, song_id=1950000000 + len(list(config.SONGS.iterdir())))
+    config.save_song(slug, song)
+    build_chart(slug, log=lambda *a: None)
+    chart = Chart.load(root / ab.CHART)
+    phrase = Span(4500, 3100)
+    chart.parts["vocals"] = VocalPart(notes=[VocalNote(4800, 1000, 57, "la")],
+                                    phrases=[phrase], overdrive=[phrase])
+    chart.save(root / ab.CHART)
+    (root / "stems").mkdir()
+    t = np.arange(18 * 16000) / 16000
+    wave = (t >= 5) * (t < 6) * np.sin(2*np.pi*220*t) * .3
+    sf.write(root / "stems/vocals.wav", wave, 16000)
+    (root / "lyrics.txt").write_text("private", encoding="utf8")
+    return root
+
+
+def synthetic_analysis(slug, out_path, update_song, **options):
+    assert not update_song and slug.startswith("vtmp")
+    assert options["note_model"] == "game" and options["harmony_routing"] == "joint"
+    if config.load_song(slug)["title"] == "Where You Are":
+        assert options["ensemble"] is False
+    pitch = 58 if options["pitch_tracker"] == "fcpe" else 59
+    syl = dict(t0=5., t1=6., text="la", pitch=pitch, voiced=True)
+    w = dict(t0=5., t1=6., text="la", syllables=[syl])
+    phrase = dict(t0=5., t1=6., words=[w], spoken=False)
+    vj = dict(lead={"phrases": [phrase]}, backing={"notes": []}, summary=options)
+    config.save_json(out_path, vj)
+    return vj
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    for key in ("SONGS", "DIST", "CORPUS"):
+        monkeypatch.setattr(config, key, tmp_path / key.lower())
+    monkeypatch.setattr(fixture, "FORM", [("verse", 2, 1, .65), ("chorus", 2, 2, .9)])
+    monkeypatch.setattr(pipeline, "analyse", synthetic_analysis)
+    def judge(wave):
+        midi = np.full(len(wave) // 160, np.nan)
+        midi[500:600] = 57
+        return {"midi": midi, "voiced": np.isfinite(midi)}
+    monkeypatch.setattr(check, "crepe_track", judge)
+    monkeypatch.setattr(ab, "find_spec", lambda name: True)
+    monkeypatch.setattr(ab.model_files, "require", lambda name: None)
+    return [source("little_talks", "Little Talks"), source("whereyouare_cast", "Where You Are")]
+
+
+def test_projects_and_model_controls(home, monkeypatch, capsys):
+    def snapshot():
+        return {p: build.sha256_file(p) for root in home for p in root.rglob("*") if p.is_file()}
+    before = snapshot()
+    assert main(["vocals-ab", "--plan"]) == 0
+    assert main(["vocals-ab", "--project-only"]) == 0
+    assert "private" not in capsys.readouterr().out
+    assert snapshot() == before
+    summary = (config.DIST / "vocal-tests/comparison.csv").read_text(encoding="utf-8-sig")
+    assert "private" not in summary and len(list(csv.DictReader(summary.splitlines()))) == 6
+    sheet = (config.DIST / "vocal-tests/comparison.html").read_text(encoding="utf-8")
+    assert sheet.count("<table>") == 2 and "private" not in sheet
+    assert all(("<h2>" + title + "</h2>") in sheet for title in ("Little Talks", "Where You Are"))
+    assert "0:00" in sheet and "100.0%" in sheet
+    projects = list(config.SONGS.glob("vab*/song.json"))
+    ids = set()
+    for path in projects:
+        folder = path.parent
+        data = config.load_json(path)
+        ids.add(data["song_id"])
+        root = config.song_dir(data["vocal_test"]["source"])
+        assert (folder / "onyx/notes.mid").is_file() and (folder / "onyx/song.yml").is_file()
+        assert config.load_json(folder / "qa/report.json")["ok"]
+        assert not (folder / "dist/build.json").exists()
+        chart = Chart.load(folder / ab.CHART)
+        original = Chart.load(root / ab.CHART)
+        assert chart.parts["guitar"] == original.parts["guitar"]
+        assert build.sha256_file(folder / "stems/vocals.wav") == build.sha256_file(root / "stems/vocals.wav")
+        assert chart.parts["vocals"].notes[0].pitch == 57 + ab.LABELS.index(data["vocal_test"]["label"])
+        assert playtests.phone_fields({"slug":folder.name})["quality"]["review_times"][0] == 0
+    assert len(ids) == 6 and min(ids) > 1950000002
+    monkeypatch.setattr(pipeline, "analyse", lambda *a, **kw: pytest.fail("should resume"))
+    assert main(["vocals-ab", "--project-only"]) == 0
+    assert len(list(config.SONGS.glob("vab*"))) == 6
+    assert snapshot() == before
+
+
+def test_skip_identical_and_reject_changes(home, monkeypatch):
+    def identical(*a, **kw):
+        kw["pitch_tracker"] = "fcpe"
+        return synthetic_analysis(*a, **kw)
+    monkeypatch.setattr(pipeline, "analyse", identical)
+    rows, packages = ab.compare(home[:1], project_only=True)
+    assert not packages and rows[-1]["same_as"] == "B Experimental"
+    rows[0]["song"] = "<script>bad</script>"
+    rows[0]["recall"] = None
+    sheet = ab.listening_sheet(rows)
+    assert "Same as B" in sheet and "&lt;script&gt;" in sheet and "<script>" not in sheet
+    folder = config.song_dir(rows[0]["slug"])
+    (folder / ab.CHART).write_text("{}")
+    with pytest.raises(ab.ComparisonError, match="conflicts"):
+        ab.compare(home[:1], project_only=True)
+
+
+def test_refuse_ambiguous_titles_and_invalid_charts(home, monkeypatch):
+    config.save_song("alt", dict(title="Where You Are", artist="Alternate"))
+    with pytest.raises(ab.ComparisonError, match="specify a folder"):
+        ab.resolve("where_you_are")
+    with pytest.raises(ab.ComparisonError):
+        ab.resolve("../little_talks")
+    monkeypatch.setattr(build, "build", lambda *a, **kw: pytest.fail("must stop before building"))
+    chart = Chart.load(home[0] / ab.CHART)
+    chart.parts.pop("drums")
+    chart.save(home[0] / ab.CHART)
+    with pytest.raises(ab.ComparisonError, match="part_missing"):
+        ab.compare(home[:1], project_only=True)
+
+
+def test_listen_times_distinguish_parts():
+    a = Chart(parts={"vocals": VocalPart(notes=[VocalNote(23040, 1000, 57, "la")])})
+    a.parts["harm1"] = VocalPart(notes=[VocalNote(23040, 1000, 57, "la")])
+    b = a.copy()
+    b.parts["vocals"].notes = [VocalNote(23040, 1000, 58, "la")]
+    c = b.copy()
+    c.parts["harm2"] = VocalPart(notes=[VocalNote(47040, 700, 60, "la")])
+    assert ab.listen_times([a, b, c]) == {"solo": [20], "harmonies": [40]}
+
+
+class FixturePackage:
+    """Test transport with only the package container substituted by a DTA file."""
+    def __init__(self, path):
+        self.f = path.open("rb")
+        self.folder = "O" + path.stem.upper()
+        self.content_id = "UP8802-BLUS30463_00-" + self.folder
+
+    def items(self):
+        return [dict(name=f"USRDIR/{self.folder}/songs/songs.dta", offset=0, size=len(self.f.read()),
+                     overwrite=True, is_dir=False)]
+
+    def read_data(self, offset, length):
+        self.f.seek(offset)
+        return self.f.read(length)
+
+
+def fake_build(slug, **options):
+    assert options == {"project_only":False, "magma":"require", "copy_to_dist":False}
+    song = config.load_song(slug)
+    folder = "O" + slug.upper()
+    dta = f'({slug} (name "{song["title"]}") (artist "Test Band") (song_id {song["song_id"]}) (rank (vocals 150)))'
+    out = config.song_dir(slug) / "dist"
+    out.mkdir()
+    pkg = out / f"{slug}.pkg"
+    pkg.write_bytes(dta.encode())
+    config.save_json(out / "build.json", dict(slug=slug, folder=folder, shortname=slug,
+                     pkg_file=pkg.name, pkg_size=pkg.stat().st_size, sha256=build.sha256_file(pkg),
+                     magma="require", song_id=song["song_id"], roundtrip_tracks=["PART VOCALS"],
+                     dta=dict(name=song["title"],rank=dict(vocals=150))))
+    config.mark_stage(slug, "build")
+
+
+@pytest.fixture
+def simulated(home, monkeypatch):
+    monkeypatch.setattr(build, "build", fake_build)
+    monkeypatch.setattr(build, "inspect_pkg", lambda p: config.load_json(p.parent / "build.json"))
+    monkeypatch.setattr(ps3, "_pkg_module", lambda: SimpleNamespace(Pkg=FixturePackage))
+    monkeypatch.setattr(ps3.time, "sleep", lambda n: None)
+    console = ps3.LocalConsole(config.ROOT / "fake")
+    original = console.root / "dev_hdd0/game/BLUS30463/USRDIR/MAIN/songs/songs.dta"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b'(main (name "Existing") (song_id 1950000001))')
+    return console, original
+
+
+def test_install_on_simulator_and_keep_feedback_separate(home, simulated, capsys):
+    con, old = simulated
+    before = old.read_bytes()
+    rows, packages = ab.compare(home)
+    assert len(packages) == 6 and len({i["song_id"] for i in packages}) == 6
+    ab.install(packages, con)
+    assert old.read_bytes() == before
+    records = [r for r in catalog.records() if r.get("slug")]
+    assert len(records) == 6 and all(r["state"] == "Installed" for r in records)
+    assert {r["title"] for r in rows} == {r["title"] for r in records}
+    fields = [playtests.phone_fields(r) for r in records]
+    assert len({f["play_id"] for f in fields}) == 6
+    playtests.add([dict(song=fields[1]["play_id"], revision=fields[1]["revision"], part="vocals",
+                        issue="handoff", at_s=5)])
+    assert not playtests.for_song(config.song_dir(records[0]["slug"]))
+    capsys.readouterr()
+    ab.results(home)
+    assert capsys.readouterr().out.count("0:05  vocals  handoff") == 1
+    _, resumed = ab.compare(home)
+    ab.install(resumed, con)
+    assert len([url for url in con.http_log if url.startswith("/install.ps3/")]) == 6
+
+
+def test_preflight_checks_last_item_before_first_upload(home, simulated):
+    con, old = simulated
+    _, packages = ab.compare(home[:1])
+    last = packages[-1]
+    before = old.read_bytes()
+    old.write_bytes(f'(other (name "Other") (song_id {last["song_id"]}))'.encode())
+    with pytest.raises(ab.ComparisonError, match="already used"):
+        ab.install(packages, con)
+    old.write_bytes(before)
+    folder = config.song_dir(last["slug"])
+    config.save_json(folder / "qa/report.json", {"ok":False,"errors":["problem"]})
+    with pytest.raises(ab.ComparisonError, match="validation"):
+        ab.install(packages, con)
+    config.save_json(folder / "qa/report.json", {"ok":True,"errors":[]})
+    (folder / "dist" / last["pkg_file"]).write_bytes(b"changed")
+    with pytest.raises(ab.ComparisonError, match="package changed"):
+        ab.install(packages, con)
+    assert not any(path.startswith("/install") for path in con.http_log)
+    assert not list((con.root / "dev_hdd0/packages").iterdir())
+
+
+@pytest.mark.parametrize("key", ["folder", "shortname", "song_id"])
+def test_each_id_is_independently_checked(key):
+    p = dict(slug="test", song_id=1950000042, folder="O123", shortname="s123")
+    with pytest.raises(ab.ComparisonError, match=key):
+        ab.check_collisions([p], [{key:str(p[key]).lower()}])
+
+
+def test_guided_decline_never_opens_console_and_checks_worker_lock(home, simulated, monkeypatch):
+    from filelock import FileLock
+    monkeypatch.setattr(config, "ONYX", home[0] / "song.json")
+    monkeypatch.setattr(ab.model_files, "install", lambda name: None)
+    monkeypatch.setattr(ps3, "open_console", lambda *a: pytest.fail("unexpected connection"))
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    with FileLock(str(config.ROOT / "queue.worker.lock")):
+        assert main(["vocals-ab", "--guided", "little_talks"]) == 1
+        assert not list(config.SONGS.glob("vab*"))
+    assert main(["vocals-ab", "--guided", "little_talks"]) == 0
+    output = config.DIST / "vocal-tests/comparison.csv"
+    assert output.is_file() and len(list(config.SONGS.glob("vab*/dist/*.pkg"))) == 3
+    con, _ = simulated
+    monkeypatch.setattr(ps3, "open_console", lambda args: con)
+    monkeypatch.setattr("builtins.input", lambda prompt: "INSTALL")
+    assert main(["vocals-ab", "--guided", "little_talks"]) == 0
+    assert len([url for url in con.http_log if url.startswith("/install.ps3/")]) == 3
+
+
+def test_fail_if_packaged_midi_lost_vocals(home, simulated, monkeypatch):
+    def missing(slug, **options):
+        fake_build(slug, **options)
+        path = config.song_dir(slug) / "dist/build.json"
+        config.save_json(path, dict(config.load_json(path), roundtrip_tracks=["EVENTS"]))
+    monkeypatch.setattr(build, "build", missing)
+    with pytest.raises(ab.ComparisonError, match="track is missing"):
+        ab.compare(home[:1])
+
+
+def test_mirrored_harm1_required_in_package(home):
+    root = home[0]
+    chart = Chart.load(root / ab.CHART)
+    chart.parts["harm2"] = chart.parts["vocals"]
+    chart.save(root / ab.CHART)
+    fake_build(root.name, project_only=False, magma="require", copy_to_dist=False)
+    receipt = root / "dist/build.json"
+    config.save_json(receipt, dict(config.load_json(receipt), roundtrip_tracks=["PART VOCALS", "HARM2"]))
+    config.save_json(root / "qa/report.json", {"ok": True, "errors": []})
+    with pytest.raises(ab.ComparisonError, match="track is missing"):
+        ab.package(root, False)

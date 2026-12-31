@@ -52,8 +52,9 @@ def _quality(chart, stamp, files):
             continue
         if not numbers["voiced_s"]:
             continue
-        times = [int(w["t0"]) for w in report.get("windows", []) if w.get("flags")]
-        summary["quality"] = dict(numbers, review_times=times[:6])
+        times = [t for t in report.get("comparison_times", []) if type(t) is int and 0 <= t <= 86400]
+        times.extend(int(w["t0"]) for w in report.get("windows", []) if w.get("flags"))
+        summary["quality"] = dict(numbers, review_times=list(dict.fromkeys(times))[:6])
         break
     return summary
 
