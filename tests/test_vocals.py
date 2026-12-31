@@ -1165,3 +1165,95 @@ def test_harm3_above_harm2_in_a_phrase_swaps_parts():
     h3 = [[200, 100, 67, "la", ""], [1200, 100, 65, "lo", ""]]
     assert TC.order_harmonies(h2, h3, [(0, 900), (900, 1900)]) == 1
     assert [n[2] for n in h2] == [67, 70] and [n[2] for n in h3] == [60, 65]
+
+
+# ----------------------------------------------------------------------------- two recognisers (asrmerge)
+def _ww(toks, t=1.0, d=0.3, p=0.9):
+    return [{"w": " " + x, "t0": round(t + i * d, 3), "t1": round(t + i * d + d * 0.9, 3), "p": p} for i, x in enumerate(toks)]
+
+
+def test_whisper_loop_needs_more_words_than_the_audio_holds():
+    from rb3f.vocals import asrmerge as AM
+
+    toks = ["la", "lo"] * 6 + ["nu"]
+    assert AM.loop_runs(toks) == [(0, 12)]
+    ws = _ww(toks, d=0.1)
+    assert AM.whisper_loops(ws, lambda a, b: 2) == set(range(12))        # 12 words, 2 sung notes: a loop
+    assert AM.whisper_loops(ws, lambda a, b: 12) == set()                # a real refrain: kept
+    assert AM.loop_runs(["la", "lo", "nu", "li"]) == []
+
+
+def test_merge_clip_prefers_qwen_text_with_whisper_times_and_flags():
+    from rb3f.vocals import asrmerge as AM
+
+    wh = _ww(["ka", "lo", "mi", "nu"], t=1.0)
+    qw = _ww(["ka", "la", "mi", "nu"], t=5.0, p=0.8)                     # Qwen times are estimates
+    out, st = AM.merge_clip(wh, qw, False, set(), 0.0, 10.0)
+    assert [AM.norm(w["w"]) for w in out] == ["ka", "la", "mi", "nu"]
+    assert [w["agree"] for w in out] == [True, False, True, True]
+    assert out[0]["t0"] == wh[0]["t0"] and out[2]["t0"] == wh[2]["t0"]  # anchored on Whisper's times
+    assert wh[0]["t1"] <= out[1]["t0"] < out[2]["t0"] and out[1].get("t_est")
+    assert st["agree"] == 3 and st["flagged"] == 1
+
+
+def test_merge_clip_uses_whisper_for_a_collapsed_refrain_and_repetition_fix():
+    from rb3f.vocals import asrmerge as AM
+
+    wh = _ww(["ka", "lo", "mi", "mi", "mi", "mi", "mi", "nu"])
+    qw = _ww(["ka", "lo", "nu"])
+    out, st = AM.merge_clip(wh, qw, False, set(), 0.0, 10.0)
+    assert len(out) == 8 and st["deletion_runs"] == 1 and st["from_whisper"] == 5
+    out, st = AM.merge_clip(wh, qw, True, set(), 0.0, 10.0)               # Qwen's collapse fired
+    assert len(out) == 8 and all(w["src"] == "whisper" for w in out) and st["agree"] == 3
+    loops = set(range(2, 7))                                              # ... unless Whisper looped there
+    out, st = AM.merge_clip(wh, qw, False, loops, 0.0, 10.0)
+    assert [AM.norm(w["w"]) for w in out] == ["ka", "lo", "nu"]
+
+
+def test_merge_keeps_whisper_segments_and_passes_qwen_words_through_the_filter():
+    from rb3f.vocals import asrmerge as AM
+    from rb3f.vocals import words as W
+
+    whisper = {"clips": [[0.0, 10.0], [10.0, 20.0]],
+               "segments": [{"t0": 1.0, "t1": 3.0, "clip": 0, "avg_logprob": -1.6, "no_speech_prob": 0.1,
+                             "compression_ratio": 1.2, "words": _ww(["ka", "lo"], t=1.0)},
+                            {"t0": 3.0, "t1": 6.0, "clip": 0, "avg_logprob": -0.2, "no_speech_prob": 0.1,
+                             "compression_ratio": 1.2, "words": _ww(["mi", "nu"], t=3.2)}]}
+    qwen = {"clips": whisper["clips"], "segments": [
+        {"clip": 0, "t0": 0.0, "t1": 10.0, "repetition_fixed": False, "words": _ww(["ka", "le", "mi", "nu"], t=4.0)},
+        {"clip": 1, "t0": 10.0, "t1": 20.0, "repetition_fixed": False, "words": _ww(["so", "fa"], t=12.0)}]}
+    res, st = AM.merge(whisper, qwen, lambda a, b: 10)
+    assert [len(s["words"]) for s in res["segments"]] == [2, 2, 2]       # clip 1: a segment from Qwen alone
+    ws = W.words_from_asr(res)
+    assert len(ws) == 6                                                  # the low-logprob segment is not dropped
+    assert [w.get("agree") for w in ws] == [True, False, True, True, False, False]
+    assert st["flagged"] == 3 and st["agree"] == 3
+
+
+def test_flagged_windows_and_missing_second_recogniser(tmp_path, monkeypatch):
+    from rb3f.vocals import asr, asrmerge as AM
+
+    ws = [{"t0": float(t), "t1": t + 0.3, "agree": t % 3 != 0 or t > 30} for t in range(60)]
+    win = AM.flagged_windows(ws, min_share=0.3)
+    assert win and win[0][0] == 0.0 and all(w[1] <= 40.0 for w in win)
+    monkeypatch.setattr(asr, "asr2_paths", lambda: (tmp_path / "missing.exe", tmp_path / "nomodel"))
+    assert asr.transcribe_qwen(None, np.zeros(16000, dtype=np.float32), [[0.0, 1.0]]) is None
+
+
+def test_merge_places_clipless_whisper_segments_by_time():
+    from rb3f.vocals import asrmerge as AM
+
+    whisper = {"clips": [[0.0, 10.0]], "segments": [{"t0": 1.0, "t1": 3.0, "avg_logprob": -0.2,
+                                                       "words": _ww(["ka", "lo"], t=1.0)}]}
+    qwen = {"segments": [{"clip": 0, "words": _ww(["ka", "lo"], t=6.0)}]}
+    res, st = AM.merge(whisper, qwen, lambda a, b: 10)
+    assert st["agree"] == 2 and res["segments"][0]["words"][0]["t0"] == 1.0
+
+
+def test_whisper_loop_is_cut_to_the_sung_notes():
+    from rb3f.vocals import asrmerge as AM
+
+    ws = _ww(["la", "lo"] * 10, d=0.1)
+    kept, cut = AM.trim_loops(ws, lambda a, b: 6)
+    assert len(kept) == 6 and cut == 14 and [AM.norm(w["w"]) for w in kept] == ["la", "lo"] * 3
+    assert kept[-1]["t1"] <= ws[-1]["t1"] + 1e-6

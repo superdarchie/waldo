@@ -265,6 +265,15 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
     if xb is not None and any(ch.parts.get(k) is not None for k in ("harm2", "harm3")):
         rep["harmony"] = check_harmony(ch, tm, crepe_track(xb))
     rep["chart_vocals_hash"] = vocals_hash(ch)
+    vjp = song_dir / "analysis" / "vocals.json"
+    if vjp.exists():                       # words the two recognisers read differently (no lyrics.txt)
+        agr = (json.loads(vjp.read_text(encoding="utf-8")).get("summary") or {}).get("asr_agreement") or {}
+        if agr:
+            rep["recognisers"] = {"flagged_share": agr.get("charted_flagged_share"),
+                                  "doubtful_windows": agr.get("doubtful_windows") or []}
+            for t0, t1, sh, n in rep["recognisers"]["doubtful_windows"]:
+                log(f"vocal check: words doubtful at {t0:.0f}-{t1:.0f} s ({sh:.0%} of {n} words read differently "
+                    "by the two recognisers)")
     out = Path(out_dir) if out_dir else song_dir / "qa" / "vocals"
     out.mkdir(parents=True, exist_ok=True)
     for f in out.glob("window_*.png"):

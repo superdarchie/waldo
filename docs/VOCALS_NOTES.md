@@ -1211,3 +1211,95 @@ frames, which leaves 4.35 s of sung lead without notes; that is the "missing not
 saw. `--voices off` charts all of it with the same pitch accuracy, so off stays right for this
 song. The OD kept from the old chart trips `vocal_od_before_gap` once in the off run;
 `rb3f chart --only-overdrive vocals` re-places it.
+
+## 17. Two recognisers: Qwen3-ASR as the primary reading (`asr.transcribe_qwen`, `asrmerge.py`)
+
+This applies to the recognition path only; a lyrics.txt still wins. The trial is in
+docs/ASR2_NOTES.md.
+
+**Order of work.** Whisper runs first, on the lead stem plus promoted backing. It supplies the
+clips, the segment structure, the language search and rough times. Its process exits, the GPU is
+released, and only then does Qwen3-ASR run, on the **full vocal stem** over the same clips
+(`wait_for_gpu(5800)`). If the `R:\envs\asr2` env or the model is missing, or the worker fails,
+the pipeline logs it and goes on with Whisper alone. Qwen's result is stored as
+`asr_raw.qwen` and reused while the clips are unchanged. `--no-asr2` turns it off.
+`--ignore-lyrics` runs the recognition path for a song that has a lyrics.txt, for measuring.
+
+**Merge, per clip (`asrmerge.merge`).**
+* Whisper loops are untrusted: a run of one 1-4-gram repeated 4 or more times over 8 or more
+  words, holding more words than 1.5 x the sung notes the pitch track finds in that span + 3.
+* The two word sequences are aligned (difflib on normalised tokens):
+  * a word both read the same takes **Qwen's word and Whisper's time** (`agree: true`);
+  * Qwen's other words are flagged (`agree: false`, `t_est`). They get times interpolated between
+    the anchors, and the CTC aligner places them without the "moved more than 1.2 s" guard;
+  * a run of 4 or more Whisper-only words (a refrain Qwen collapsed), or a clip where Qwen's
+    `repetition_fixed` fired, takes Whisper's words there.
+* Words go into the Whisper segment that holds their time, so the phrase cues (`seg` / `sent`)
+  stay. A clip Whisper left empty gets one segment from Qwen. A segment whose words came mostly
+  from Qwen passes Whisper's hallucination filter; the voiced-audio check still applies to every
+  word.
+* Older stored transcripts without clip indices are placed by time.
+
+**Doubt as data.** Every recognised word in vocals.json carries `agree`.
+`summary.asr_agreement` holds:
+* the merge counts;
+* the charted flagged share;
+* `doubtful_windows`: 20 s windows (10 s step) with 8 or more words, 40 % or more of them
+  flagged.
+
+`validate` warns `vocal_words_doubtful` with bar numbers for each window. `vocals-check` logs the
+windows and stores them in check.json (`recognisers`).
+
+**Whisper reproducibility.** The temperature-fallback sampler is now re-seeded before every clip
+(seed + clip index), and before every language-search decode. A clip's transcript then no longer
+depends on what was decoded before it.
+
+**Measured** on the recognition path with the lyrics file ignored (`--ignore-lyrics`). Before =
+Whisper alone (the stored transcript, `--no-asr2`); after = both recognisers. WER is against the
+owner's lyrics files, scored only on PART VOCALS phrase words. Normalised: case, punctuation,
+contractions, g-dropping, numbers, interjection spellings. Parenthesised words are optional.
+Line F1 = phrase starts / ends against the lyrics-file lines within 0.5 s.
+
+| song | N | WER before -> after | S/D/I before -> after | line start F1 | uncovered s | flagged |
+|---|---|---|---|---|---|---|
+| little_talks | 324 | 0.074 -> **0.046** | 17/5/2 -> 11/3/1 | 0.651 -> 0.659 | 0.23 = | 7.7 % |
+| where_you_are | 419 | 0.107 -> **0.086** | 22/21/2 -> 23/12/1 | 0.719 = | 0.07 = | 7.0 % |
+| great_balls_of_fire_live (live) | 197 | 0.183 -> **0.132** | 18/6/12 -> 14/7/5 | 0.714 -> 0.759 | 0.75 -> 0.18 | 7.4 % |
+| dont_stop_believin | 191 | 0.178 -> **0.147** | 15/1/18 -> 12/1/15 | 0.538 -> 0.597 | 0.61 -> 0.64 | 13.9 % |
+| twist_and_shout | 177 | 0.249 -> 0.266 | 29/2/13 -> 24/4/19 | 0.276 -> 0.246 | 0 = | 12.3 % |
+| baby_its_cold_outside (duet) | 381 | 0.462 -> 0.457 | 42/132/2 -> 40/132/2 | 0.538 = | 2.19 = | 7.8 % |
+| **pooled, 6 songs** | 1689 | **0.213 -> 0.193** | | mean 0.573 -> 0.586 | 3.85 -> 3.31 | |
+| pooled without the duet | 1308 | 0.140 -> **0.116** | | | 1.66 -> 1.12 | |
+
+Reference charts (`vocals-eval`, against Harmonix PART VOCALS):
+
+| | Starman | You're Welcome |
+|---|---|---|
+| word error rate | 0.246 -> **0.211** | 0.094 -> 0.106 |
+| lyric token match on matched notes | 0.748 -> 0.753 | 0.797 -> 0.792 |
+| phrase boundary F1 | 0.505 -> 0.500 | 0.835 = |
+| onset F1 100 ms | 0.779 -> 0.774 | 0.892 = |
+| exact semitone | 0.776 -> 0.772 | 0.700 = |
+| talky recall | 0.087 = | 0.843 = |
+
+Reading it:
+* Better on 4 of 6 owner songs and on Starman. You're Welcome loses 0.012: its 10 flagged words
+  are Qwen's misreadings, the same ~0.01 the trial saw.
+* **Twist and Shout gets worse** (I 13 -> 19). On the full vocal stem Qwen also hears the
+  call-and-response echoes, and 3 Whisper "deletion runs" there were Whisper insertions. Raw text
+  before the pipeline: Whisper 0.254, Qwen 0.237, merged 0.249, merged without the deletion-run
+  rule 0.243. Twist has a lyrics file, so the recognition path is not what it is charted from.
+* **Duets** read Qwen on the lead input, not the full stem: the second singer has its own pass on
+  the backing stem. A first run on the full stem put B's words on A's line (S 42 -> 82, uncovered
+  2.19 -> 3.27 s, line F1 0.538 -> 0.487).
+* **Starman** (Whisper's 363-word vocable loop): 327 loop words are cut, leaving one word per sung
+  note. Qwen's repetition collapse fired on 2 clips, which take the cut Whisper words. Dropping
+  the loops outright instead lost the refrain (WER 0.313).
+* **Whisper tokens for agreeing words.** A first version used Qwen's spelling and punctuation for
+  them, which moved the sentence cues and cost You're Welcome 0.031 phrase F1 (0.835 -> 0.804).
+  Now an agreeing word keeps Whisper's token, and Qwen-only words lose a trailing `.` `,` `;` `:`.
+* Flagged share of charted words: 2.8-13.9 % per song. Doubtful windows: one each on
+  where_you_are, dont_stop_believin and Starman.
+* **Reproducibility:** two fresh Whisper decodes of dont_stop_believin's lead (the song where the
+  trial's re-run added a 93-word loop) gave identical words (197 = 197). Two runs of the whole
+  vocals stage on Twist and Shout gave identical merged output.
