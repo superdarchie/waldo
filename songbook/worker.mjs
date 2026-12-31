@@ -15,6 +15,150 @@ function valid(row) {
     ["Auto","1","2","3"].includes(row.target_vocals ?? "Auto") && ["","male","female"].includes(row.vocal_gender ?? "");
 }
 
+// Phone reads and the factory's responses share only opaque, versioned selectors.
+// Previews are generated on demand. The phone cannot specify a path or a clip offset.
+const ttl = 30 * 60 * 1000;
+const mediaType = {cover:"image/jpeg",preview:"audio/mpeg",album:"image/jpeg"};
+const mediaKey = (kind, token) => "media/"+kind+"/"+token;
+async function snapshotSong(env, field, token) {
+  const snapshot = await env.BUCKET.get("library");
+  return snapshot && (await snapshot.json()).find(s=>s[field]===token);
+}
+
+async function media(req, env, kind, token, online) {
+  const now = Date.now();
+  const row = await env.DB.prepare("SELECT * FROM song_media WHERE token=? AND kind=?").bind(token,kind).first();
+  if (row?.ready===1 && (kind!=="preview" || row.requested > now-ttl)) {
+    const item = await env.BUCKET.get(mediaKey(kind,token));
+    if (item) return new Response(item.body,{headers:{"Content-Type":item.httpMetadata.contentType}});
+  }
+  if (kind==="album") return fail("Artwork unavailable.",404);
+  if (row?.ready===-1 && row.requested>now-60000) return fail("The factory could not prepare this file.",404);
+  if (row?.ready===0 && row.requested>now-60000) return json({waiting:true},202);
+  if (req.method!=="POST") return fail("Not ready.",404);
+  if (!await online()) return fail("Connect the home factory for this preview.",409);
+  if (!await snapshotSong(env,kind,token)) return fail("Refresh the library and try again.",404);
+  await env.DB.prepare("INSERT OR REPLACE INTO song_media(token,kind,requested) VALUES(?,?,?)")
+    .bind(token,kind,now).run();
+  return json({waiting:true},202);
+}
+
+async function mediaJobs(env) {
+  const now=Date.now();
+  const expired=await env.DB.prepare("SELECT token FROM song_media WHERE kind='preview' AND requested<=? LIMIT 25")
+    .bind(now-ttl).all();
+  if (expired.results.length) {
+    await env.BUCKET.delete(expired.results.map(r=>mediaKey("preview",r.token)));
+    await env.DB.batch(expired.results.map(r=>env.DB.prepare("DELETE FROM song_media WHERE token=? AND requested<=?")
+      .bind(r.token,now-ttl)));
+  }
+  const {results}=await env.DB.prepare(`SELECT kind,token FROM song_media WHERE ready=0 AND requested>?
+    ORDER BY kind DESC,requested LIMIT 10`).bind(now-60000).all();
+  return json(results);
+}
+
+async function receiveMedia(req, env, kind, token) {
+  const row = await env.DB.prepare("SELECT * FROM song_media WHERE token=? AND kind=? AND ready=0").bind(token,kind).first();
+  if (!row || row.requested<=Date.now()-60000) return fail("Expired media request.",409);
+  const max = 300000;
+  if (Number(req.headers.get("Content-Length"))>max) return fail("File too large.",413);
+  const data=await req.arrayBuffer();
+  if (data.byteLength>max) return fail("File too large.",413);
+  if (data.byteLength) {
+    if (req.headers.get("Content-Type")!==mediaType[kind]) return fail("Invalid format.");
+    await env.BUCKET.put(mediaKey(kind,token),data,{httpMetadata:{contentType:mediaType[kind]}});
+  }
+  await env.DB.prepare("UPDATE song_media SET ready=? WHERE token=? AND requested=?")
+    .bind(data.byteLength?1:-1,token,row.requested).run();
+  return json({ok:true});
+}
+
+async function putArtwork(env, token, data, contentType) {
+  const rev=Date.now();
+  await env.BUCKET.put(mediaKey("album",token),data,{httpMetadata:{contentType}});
+  await env.DB.prepare("INSERT OR REPLACE INTO song_media(token,kind,requested,ready) VALUES(?,'album',?,1)")
+    .bind(token,rev).run();
+  return json({rev});
+}
+
+async function editArtwork(req, env, token, action) {
+  if (!await snapshotSong(env,"play_id",token)) return fail("Refresh the library first.",404);
+  if (action==="reset") {
+    await env.DB.prepare("DELETE FROM song_media WHERE token=? AND kind='album'").bind(token).run();
+    await env.BUCKET.delete(mediaKey("album",token));
+    return json({rev:0});
+  }
+  if (req.headers.get("Content-Type")!=="image/jpeg" || Number(req.headers.get("Content-Length"))>300000)
+    return fail("Use a small JPEG image.");
+  const data=new Uint8Array(await req.arrayBuffer());
+  if (data.length>300000 || data[0]!==255 || data[1]!==216 || data[2]!==255 ||
+      data.at(-2)!==255 || data.at(-1)!==217) return fail("Invalid JPEG.");
+  return putArtwork(env,token,data,"image/jpeg");
+}
+
+// Explicit album lookup only. No automatic disclosure of the household catalog.
+// Fetch a small front image from a matched release group, never track media.
+async function albumArt(env, token) {
+  const song = await snapshotSong(env,"play_id",token);
+  if (!song?.artist || !song.album) return fail("Album and artist needed.",404);
+  const clean = s => String(s).replace(/[^\p{L}\p{N} ]/gu," ").slice(0,160);
+  const query = 'artist:"'+clean(song.artist)+'" AND releasegroup:"'+clean(song.album)+'"';
+  const headers = {"User-Agent":"WaldoSongbook/1.0 (https://github.com/superdarchie/waldo)"};
+  const missing = () => fail("No matching front cover was available.",404);
+  try {
+    const response = await fetch("https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=8&query="+encodeURIComponent(query),
+      {headers,redirect:"error",signal:AbortSignal.timeout(7000)});
+    if (!response.ok) return fail("MusicBrainz is busy. Try later.",503);
+    const groups = (await response.json())["release-groups"];
+    const match = groups?.find(g=>normalize(g.title)===normalize(song.album) &&
+      g["artist-credit"]?.some(a=>normalize(a.artist?.name)===normalize(song.artist)));
+    if (!/^[a-f0-9-]{36}$/.test(match?.id)) return missing();
+    let url=new URL("https://coverartarchive.org/release-group/"+match.id+"/front-250");
+    for (let i=0;i<5;i++) {
+      const art=await fetch(url,{headers,redirect:"manual",signal:AbortSignal.timeout(6500)});
+      if (art.status>=300 && art.status<400 && art.headers.has("Location")) {
+        url=new URL(art.headers.get("Location"),url);
+        const allowed = (url.hostname==="coverartarchive.org" && url.pathname.startsWith("/release/")) ||
+          (/(^|\.)archive\.org$/.test(url.hostname) && url.pathname.includes("mbid-"));
+        if (!allowed || url.protocol!=="https:" || url.port || url.username || url.password) return missing();
+        continue;
+      }
+      const contentType = art.headers.get("Content-Type")?.split(";")[0];
+      if (!art.ok || !["image/jpeg","image/png","image/webp"].includes(contentType)
+          || Number(art.headers.get("Content-Length"))>524288) return missing();
+      const data=await art.arrayBuffer();
+      if (!data.byteLength || data.byteLength>524288) return missing();
+      return putArtwork(env,token,data,contentType);
+    }
+    return missing();
+  } catch { return fail("Cover lookup unavailable. Try later.",503); }
+}
+
+const normalize = s => String(s||"").normalize("NFKD").toLowerCase().replace(/\p{M}/gu,"")
+  .replaceAll("&"," and ").replace(/[^\p{L}\p{N}]+/gu," ").trim();
+
+async function dedupe(rows, env) {
+  const snapshot=await env.BUCKET.get("library");
+  const installed=snapshot ? (await snapshot.json()).filter(r=>r.state==="Installed") : [];
+  const active=await env.DB.prepare("SELECT payload FROM requests WHERE status NOT IN ('Error','QA Failed','Installed','Exported','Built','Install failed')").all();
+  const pending=active.results.map(r=>JSON.parse(r.payload));
+  const fresh=[], skipped=[];
+  for (const row of rows) {
+    const title=normalize(row.title), artist=normalize(row.artist);
+    const match=r=>title && normalize(r.title)===title && (!artist || normalize(r.artist)===artist);
+    const hits=installed.filter(match);
+    const exists=hits.length && (artist || new Set(hits.map(r=>normalize(r.artist))).size===1);
+    const queued=pending.some(r=>match(r) && normalize(r.artist)===artist && r.mode===row.mode);
+    if (row.mode!=="Media" && (exists || queued)) {
+      skipped.push(row.title+(exists?" · already on PS3":" · already requested"));
+    } else {
+      fresh.push(row);
+      pending.push(row);
+    }
+  }
+  return {fresh,skipped};
+}
+
 async function enqueue(req, env, id, owner, online) {
   if (Number(req.headers.get("content-length")) > maxUpload) return fail("Upload limit is 24 MB.",413);
   const data = await req.arrayBuffer();
@@ -42,6 +186,13 @@ async function enqueue(req, env, id, owner, online) {
     return fail("Choose a supported audio or video file.");
   if ((form.has("lyrics") || form.has("cover")) && (!audio || rows[0].mode === "Media"))
     return fail("Attach the recording with your lyrics and art.");
+  let skipped=[];
+  if (!id && rows.some(r=>r.mode!=="Media")) {
+    const unique=await dedupe(rows,env);
+    rows=unique.fresh;
+    skipped=unique.skipped;
+    if (!rows.length) return fail(skipped.slice(0,3).join(" • ")+". Check Library or Requests.",409);
+  }
   const attempt = crypto.randomUUID();
   let previous;
   if (id) {
@@ -64,7 +215,7 @@ async function enqueue(req, env, id, owner, online) {
       "INSERT INTO requests(attempt,payload,updated,attachment,approved_until) VALUES(?,?,?,?,?)")
       .bind(i?crypto.randomUUID():attempt,JSON.stringify(row),stamp(),audio?1:0,approvedUntil)));
   }
-  return json({added:rows.length},201);
+  return json({added:rows.length,skipped},201);
 }
 
 async function playtest(req, env, key) {
@@ -145,7 +296,14 @@ export async function handle(req, env, assets) {
   };
   if (get && path==="/api/library") {
     const snapshot = await env.BUCKET.get("library"), live=await online();
-    return json({songs:snapshot?await snapshot.json():[],mode:"hosted",owner,worker:Boolean(live),
+    const songs = snapshot?await snapshot.json():[];
+    const albums=await env.DB.prepare("SELECT token,requested FROM song_media WHERE kind='album' AND ready=1").all();
+    const art=new Map(albums.results.map(r=>[r.token,r.requested]));
+    for (const song of songs) if (art.has(song.play_id)) {
+      song.albumArt=song.play_id;
+      song.albumRev=art.get(song.play_id);
+    }
+    return json({songs,mode:"hosted",owner,worker:Boolean(live),
       console:live?.console,inventory:live?.inventory,canApprove:Boolean(owner && live?.installs),
       canInstall:Boolean(owner && live?.installs && live.console==="At XMB")});
   }
@@ -161,7 +319,16 @@ export async function handle(req, env, assets) {
   if ((get || post) && marker) return playtest(req,env,marker[1]);
   const retry = path.match(/^\/api\/queue\/(\d+)\/retry$/);
   if (post && retry) return enqueue(req,env,Number(retry[1]),owner,online);
+  const asset = path.match(/^\/api\/media\/(cover|preview|album)\/([a-f0-9]{24})$/);
+  if ((get || post) && asset) return media(req,env,asset[1],asset[2],online);
+  const edit = path.match(/^\/api\/album\/([a-f0-9]{24})\/(choose|reset)$/);
+  if (post && edit) return editArtwork(req,env,edit[1],edit[2]);
+  const album = path.match(/^\/api\/album\/([a-f0-9]{24})$/);
+  if (post && album) return albumArt(env,album[1]);
   if (!owner) return fail("Only the owner can connect the factory or install.",403);
+  if (get && path==="/api/media-pending") return mediaJobs(env);
+  const incoming = path.match(/^\/api\/media-ready\/(cover|preview)\/([a-f0-9]{24})$/);
+  if (post && incoming) return receiveMedia(req,env,incoming[1],incoming[2]);
   const cancel = path.match(/^\/api\/cancel-install\/([0-9a-f-]{36})$/);
   if (post && cancel) {
     const result = await env.DB.prepare("UPDATE requests SET approved_until=0 WHERE attempt=? AND approved_until>?")
@@ -199,6 +366,6 @@ export async function serve(req,env,assets) {
   response.headers.set("Cache-Control","no-store");
   response.headers.set("X-Content-Type-Options","nosniff");
   response.headers.set("Referrer-Policy","no-referrer");
-  response.headers.set("Content-Security-Policy","default-src 'self'; connect-src 'self' http://127.0.0.1:*; img-src 'self' blob:; base-uri 'none'; form-action 'self'");
+  response.headers.set("Content-Security-Policy","default-src 'self'; connect-src 'self' http://127.0.0.1:*; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'self'");
   return response;
 }

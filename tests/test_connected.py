@@ -362,7 +362,7 @@ def test_requests_expire_after_two_hours_and_can_be_declined(built, monkeypatch)
 
 
 def route_paths(app):
-    samples = {"row_id": "2", "cloud_id": JOB, "slug": "x", "filename": "app.js", "play_id": "a" * 24}
+    samples = {"kind": "preview", "token": "a" * 24, "row_id": "2", "cloud_id": JOB, "slug": "x", "filename": "app.js", "play_id": "a" * 24}
     for rule in app.url_map.iter_rules():
         path = rule.rule
         for arg in rule.arguments:
@@ -374,6 +374,7 @@ def route_paths(app):
 LINK_KEYS = set(connected.LINK_KEYS)
 # Every route the app has: a new one must be added here, so this test is extended deliberately.
 ROUTES = {"/", "/assets/<path:filename>", "/api/library", "/api/playtests/<play_id>", "/api/cover/<slug>",
+          "/api/media/<kind>/<token>", "/api/link/media/<kind>/<token>",
           "/api/queue", "/api/queue/<int:row_id>/retry", "/api/link", "/api/link/playtests",
           "/api/link/install/<cloud_id>", "/api/link/import"}
 
@@ -707,3 +708,78 @@ def test_offline_playtest_sync_replays_safely(home, monkeypatch):
     assert snapshot()["playtest_cursor"] == 1
     assert len(tab.get("/api/playtests/"+row["song"], headers=AUTH).json) == 1
     assert not client.read_queue()
+
+
+def test_phone_media_uses_only_indexed_project_files(home, monkeypatch):
+    from mutagen.mp3 import MP3
+    from PIL import Image
+    from rb3f.model import Chart, DrumPart, DrumGem
+
+    tab, _, _ = home
+    monkeypatch.setattr(connected, "probe", lambda: "Not reachable")
+    root = config.song_dir("privateslug")
+    config.save_song("privateslug", {"title": "Signal", "artist": "Sun"})
+    config.save_json(root / "dist/build.json", {"folder": "PACK", "shortname": "demo"})
+    (root / "audio").mkdir()
+    (root / "onyx").mkdir()
+    Image.new("RGB", (640, 640), "blue").save(root / "onyx/cover.png")
+    Chart(parts={"drums": DrumPart(diffs={"X": [DrumGem(0, "KR")]})}).save(root / "chart/chart.json")
+    path = root / "audio/decoded.wav"
+    with wave.open(str(path), "wb") as out:
+        out.setparams((1, 2, 8000, 0, "NONE", ""))
+        out.writeframes(bytes(16000*60))
+    response = tab.get("/api/link?library=1", headers=AUTH)
+    song, = response.json["songs"]
+    assert song["pace"]["drums"]["X"]["burst"] == 1 and "privateslug" not in response.text
+    assert song["cover"] != song["preview"]
+    for kind in ("cover", "preview"):
+        token = song[kind]
+        assert connected.PLAY_ID.fullmatch(token)
+        url = "/api/link/media/" + kind + "/" + token
+        assert tab.get(url).status_code == 401
+        r = tab.get(url, headers=AUTH)
+        assert r.status_code == 200
+        assert tab.get(url.replace("/link",""), headers=AUTH).data == r.data
+        if kind == "cover":
+            assert r.mimetype == "image/jpeg" and Image.open(io.BytesIO(r.data)).size == (320, 320)
+        else:
+            assert r.mimetype == "audio/mpeg" and 14.9 < MP3(io.BytesIO(r.data)).info.length < 15.2
+        assert tab.get(url.replace(token, "privateslug"), headers=AUTH).status_code == 404
+    # Enough information to play one fixed excerpt, never a user-selectable seek or source path.
+    assert tab.get(url+"?start=1&duration=500", headers=AUTH).data == r.data
+    assert tab.get(url.replace("preview","cover"), headers=AUTH).status_code == 404
+    path.write_bytes(b"updated")
+    assert tab.get(url, headers=AUTH).status_code == 404
+    assert connected.hosted_song({"cover": "x", "preview": "../x"})["preview"] is None
+    assert connected.hosted_song({"cover": "x"})["cover"] is None
+
+
+def test_embedded_cover_fallback_and_no_unrelated_images(home):
+    from PIL import Image
+    from mutagen.id3 import APIC
+    from mutagen.wave import WAVE
+    from rb3f.song_media import LibraryMedia
+
+    index = LibraryMedia()
+    config.save_song("test", {"title": "Signal"})
+    root = config.song_dir("test")
+    (root / "audio").mkdir()
+    (root / "onyx").mkdir()
+    src = root / "audio/source.wav"
+    wav(src)
+    img = io.BytesIO()
+    Image.new("RGB", (12, 12), "red").save(img, "PNG")
+    track = WAVE(src)
+    track.add_tags()
+    track.tags.add(APIC(mime="image/png", type=3, data=img.getvalue()))
+    track.save()
+    Image.new("RGB", (16, 16), "blue").save(root / "onyx/cover.png")
+    Image.new("RGB", (24, 24), "green").save(root / "cover.jpg")
+    item = {"play_id": "d"*24}
+    index.describe({"slug": "test"}, item)
+    assert "preview" not in item
+    assert Image.open(io.BytesIO(index.read("cover", item["cover"]))).size == (12, 12)
+    config.save_song("test", {"title": "Signal", "cover": "cover.png"})
+    index.describe({"slug": "test"}, item)
+    assert Image.open(io.BytesIO(index.read("cover", item["cover"]))).size == (16, 16)
+    assert index.read("cover", "../cover.jpg") is None

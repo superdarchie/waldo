@@ -41,9 +41,41 @@ def rank_to_tier(rank, instrument: str) -> int | None:
     return sum(1 for c in TIER_CUTOFFS[instrument][1:] if rank >= c)
 
 
+def _pace(notes, tm, seconds: float) -> dict:
+    """Time distinct attacks using the real tempo map. Release gaps include internal rests,
+    exclude the intro/outro and stay zero while *any* previous sustain is sounding."""
+    ends = {}
+    for note in notes:
+        ends[note.tick] = max(ends.get(note.tick, note.tick), note.tick + getattr(note, "dur", 0))
+    ticks = sorted(ends)
+    times = [tm.tick_to_sec(t) for t in ticks]
+    released = ticks[0]
+    idle = 0.0
+    for tick, t in zip(ticks, times):
+        if tick > released:
+            idle += t - tm.tick_to_sec(released)
+        released = max(released, ends[tick])
+
+    def peak(width):
+        # Sliding half-open windows. Round away tempo integration noise at the far edge.
+        left = count = first = 0
+        for right, time in enumerate(times):
+            while time - times[left] >= width - 1e-8:
+                left += 1
+            if right - left + 1 > count:
+                count, first = right - left + 1, left
+        return count, round(times[first], 3)
+
+    n = len(times)
+    run, at = peak(5)
+    return {"nps": round(n / seconds, 2) if seconds > 0 else None,
+            "idle_ms": round(1000 * idle / (n - 1)) if n > 1 else None,
+            "burst": peak(1)[0], "run_nps": run / 5, "at_s": at}
+
+
 def chart_stats(chart: Chart) -> dict:
     """Count Expert onsets (one per chord), distinct shapes/pitches and solos."""
-    parts = {}
+    parts, pace = {}, {}
     tm = chart.tempo()
     start = chart.events.music_start or 0
     end = chart.events.music_end or chart.events.end or chart.last_content_tick()
@@ -54,16 +86,21 @@ def chart_stats(chart: Chart) -> dict:
             continue
         if isinstance(part, VocalPart):
             notes = part.notes
+            levels = {"X": notes}  # Solo vocals use the same chart at both difficulties.
             shapes = {n.pitch for n in notes if n.pitch is not None and not set(n.flags) & {"#", "^"}}
         else:
+            levels = part.diffs
             notes = part.diffs.get("X", [])
             shapes = {g.lanes for g in notes}
+        measured = {k: _pace(levels[k], tm, seconds) for k in ("X", "H") if levels.get(k)}
+        if measured:
+            pace[name] = measured
         if notes:
             parts[name] = {"notes": len(notes), "unique": len(shapes),
                            "nps": round(len(notes) / seconds, 2) if seconds > 0 else None,
                            "solos": len(getattr(part, "solos", []))}
     voices = sum(bool(getattr(chart.parts.get(k), "notes", [])) for k in ("vocals", "harm2", "harm3"))
-    return {"stats": parts, "vocal_parts": voices, "sections": len(chart.sections),
+    return {"stats": parts, "pace": pace, "vocal_parts": voices, "sections": len(chart.sections),
             "seconds": round(seconds) if seconds > 0 else None}
 
 
@@ -89,6 +126,12 @@ def enrich(row: dict) -> dict:
         paths.append(config.song_dir(slug) / "chart" / "chart.json")
     if rec.get("mid"):
         paths.append(config.CORPUS / "mid" / Path(rec["mid"]).name)
+    # A fresh metadata scan may not have a mid field yet. Use an existing, unambiguous
+    # local chart if available. Never fetch console assets or infer speeds from ranks.
+    if rec.get("folder") and rec.get("shortname"):
+        filename = f"{rec['folder']}__{rec['shortname']}.mid"
+        if Path(filename).name == filename and ":" not in filename and "\\" not in filename:
+            paths.append(config.CORPUS / "mid" / filename)
     for path in paths:
         if path.is_file():
             info = path.stat()
@@ -209,6 +252,16 @@ def link_request(title: str, artist: str = "") -> Link | None:
     slugs = factory_songs(title, artist)
     if len(slugs) > 1:
         return Link("ambiguous")
+    console = console_songs(title, artist)
+    if console:
+        if not _key(artist):
+            artists = {_key(r.get("artist")) for r in console}
+            if slugs:
+                artists.add(_key(config.load_song(slugs[0]).get("artist")))
+            if len(artists) > 1:
+                return Link("ambiguous")
+        # Avoid resuming an older project if another copy is already installed.
+        return Link("console", installed=True, shortname=console[0].get("shortname") or "")
     if slugs:
         slug = slugs[0]
         if not installcheck.qa_problems(slug) and not installcheck.package_problems(slug, verify_hash=False):
@@ -221,12 +274,6 @@ def link_request(title: str, artist: str = "") -> Link | None:
         if song.get("request_origin") == "queue" and not arranged(slug):
             return Link("resume", slug)
         return Link("busy", slug)
-    console = console_songs(title, artist)
-    if len(console) > 1 and not _key(artist):
-        if len({(_key(r.get("title")), _key(r.get("artist"))) for r in console}) > 1:
-            return Link("ambiguous")
-    if console:
-        return Link("console", installed=True)
     return None
 
 

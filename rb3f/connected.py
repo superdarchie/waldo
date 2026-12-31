@@ -20,9 +20,10 @@ ORIGIN = "https://waldo-songbook.unhurriedheron2048.chatgpt.site"
 ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 # What the hosted page may know about a song: enough to list, filter and rank it. Never a path,
-# folder, shortname, song ID, author, cover, lyric text or lyric source.
+# folder, shortname, song ID, author, original recording, lyric text or lyric source.
 HOSTED_SONG_FIELDS = ("title", "artist", "album", "year", "genre", "state", "vocal_parts", "harmony",
-                      "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats")
+                      "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats", "pace",
+                      "cover", "preview")
 # Vocal playtests (rb3f.playtests), sent only when well-formed: `play_id`, the opaque keyed hash a
 # flag is filed under (it cannot be turned back into a folder, shortname or song ID); `revision`,
 # a hash of the vocal notes' timing and pitch (no lyrics), so a flag on an older chart is marked;
@@ -93,6 +94,10 @@ def hosted_quality(quality) -> dict | None:
 
 def hosted_song(record: dict) -> dict:
     song = {k: record.get(k) for k in HOSTED_SONG_FIELDS}
+    # Tokens only. Never forward a slug, file name or arbitrary URL.
+    for kind in ("cover", "preview"):
+        if not isinstance(song[kind], str) or not PLAY_ID.fullmatch(song[kind]):
+            song[kind] = None
     if isinstance(record.get("play_id"), str) and PLAY_ID.fullmatch(record["play_id"]):
         song["play_id"] = record["play_id"]
         if isinstance(record.get("revision"), str) and REVISION.fullmatch(record["revision"]):

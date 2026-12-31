@@ -9,12 +9,32 @@ window.songbook = (() => {
   const pairing = sessionStorage.getItem("pairedFactory");
   let linked = false, owner = false, canInstall = false, lastLibrary = 0;
   const headers = {"X-Songbook":"1"};
-  async function bridge(path, body) {
+  async function bridge(path, body, binary=false) {
     const [port,token] = pairing.split(".");
     const r = await fetch("http://127.0.0.1:"+Number(port)+"/api/link"+path, {
       method:body?"POST":"GET",body,headers:{Authorization:"Bearer "+token},redirect:"error"});
+    if (binary) return r;
     if (!r.ok) throw Error((await r.json()).error || "Local request failed.");
     return r.json();
+  }
+  // Keep media generation separate from queue imports, status and install requests.
+  async function relayMedia() {
+    try {
+      const pending=await fetch("/api/media-pending");
+      if (!pending.ok) return;
+      const jobs=await pending.json();
+      const send=async ({kind,token})=>{
+        if (!["cover","preview"].includes(kind) || !/^[0-9a-f]{24}$/.test(token)) return;
+        const path="/"+kind+"/"+token;
+        const r=await bridge("/media"+path,null,true);
+        if (r.status!==404 && !r.ok) return;
+        const body=r.ok ? await r.blob() : new Blob();
+        if (body.size>300000) return;
+        await fetch("/api/media-ready"+path,{method:"POST",headers,body});
+      };
+      for (let i=0;i<jobs.length;i+=3) await Promise.allSettled(jobs.slice(i,i+3).map(send));
+    } catch { /* A temporary disconnect is already reported by exchange(). */ }
+    finally { setTimeout(relayMedia,4000); }
   }
   async function exchange() {
     const el = document.getElementById("paired");
@@ -67,14 +87,14 @@ window.songbook = (() => {
         "You can still add songs. Processing starts when the home computer connects.";
       el.append(strong,text);
       document.getElementById("source").textContent = info.worker?"Shared queue · Factory connected":"Shared queue · Saved until the factory reconnects";
-      if (pairing && info.owner && !linked) { linked=true; exchange(); }
+      if (pairing && info.owner && !linked) { linked=true; exchange(); relayMedia(); }
     },
     actions(row) {
       if (!/^[0-9a-f-]{36}$/.test(row.attempt)) return "";
       if (row.approvedUntil) {
         const time = new Date(row.approvedUntil).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
-        return "<p>PS3 installation approved until "+time+"</p>" +
-          (owner ? '<button data-cancel-install="'+row.attempt+'">Cancel approval</button>' : "");
+        return "<p>Install request valid until "+time+"</p>" +
+          (owner ? '<button data-cancel-install="'+row.attempt+'">Cancel request</button>' : "");
       }
       if (!canInstall || !["Built","Install failed"].includes(row.status)) return "";
       return '<button data-install="'+row.attempt+'">Install on PS3</button>';

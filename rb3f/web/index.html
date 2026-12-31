@@ -37,7 +37,7 @@
       <label class="search"><svg><use href="#magnify"/></svg><input type="search" aria-label="Search songs" id="search" placeholder="Search song, artist, album or genre"></label>
       <button id="harmony" aria-pressed="false"><svg><use href="#voices"/></svg>Harmony</button>
       <button id="filters" aria-pressed="false" aria-controls="options"><svg><use href="#tune"/></svg>Filters</button>
-      <select id="sort" aria-label="Sort by"><option value="title">Title A–Z</option><option value="artist">Artist A–Z</option><option value="genre">Genre A–Z</option><option value="seconds">Longest</option><option value="vocal_parts">Voices</option><option value="difficulty">Hardest</option></select>
+      <select id="sort" aria-label="Sort by"><option value="title">Title A–Z</option><option value="artist">Artist A–Z</option><option value="genre">Genre A–Z</option><option value="seconds">Longest</option><option value="vocal_parts">Voices</option><option value="difficulty">Hardest</option><option value="pace">Fastest runs</option></select>
     </div>
     <div id="options" hidden>
       <label>Genre<select id="genre"><option value="">All genres</option></select></label>
@@ -51,6 +51,7 @@
   </section>
   <section id="jobs" hidden>
     <h1>Requests</h1><p id="source"></p>
+    <p id="skipped" role="status" hidden></p>
     <div id="queue"></div>
   </section>
 </main>

@@ -75,21 +75,179 @@ function clearFilters() {
   $("harmony").setAttribute("aria-pressed", false);
   renderSongs();
 }
+const mediaToken = value => typeof value==="string" && /^[a-f0-9]{24}$/.test(value);
+
+async function readAsset(path, signal) {
+  // First request queues a missing asset. Later polls only read the result.
+  for (let i=0;i<28;i++) {
+    const response=await fetch("/api/media/"+path,{
+      method:hosted && !i && !path.startsWith("album/") ? "POST":"GET",
+      headers:hosted ? {"X-Songbook":"1"} : {Authorization:"Bearer "+key}, signal});
+    if (response.status===202) {
+      await new Promise(resolve=>setTimeout(resolve,1100));
+      continue;
+    }
+    if (!response.ok) throw Error((await response.json()).error || "Media unavailable.");
+    return URL.createObjectURL(await response.blob());
+  }
+  throw Error("The factory hasn’t responded yet. Try again with the pairing tab open.");
+}
 function art(song) {
   const hue = [...(song.title || "")].reduce((n,c) => n + c.codePointAt(0), 0) % 5;
-  return `<div class="art t${hue}">${song.cover ? `<img data-cover="${escapeHTML(song.cover)}" alt="">` : ""}</div>`;
+  const path = mediaToken(song.albumArt) ? "album/"+song.albumArt+"?v="+Number(song.albumRev) :
+    mediaToken(song.cover) ? "cover/"+song.cover : null;
+  return `<div class="art t${hue}">${path ? `<img data-cover="${path}" alt="">` : ""}</div>`;
 }
 const lazyArt = new IntersectionObserver(entries => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
-    const img = entry.target, slug = img.dataset.cover;
+    const img = entry.target, path = img.dataset.cover;
     lazyArt.unobserve(img);
-    if (!covers.has(slug)) {
-      covers.set(slug, api("cover/" + encodeURIComponent(slug), null, true).then(b => URL.createObjectURL(b)));
+    if (!covers.has(path)) covers.set(path,readAsset(path));
+    const task=covers.get(path);
+    task.then(src => {
+      if (img.isConnected) img.src = src;
+    }).catch(() => {
+      img.remove();
+      if (covers.get(path)===task) covers.delete(path);
+    });
+    if (covers.size>160) {
+      const oldest=covers.keys().next().value;
+      covers.get(oldest).then(url=>URL.revokeObjectURL(url)).catch(()=>{});
+      covers.delete(oldest);
     }
-    covers.get(slug).then(src => img.src = src).catch(() => { img.remove(); covers.delete(slug); });
   }
 });
+function player(s) {
+  const player=$("listen"), status=$("mediaStatus");
+  if (mediaToken(s.preview)) {
+    const button=document.createElement("button");
+    button.textContent="▶  Play preview";
+    button.className="primary";
+    player.append(button);
+    button.onclick=async ()=>{
+      const stop=new AbortController();
+      const audio=document.createElement("audio");
+      audio.controls=true;
+      audio.setAttribute("aria-label","Song preview");
+      button.disabled=true;
+      button.textContent="Loading preview…";
+      let url;
+      $("details").addEventListener("close",()=>{
+        stop.abort();
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+        if (url) URL.revokeObjectURL(url);
+      },{once:true});
+      try {
+        url=await readAsset("preview/"+s.preview, stop.signal);
+        if (stop.signal.aborted) { URL.revokeObjectURL(url); return; }
+        audio.src=url;
+        player.replaceChildren(audio);
+        await audio.play().catch(()=>{}); // iOS may require a tap on the native controls.
+      } catch (err) {
+        if (!stop.signal.aborted) {
+          button.disabled=false;
+          button.textContent="Retry preview";
+          status.textContent=err.message;
+        }
+      }
+    };
+  } else {
+    player.textContent="Preview needs a recording in the Waldo project.";
+  }
+}
+function artworkControls(s) {
+  if (!hosted || !mediaToken(s.play_id)) return;
+  const panel=$("artwork"), status=$("artStatus"), lookup=$("lookup"), file=$("choose"), reset=$("revert");
+  const show=()=>{
+    panel.hidden=false;
+    lookup.hidden=Boolean(s.albumArt || !s.artist || !s.album);
+    reset.hidden=!s.albumArt;
+  };
+  show();
+  async function save(action,body) {
+    lookup.disabled=reset.disabled=file.disabled=true;
+    status.textContent=action ? "Saving…" : "Checking MusicBrainz…";
+    try {
+      const {rev}=await api("album/"+s.play_id+action,body);
+      s.albumArt=rev?s.play_id:null;
+      s.albumRev=rev;
+      if (panel.isConnected) {
+        const old=panel.closest("#info").querySelector(".art");
+        old.outerHTML=art(s);
+        const img=$("info").querySelector(".art img");
+        if (img) lazyArt.observe(img);
+        status.textContent=action ? "Songbook artwork updated." : "Front cover from Cover Art Archive";
+        show();
+      }
+      await refresh();
+    } catch (e) { status.textContent=e.message; }
+    finally { lookup.disabled=reset.disabled=file.disabled=false; }
+  }
+  lookup.onclick=()=>save("",new FormData());
+  reset.onclick=()=>save("/reset",new FormData());
+  file.onchange=async ()=>{
+    const source=file.files[0];
+    if (!source) return;
+    file.value="";
+    const url=URL.createObjectURL(source);
+    try {
+      if (!["image/png","image/jpeg","image/webp"].includes(source.type) || source.size>12000000) throw Error();
+      const im=new Image();
+      im.src=url;
+      await im.decode();
+      // Send only a small square JPEG, dropping the original and any EXIF location.
+      const canvas=document.createElement("canvas"), side=Math.min(im.width,im.height);
+      canvas.width=canvas.height=320;
+      canvas.getContext("2d").drawImage(im,(im.width-side)/2,(im.height-side)/2,side,side,0,0,320,320);
+      const blob=await new Promise(resolve=>canvas.toBlob(resolve,"image/jpeg",0.86));
+      if (!blob) throw Error();
+      await save("/choose",blob);
+    } catch { status.textContent="Choose a JPEG, PNG or WebP up to 12 MB."; }
+    finally { URL.revokeObjectURL(url); }
+  };
+}
+function fastest(song, chosen) {
+  const candidates=chosen ? [chosen] : parts;
+  return candidates.filter(p=>song.pace?.[p]?.X).sort((a,b)=>song.pace[b].X.run_nps-song.pace[a].X.run_nps)[0];
+}
+function speedLine(song, part) {
+  const p=fastest(song,part);
+  return p ? `<span class="speed">${label(p)} · ${Number(song.pace[p].X.run_nps).toFixed(1)}/s over 5s</span>` : "";
+}
+function comparePace(s) {
+  const panel=$("pace"), available=parts.filter(p=>s.pace?.[p]?.X || s.pace?.[p]?.H);
+  if (!available.length) {
+    panel.innerHTML="<p>Note speed and rests need a local chart. PS3 ranks alone don’t show note timing.</p>";
+    return;
+  }
+  panel.innerHTML=`<div class="bar"><h3>Note speed</h3><select aria-label="Compare instrument">${available.map(p=>
+    `<option value="${p}">${label(p)}</option>`).join("")}</select></div><div class="comparison"></div>`;
+  const select=panel.querySelector("select");
+  select.value=fastest(s,$("part").value)||fastest(s)||available[0];
+  select.onchange=()=>{
+    const p=select.value, vocal=p==="vocals", {X,H}=s.pace[p];
+    const fmt=(n,suffix="")=>Number.isFinite(n)?n+suffix:"—";
+    const expert=X?.run_nps, hard=H?.run_nps;
+    const advice=vocal ? "Solo uses the same notes on Expert and Hard." :
+      !X || !H ? "Only one difficulty has chart data." :
+      expert>hard ? `Hard’s fastest run is ${Math.round(100*(expert-hard)/expert)}% slower.` :
+      expert===hard ? "The fastest runs have the same speed." : "Hard has a faster peak in this chart.";
+    const line=(title,fn)=>`<tr><th scope="row">${title}</th>${(vocal?[X]:[X,H]).map(m=>
+      `<td>${m ? fn(m) : "—"}</td>`).join("")}</tr>`;
+    panel.querySelector(".comparison").innerHTML=`
+      <table><thead><tr><th scope="col">Notes per second</th>${vocal?"<th>Solo</th>":"<th>Expert</th><th>Hard</th>"}</tr></thead>
+      <tbody>${line("Fastest 5s",m=>`<strong>${Number(m.run_nps).toFixed(1)}/s</strong><small>at ${clock(Math.floor(m.at_s))}</small>`)}
+      ${line("Quickest 1s",m=>fmt(m.burst,"/s"))}
+      ${line("Song average",m=>fmt(m.nps,"/s"))}
+      ${line("Avg. rest",m=>fmt(m.idle_ms," ms"))}</tbody></table>
+      <p class="advice">${advice}</p>
+      <details><summary>How to read this</summary><p>Each chord counts as one hit. The fastest five seconds show sustained speed. The quickest second catches short bursts. Average rest runs from release to the next hit, including breaks. Overlaps count as zero. Speed alone can’t tell you how tricky a pattern feels.</p></details>`;
+  };
+  select.onchange();
+}
 function meters(song) {
   return parts.map((part,i) => {
     const tier = song.difficulty[part];
@@ -115,7 +273,9 @@ function renderSongs() {
     (!focus || (part ? s[focus].includes(part) : s[focus].length))
   );
   const tier = s => part ? s.difficulty[part] ?? -1 : Math.max(-1, ...Object.values(s.difficulty).filter(v => v != null));
+  const speed = s => s.pace?.[fastest(s,part)]?.X?.run_nps ?? -1;
   selected.sort((a,b) => {
+    if (order === "pace") return speed(b) - speed(a);
     if (order === "difficulty") return tier(b) - tier(a);
     if (["seconds","vocal_parts"].includes(order)) return b[order] - a[order];
     return (a[order] || "").localeCompare(b[order] || "", undefined, {sensitivity:"base",numeric:true});
@@ -144,6 +304,7 @@ function renderSongs() {
     selected.map(s => `<button class="row" data-index="${songs.indexOf(s)}">
       <div class="track">${art(s)}<div><strong>${escapeHTML(s.title)}</strong>
         <span class="meta">${join(s.artist, duration(s.seconds))}</span>
+        ${part || order==="pace" ? speedLine(s,part) : ""}
         <span class="meta phone">${join(s.genre, s.state === "Built" ? s.state : "")}</span>
       </div></div>
       <div class="meta wide truncate">${join(s.genre || "—", s.state === "Built" ? s.state : "")}</div>
@@ -241,10 +402,22 @@ function detail(s) {
     <p>${join(s.state,s.genre,duration(s.seconds),count(s.vocal_parts,"voice"), s.sections && count(s.sections,"section"))}</p>
     ${s.busiest.length ? `<p>Busiest · ${s.busiest.map(label).join(", ")}</p>` : ""}
     ${s.solo_parts.length ? `<p>Solos · ${s.solo_parts.map(label).join(", ")}</p>` : ""}
-    <div id="vocalReview"></div>
+    <div id="listen"></div>
+    <p id="mediaStatus" role="status"></p>
+    <details id="artwork" hidden><summary>Album artwork</summary>
+      <p>Changes the shared Songbook image only. Lookup sends the artist and album to MusicBrainz.</p>
+      <button id="lookup" hidden>Find album art</button>
+      <label>Choose a cover<input id="choose" type="file" accept="image/jpeg,image/png,image/webp"></label>
+      <button id="revert" hidden>Restore default artwork</button><p id="artStatus" role="status"></p>
+    </details>
+    <section id="pace"></section>
     <table><thead><tr><th>Part</th><th>Tier</th><th>Notes</th><th>Distinct</th><th>Notes/s</th></tr></thead><tbody>${rows.join("")}</tbody></table>
     <p>Tiers run from 0 to 6. ${s.stats ? "Expert counts use one note per chord. Distinct counts lane combinations or sung pitches. Busiest means most notes." : "Note counts need a local chart."}</p>
+    <div id="vocalReview"></div>
     <p>${join(s.author,s.lyrics_source && "Lyrics · " + s.lyrics_source)}</p>`;
+  player(s);
+  artworkControls(s);
+  comparePace(s);
   addPlaytest(s);
   $("details").showModal();
   $("details").scrollTop = 0;
@@ -280,7 +453,7 @@ function formState() {
   $("approval-note").hidden = !fields.install.checked;
   fields.audio.required = retry?.status === "Needs audio";
   $("sidecars").hidden = media || !fields.audio.files.length;
-  $("hint").textContent = batch ? "Up to 50 songs. Waldo searches your music folders." :
+  $("hint").textContent = batch ? "Up to 50 songs. New songs need recordings in your music folders or connected Drive." :
     retry && !fields.audio.required ? "Resume from the first unfinished factory stage." :
     fields.audio.required || fields.audio.files.length ?
       (hosted ? "Up to 24 MB. Uploads stay private until the factory receives them." : "Upload files you own, up to 300 MB total.") :
@@ -333,7 +506,9 @@ form.addEventListener("submit", async event => {
       }
     }
     if (retry && hosted) data.set("attempt",retry.attempt);
-    await api(retry ? "queue/" + retry.row_id + "/retry" : "queue", data);
+    const result=await api(retry ? "queue/" + retry.row_id + "/retry" : "queue", data);
+    $("skipped").hidden=!result.skipped?.length;
+    $("skipped").textContent=result.skipped?.length ? "Added "+result.added+". Skipped "+result.skipped.join(" • ")+"." : "";
     $("entry").close();
     go(true);
     await refresh();

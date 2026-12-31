@@ -141,3 +141,117 @@ test("household playtests link to the local chart and only the owner can sync", 
   assert.deepEqual(result.playtests,[{...flag,id:1}]);
   assert.deepEqual((await (await pull(1,"owner")).json()).playtests,[]);
 });
+
+test("ignore installed copies, repeated requests and repeated batch lines without losing new songs", async()=>{
+  const installed={title:"Sea & Sun",artist:"André",state:"Installed"};
+  const sync=await call("report",JSON.stringify({rows:[],console:"At XMB",songs:[installed]}));
+  assert.equal(sync.status,200);
+  const old={title:"SEA and sun!",artist:"Andre"}, fresh={title:"Sea and Sun",artist:"Other Artist"};
+  assert.equal((await call("queue",submission([old]))).status,409);
+  assert.equal((await call("queue",submission([{title:old.title}]))).status,409);
+  const mixed=await call("queue",submission([old,fresh,fresh]));
+  const {added,skipped}=await mixed.json();
+  assert.equal(added,1);
+  assert.equal(skipped.length,2);
+  assert.equal((await call("queue",submission([fresh]),"guest")).status,409);
+  assert.equal((await call("queue",submission([{...old,mode:"Media"}]))).status,201);
+  const queue=await (await call("queue")).json();
+  assert.equal(queue.filter(r=>r.artist==="Other Artist").length,1);
+});
+
+test("authenticated on-demand media, fixed selectors, owner relay, expiry and cache",async()=>{
+  const cover="3".repeat(24),preview="4".repeat(24);
+  const data={rows:[],console:"At XMB",songs:[{cover,preview,play_id:"5".repeat(24)}]};
+  await call("report",JSON.stringify(data));
+  const request="media/preview/"+preview, pending="media-pending", ready="media-ready/preview/"+preview;
+  const audio=new Blob(["mock"],{type:"audio/mpeg"});
+  assert.equal((await call(request,"{}","")).status,401);
+  assert.equal((await call("media/preview/"+cover,"{}","guest")).status,404);
+  assert.equal((await call(ready,audio)).status,409);
+  assert.equal((await call(request,"{}","guest")).status,202);
+  assert.equal((await call(request)).status,202);
+  assert.equal((await call(pending,null,"guest")).status,403);
+  assert.deepEqual(await (await call(pending)).json(),[{kind:"preview",token:preview}]);
+  assert.equal((await call(ready,audio,"guest")).status,403);
+  assert.equal((await call(ready,"oops")).status,400);
+  assert.equal((await call(ready,new Blob([new Uint8Array(300001)],{type:"audio/mpeg"}))).status,413);
+  assert.equal((await call(ready,audio)).status,200);
+  assert.deepEqual(await (await call(pending)).json(),[]);
+  const reply=await call(request,null,"guest");
+  assert.equal(reply.headers.get("Content-Type"),"audio/mpeg");
+  assert.equal(await reply.text(),"mock");
+  assert.equal((await call("media/cover/"+cover,"{}","guest")).status,202);
+  assert.equal((await call("media-ready/cover/"+cover,new Blob(["image"],{type:"image/jpeg"}))).status,200);
+  env.DB.prepare("UPDATE song_media SET requested=0").run();
+  assert.equal((await call(request)).status,404);
+  await call(pending);
+  assert.equal(env.BUCKET.get(request),undefined);
+  assert.equal(await (await call("media/cover/"+cover)).text(),"image");
+});
+
+test("cover lookup needs an exact album and artist, accepts only image hosts, and supports restore",async t=>{
+  const play_id="7".repeat(24), path="album/"+play_id;
+  const sync=()=>call("report",JSON.stringify({rows:[],console:"At XMB",songs:[{play_id,album:"Sample",artist:"Test Band"}]}));
+  let name="Other", redirect="https://example.test/download/mbid-1/cover.jpg", calls=0;
+  t.mock.method(globalThis,"fetch",async url=>{
+    calls++;
+    if (String(url).startsWith("https://musicbrainz.org/")) return Response.json({"release-groups":[{
+      id:"01234567-0123-0123-0123-0123456789ab",title:"Sample","artist-credit":[{artist:{name}}]}]});
+    if (String(url).startsWith("https://coverartarchive.org/")) return Response.redirect(redirect,307);
+    assert.equal(String(url),"https://archive.org/download/mbid-1/cover.jpg");
+    return new Response("mock JPEG",{headers:{"Content-Type":"image/jpeg"}});
+  });
+  await sync();
+  assert.equal(calls,0);
+  assert.equal((await call(path,"{}","")).status,401);
+  assert.equal((await call(path,"{}")).status,404);
+  assert.equal(calls,1);
+  name="Test Band";
+  assert.equal((await call(path,"{}")).status,404);
+  assert.equal(calls,3);
+  redirect="https://archive.org/download/mbid-1/cover.jpg";
+  assert.equal((await call(path,"{}")).status,200);
+  await sync();
+  const album=async ()=>(await (await call("library")).json()).songs[0].albumArt;
+  assert.equal(await album(),play_id);
+  const image="media/album/"+play_id;
+  assert.equal(await (await call(image,null,"guest")).text(),"mock JPEG");
+  assert.equal((await call(path+"/choose","not a thumbnail")).status,400);
+  const jpeg=new Blob([new Uint8Array([255,216,255,224,255,217])],{type:"image/jpeg"});
+  assert.equal((await call(path+"/choose",jpeg,"guest")).status,200);
+  assert.equal((await (await call(image)).arrayBuffer()).byteLength,6);
+  assert.equal((await call(path+"/reset","{}")).status,200);
+  assert.equal(await album(),undefined);
+  assert.equal((await call(image)).status,404);
+});
+
+test("paired tab sends a requested preview to the signed-in household without forwarding the local key",async()=>{
+  const {runInNewContext}=await import("node:vm");
+  const {readFileSync}=await import("node:fs");
+  const token="9".repeat(24), paired="w".repeat(32), path="media/preview/"+token;
+  const snapshot={console:"At XMB",rows:[],songs:[{preview:token}]};
+  await call("report",JSON.stringify(snapshot));
+  assert.equal((await call(path,"{}","guest")).status,202);
+  const complete=Promise.withResolvers(), element={replaceChildren(){},append(){}};
+  const window={};
+  const fetch=async (url,opts={})=>{
+    try {
+      if (url.startsWith("http://127.0.0.1:5678/api/link")) {
+        assert.equal(opts.headers.Authorization,"Bearer "+paired);
+        assert.equal(opts.redirect,"error");
+        if (url.endsWith("/"+path)) return new Response("short sample",{headers:{"Content-Type":"audio/mpeg"}});
+        return Response.json(snapshot);
+      }
+      assert.ok(!JSON.stringify(opts).includes(paired));
+      assert.ok(url.startsWith("/api/"));
+      const result=await call(url.slice(5),opts.body);
+      if (url==="/api/media-ready/preview/"+token) complete.resolve(result.status);
+      return result;
+    } catch(e) {complete.reject(e);throw e;}
+  };
+  runInNewContext(readFileSync("link.js","utf8"),{window,fetch,location:{hash:""},sessionStorage:{getItem:()=>"5678."+paired},
+    document:{getElementById:()=>element,createElement:()=>({})},setTimeout(){},FormData,Blob});
+  window.songbook.status({owner:true,worker:true});
+  assert.equal(await complete.promise,200);
+  assert.equal(await (await call(path,null,"guest")).text(),"short sample");
+});
