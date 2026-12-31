@@ -9,7 +9,7 @@ if (key) {
   sessionStorage.setItem("waldo", key);
   history.replaceState(null, "", location.pathname);
 }
-let songs = [], queue = [], retry = null, showingQueue = false;
+let songs = [], queue = [], retry = null, showingQueue = false, locked = false;
 let factory = {};
 const covers = new Map();
 const escapeHTML = s => String(s ?? "").replace(/[&<>"']/g, c =>
@@ -24,13 +24,15 @@ async function api(path, body, blob = false) {
   const r = await fetch("/api/" + path, {headers:hosted ? {"X-Songbook":"1"} : {Authorization:"Bearer " + key}, body, method:body ? "POST" : "GET"});
   if (!r.ok) {
     const problem = await r.json().catch(() => ({}));
-    throw Error(problem.error || "Waldo could not finish this request. Refresh to check the queue.");
+    const error = Error(problem.error || "Waldo could not finish this request. Refresh to check the queue.");
+    error.invite = problem.invite === true;
+    throw error;
   }
   return blob ? r.blob() : r.json();
 }
 
 async function refresh() {
-  if ($("reload").disabled) return;
+  if ($("reload").disabled || locked) return;
   $("reload").disabled = true;
   try {
     const [library, requests] = await Promise.all([api("library"), api("queue")]);
@@ -39,7 +41,10 @@ async function refresh() {
     queue = requests;
     $("source").textContent = (library.mode === "google" ? "Google Sheets" : "Local queue") +
       (library.worker ? " · Auto-processing on" : " · Worker paused");
-    if (hosted) window.songbook.status(library);
+    if (hosted) {
+      window.songbook.status(library);
+      window.people?.status(library);
+    }
     $("waiting").textContent = queue.filter(r => !["Installed","Built","Exported"].includes(r.status)).length || "";
     const genre = $("genre").value;
     $("genre").length = 1;
@@ -51,6 +56,12 @@ async function refresh() {
     renderSongs();
     renderQueue();
   } catch (e) {
+    if (hosted && e.invite && window.people) {
+      // Not a member: show only the invitation screen.
+      locked = true;
+      window.people.locked();
+      return;
+    }
     $("alert").hidden = false;
     $("alert").textContent = e.message;
   } finally {
@@ -258,9 +269,9 @@ function renderQueue() {
     const complete = ["Built","Exported","Installed"].includes(r.status);
     return `<article class="job"><div class="bar"><div class="name">${escapeHTML(r.title)}</div>
       <span class="badge ${needs || failed ? "warn" : complete ? "good" : ""}">${escapeHTML(r.status || "Queued")}</span></div>
-      <p>${join(r.artist,r.mode,r.updated)}</p><p>${escapeHTML(r.qa_summary)}</p>
+      <p>${join(r.artist,r.mode,r.updated,r.by && "Asked by " + r.by)}</p><p>${escapeHTML(r.qa_summary)}</p>
       ${hosted ? window.songbook.actions(r) : ""}
-      ${needs || failed ? `<button data-retry="${queue.length-1-i}">${needs ? "Attach file" : "Retry request"}</button>` : ""}</article>`;
+      ${(needs || failed) && (!hosted || factory.owner || r.mine) ? `<button data-retry="${queue.length-1-i}">${needs ? "Attach file" : "Retry request"}</button>` : ""}</article>`;
   }).join("") || empty("The queue is empty", "Add a song here or paste a list of requests.", "New request", "new");
 }
 

@@ -26,6 +26,7 @@
   <div class="bar"><nav aria-label="Song manager">
     <button id="library" aria-pressed="true">Library</button>
     <button id="requests" aria-pressed="false">Requests <small id="waiting"></small></button>
+    <button id="people-open" hidden>People</button>
   </nav><button id="reload" class="icon" aria-label="Refresh"><svg><use href="#refresh"/></svg></button></div>
   <div id="connection" hidden></div>
   <div id="paired" hidden></div>
@@ -53,7 +54,30 @@
     <h1>Requests</h1><p id="source"></p>
     <div id="queue"></div>
   </section>
+  <section id="gate" hidden>
+    <h1>Invitation needed</h1>
+    <p>Songbook is private. Ask the owner for an invitation link, then open it on this device while signed in.</p>
+    <button class="primary" id="join" hidden>Join Songbook</button>
+    <p id="join-status" role="status"></p>
+  </section>
 </main>
+<dialog id="people">
+  <button class="icon dismiss" aria-label="Close"><svg><use href="#close"/></svg></button>
+  <h2>People</h2>
+  <p>Members can browse the library, request songs and save playtests. Only you can pair the factory or install on the PS3. Each link works once.</p>
+  <form id="invite-form">
+    <label>Name · optional<input name="label" maxlength="40" autocomplete="off" placeholder="Sam"></label>
+    <button class="primary" type="submit">Invite someone</button>
+  </form>
+  <div id="invite-result" hidden>
+    <p id="invite-note"></p>
+    <input id="invite-link" readonly aria-label="Invitation link">
+    <div class="pair"><button type="button" id="invite-copy">Copy</button><button type="button" id="invite-share" hidden>Share</button></div>
+  </div>
+  <p id="people-status" role="status"></p>
+  <h3>Members</h3><ul id="member-list" class="people"></ul>
+  <h3>Pending invites</h3><ul id="invite-list" class="people"></ul>
+</dialog>
 <dialog id="details"><button class="icon dismiss" aria-label="Close"><svg><use href="#close"/></svg></button><div id="info"></div></dialog>
 <dialog id="entry">
   <button class="icon dismiss" aria-label="Close"><svg><use href="#close"/></svg></button>

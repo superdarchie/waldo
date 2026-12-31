@@ -4,9 +4,11 @@ import {existsSync} from "node:fs";
 const read = path => readFile(path,"utf8");
 const web = existsSync("web/index.html") ? "web" : "../rb3f/web";
 const assets = {
-  "/":["text/html",(await read(web+"/index.html")).replace('<script defer','<script defer src="/assets/link.js"></script>\n  <script defer')],
+  "/":["text/html",(await read(web+"/index.html")).replace('<script defer','<script defer src="/assets/link.js"></script>\n  '+
+    '<script defer src="/assets/people.js"></script>\n  <script defer')],
   "/assets/app.js":["text/javascript",await read(web+"/app.js")],
   "/assets/link.js":["text/javascript",await read("link.js")],
+  "/assets/people.js":["text/javascript",await read("people.js")],
   "/assets/style.css":["text/css",await read(web+"/style.css")]
 };
 await mkdir("dist/server",{recursive:true});

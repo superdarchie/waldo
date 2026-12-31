@@ -154,3 +154,20 @@ a {color:var(--mint)}
 .playtest li {border-top:1px solid var(--line);padding:9px 0}
 .playtest [role=status]:empty,.playtest ul:empty {display:none}
 #info .playtest p {font-size:.875rem;color:var(--dim);line-height:1.45}
+
+body.locked header .primary,body.locked main>:not(#gate) {display:none !important}
+#gate .primary {margin-top:20px}
+#gate [role=status] {margin-top:14px}
+#people>p,#people [role=status] {margin-top:12px}
+#people [role=status]:empty {display:none}
+#people h3 {font-size:1rem;margin-top:22px}
+#invite-form .primary,#invite-result .pair {margin-top:14px}
+#invite-form .primary {width:100%}
+#invite-result input {width:100%;margin-top:12px;background:var(--base);font-size:14px}
+#invite-result .pair button {flex:1}
+.people {list-style:none;padding:0;margin:8px 0 0}
+.people li {display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:10px 0}
+.people li>div {min-width:0}
+.people strong,.people span {display:block;overflow-wrap:anywhere}
+.people span,.people .none {color:var(--dim);font-size:14px}
+.people button {flex:none}

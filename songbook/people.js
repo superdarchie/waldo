@@ -1,0 +1,121 @@
+// Hosted only: in-app invitations. A #join= token is read once, removed from the address bar
+// and sent only in the body of POST /api/join. Member e-mails reach the owner's tab only.
+window.people = (() => {
+  const $ = id => document.getElementById(id);
+  const headers = {"X-Songbook":"1"};
+  const found = location.hash.match(/^#join=([\w-]{43})$/);
+  if (location.hash.startsWith("#join=")) {
+    if (found) sessionStorage.setItem("joinToken", found[1]);
+    history.replaceState(null, "", location.pathname);
+  }
+  const day = ms => new Date(ms).toLocaleDateString([], {month:"short", day:"numeric"});
+  async function send(path, body) {
+    const r = await fetch("/api/" + path, {method:body ? "POST" : "GET", body,
+      headers:body ? {...headers, "Content-Type":"application/json"} : headers});
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw Error(data.error || "Songbook could not finish this request.");
+    return data;
+  }
+  function entry(text, detail, button, data) {
+    const li = document.createElement("li"), info = document.createElement("div");
+    const strong = document.createElement("strong"), small = document.createElement("span");
+    strong.textContent = text;
+    small.textContent = detail;
+    info.append(strong, small);
+    const action = document.createElement("button");
+    action.type = "button";
+    action.textContent = button;
+    Object.assign(action.dataset, data);
+    li.append(info, action);
+    return li;
+  }
+  function placeholder(list, text) {
+    const li = document.createElement("li");
+    li.className = "none";
+    li.textContent = text;
+    list.append(li);
+  }
+  async function load() {
+    const {members, invites} = await send("members");
+    const ml = $("member-list"), il = $("invite-list");
+    ml.replaceChildren();
+    il.replaceChildren();
+    for (const m of members)
+      ml.append(entry(m.label || m.email, (m.label ? m.email + " · " : "") + "Joined " + day(m.joined), "Remove",
+        {remove:m.id, name:m.label || m.email}));
+    for (const i of invites)
+      il.append(entry(i.label || "Unnamed invite", "Expires " + day(i.expires), "Revoke", {revoke:i.id}));
+    if (!members.length) placeholder(ml, "No members yet.");
+    if (!invites.length) placeholder(il, "No pending invites.");
+  }
+  async function act(task) {
+    const status = $("people-status");
+    status.textContent = "";
+    try { await task(); await load(); } catch (e) { status.textContent = e.message; }
+  }
+  $("people-open").onclick = () => {
+    $("invite-result").hidden = true;
+    $("people-status").textContent = "";
+    $("people").showModal();
+    act(async () => {});
+  };
+  $("invite-form").onsubmit = e => {
+    e.preventDefault();
+    const field = $("invite-form").elements.label, button = $("invite-form").querySelector("[type=submit]");
+    button.disabled = true;
+    act(async () => {
+      const label = field.value.trim();
+      const made = await send("invites", JSON.stringify(label ? {label} : {}));
+      field.value = "";
+      $("invite-link").value = made.link;
+      $("invite-note").textContent = "Send this link" + (label ? " to " + label : "") + ". It works once and expires " +
+        day(made.expires) + ". It is shown only now.";
+      $("invite-share").hidden = !navigator.share;
+      $("invite-result").hidden = false;
+    }).finally(() => { button.disabled = false; });
+  };
+  $("invite-copy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($("invite-link").value);
+      $("people-status").textContent = "Link copied.";
+    } catch {
+      $("invite-link").select();
+      $("people-status").textContent = "Select the link and copy it.";
+    }
+  };
+  $("invite-share").onclick = () =>
+    navigator.share({title:"Waldo Songbook", text:"Join Waldo Songbook", url:$("invite-link").value}).catch(() => {});
+  $("people").addEventListener("click", e => {
+    const btn = e.target.closest("button");
+    if (btn?.dataset.revoke) act(() => send("invites/" + btn.dataset.revoke + "/revoke", "{}"));
+    if (btn?.dataset.remove && confirm("Remove " + btn.dataset.name + "? They lose access right away. Their past requests stay."))
+      act(() => send("members/" + btn.dataset.remove + "/remove", "{}"));
+  });
+  $("join").onclick = async () => {
+    const status = $("join-status"), token = sessionStorage.getItem("joinToken");
+    $("join").disabled = true;
+    try {
+      await send("join", JSON.stringify({token}));
+      status.textContent = "You're in. Opening Songbook…";
+      location.reload();
+    } catch (e) {
+      status.textContent = e.message;
+      $("join").hidden = true;
+    } finally {
+      sessionStorage.removeItem("joinToken");
+      $("join").disabled = false;
+    }
+  };
+  return {
+    status(info) {
+      // A member or the owner opening a link leaves it unused for the person it was meant for.
+      sessionStorage.removeItem("joinToken");
+      $("people-open").hidden = !info.owner;
+    },
+    locked() {
+      document.body.classList.add("locked");
+      $("gate").hidden = false;
+      $("join").hidden = !sessionStorage.getItem("joinToken");
+    }
+  };
+})();

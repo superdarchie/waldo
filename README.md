@@ -1,6 +1,6 @@
 # Waldo
 
-[**Open Waldo Songbook**](https://waldo-songbook.unhurriedheron2048.chatgpt.site) on either phone. Sign in with an invited account and bookmark that address or add it to your home screen. It works away from home. Songbook saves new requests while the factory is offline and displays its last library snapshot.
+[**Open Waldo Songbook**](https://waldo-songbook.unhurriedheron2048.chatgpt.site) on either phone. Sign in, open the invitation link the owner sent you once and tap **Join Songbook** (see [Invite people](#invite-people)), then bookmark the plain address or add it to your home screen. It works away from home. Songbook saves new requests while the factory is offline and displays its last library snapshot.
 
 ## Request a new song
 
@@ -23,6 +23,22 @@ The comparison launcher can also install new song folders over FTP with Rock Ban
 Tap a vocal song in **Library** and go to **Vocal playtest**. Pick Solo or a harmony part, enter the song time in minutes and seconds, choose what happened and tap **Save moment**. Either household member can mark a passage while the factory is offline. The hosted site shares these reports. Reconnect the updated home factory once to enable the controls for your songs.
 
 Run [a vocal comparison](docs/VOCAL_LAB.md) to check the flagged passages across the available models. The phone shows measurements for the local chart after a fresh vocal check. Songs known only from PS3 metadata can still collect reports.
+
+## Invite people
+
+Songbook admits only the owner (the `FACTORY_OWNER` account) and people the owner invited from inside the app. Anyone else who signs in sees an **Invitation needed** page and nothing else.
+
+**Invite someone.** Signed in as the owner, tap **People**, optionally type a name that only you will see, and tap **Invite someone**. Use **Copy** or **Share** and send the link privately. Each link works once, expires after 7 days and is shown only at that moment; Songbook stores only a hash of it. The person opens the link while signed in and taps **Join Songbook**. The browser removes the link's secret part from the address bar straight away. **Revoke** cancels an unused link. **Remove** ends a member's access at once; their past requests stay in the queue without their name.
+
+**What members can do.** Browse the library, request songs (with a recording up to 24 MB), attach a file to or retry their own requests, and save vocal playtests. They see every request's title and status but not who asked, and never see anyone's e-mail address. They cannot pair the factory, ask for a PS3 install or manage people. Only the owner sees who asked for a request and members' e-mail addresses. The factory never receives who asked.
+
+**Limits** (the owner is exempt): 3 songs in progress per member, 5 new requests per member in 24 hours, and no new member requests while 20 songs are in progress in total. In progress means queued or being processed; requests that need audio, failed or are built do not count. The constants are at the top of `songbook/worker.mjs`.
+
+**Deployment order.**
+
+1. Deploy this version. It immediately restricts Songbook to the owner and in-app members. Existing household accounts are locked out until they join: earlier requests do not record who filed them, so they cannot be turned into members automatically. Those earlier requests stay; only the owner can retry them.
+2. Send each existing household member a link and check that they appear under **Members**.
+3. Only then, if wanted, widen the hosting platform's sign-in policy so that accounts that are not on the platform's own list can reach the site. That is a setting on the hosting platform, which this repository cannot see or check. If the platform cannot admit signed-in accounts beyond its own invite list, friends must still be added there as well, and in-app invites then only control what they can do.
 
 ## Connect the home factory
 

@@ -29,6 +29,8 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
   approves each one on this PC with `rb3f sheets approve`. Never send it paths, IDs, folder
   names, the console address, error text or lyrics (`rb3f/connected.py` decides what it sees;
   playtests reach it only as a keyed play id, a chart hash, times, parts and issue codes).
+  Access is default-deny: one gate in `songbook/worker.mjs` admits only `FACTORY_OWNER` and members who
+  redeemed an in-app invite, and who filed a request is never put in anything the factory receives.
 - **Paths.** Windows long paths are off on this machine. If the project sits under a long path, map
   a short drive (`subst R: <project>`); `rb3f.config` uses `R:\` only while it maps to the
   checkout. Run Python as `.venv\Scripts\python.exe -I -m rb3f ...` (`python -I rb3f_dev.py ...`
