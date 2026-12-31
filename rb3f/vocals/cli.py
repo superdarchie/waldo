@@ -13,7 +13,8 @@ def cmd_vocals(a):
             update_song=not a.analysis_only, pitch_fill=not a.no_pitch_fill,
             language_search=not a.no_language_search, out_path=a.out,
             duet={"on": True, "off": False, "auto": None}[a.duet], lyrics_check=a.lyrics_check, redecode=a.redecode,
-            asr2=not a.no_asr2, ignore_lyrics=a.ignore_lyrics)
+            asr2=not a.no_asr2, ignore_lyrics=a.ignore_lyrics, pitch_tracker=a.pitch_tracker,
+            octaves=a.octaves, talkies=a.talkies)
     if a.out:
         print(f"vocals done in {time.time() - t0:.1f} s (written to {a.out} only)")
         return
@@ -76,19 +77,31 @@ def cmd_check(a):
     from rb3f import config
     from rb3f.vocals.check import run
 
-    run(config.song_dir(a.slug), a.out, png=not a.no_png)
+    run(config.song_dir(a.slug), a.out, png=not a.no_png, candidate=a.candidate)
 
 
 def cmd_eval(a):
     from rb3f.vocals.evaluate import evaluate_song
 
-    evaluate_song(a.slug, a.reference, align_test=a.align_test, out=a.out)
+    evaluate_song(a.slug, a.reference, align_test=a.align_test, out=a.out, candidate=a.candidate)
+
+
+def cmd_compare(a):
+    from rb3f.vocals.compare import compare_song
+
+    for slug in a.slugs:
+        compare_song(slug, swift=a.swift)
 
 
 def register(sub):
     p = sub.add_parser("vocals", help="lyrics (lyrics.txt or ASR) -> alignment -> syllables -> pitch -> analysis/vocals.json")
     p.add_argument("slug")
     p.add_argument("--fresh-asr", action="store_true", help="re-run ASR even if vocals.json holds a transcript")
+    p.add_argument("--pitch-tracker", choices=["fcpe", "swift"], help="vocal pitch model (default fcpe)")
+    p.add_argument("--octaves", choices=["auto", "range"],
+                   help="range keeps the detected register except for folding into RB3's playable range")
+    p.add_argument("--talkies", choices=["auto", "conservative", "off"],
+                   help="automatic spoken phrases. Explicit spoken tags still apply")
     p.add_argument("--asr-model", default="large-v3")
     p.add_argument("--language", default=None, help="ASR language code (default: song.json 'language' or en)")
     p.add_argument("--no-harmony", action="store_true", help="skip backing-vocal analysis")
@@ -128,13 +141,20 @@ def register(sub):
     p = sub.add_parser("vocals-check", help="reference-free check of chart.json vocals against the lead stem "
                                             "(independent pitch tracker): per-note verdicts, flagged windows as PNGs")
     p.add_argument("slug")
-    p.add_argument("--out", help="output folder (default songs/<slug>/qa/vocals)")
+    p.add_argument("--candidate", help="check a scratch vocals.json in memory, writing to qa/vocals_candidate by default")
+    p.add_argument("--out", help="output folder (default songs/<slug>/qa/vocals for the current chart)")
     p.add_argument("--no-png", action="store_true")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("vocals-compare", help="check the current chart and fresh one-change vocal variants side by side")
+    p.add_argument("slugs", nargs="+", help="local song folders with stems and chart.json")
+    p.add_argument("--swift", action="store_true", help="include the optional SwiftF0 tracker")
+    p.set_defaults(func=cmd_compare)
 
     p = sub.add_parser("vocals-eval", help="compare vocals.json / tochart output with a reference RB3 MIDI (numbers only)")
     p.add_argument("slug")
     p.add_argument("reference", help="path to a reference .mid with PART VOCALS / HARM tracks")
+    p.add_argument("--candidate", help="also score a scratch vocals.json at the main chart's reference offset")
     p.add_argument("--align-test", action="store_true",
                    help="also test forced alignment using the reference's own lyric syllables (in memory only)")
     p.add_argument("--out", help="write the numeric results to this JSON file")

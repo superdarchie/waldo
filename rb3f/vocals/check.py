@@ -7,7 +7,8 @@ of the FCPE tracker that built the notes) and reports:
 * per pitched note: ok / octave (sung pitch +-12 or 24 st away, within OK_ST) / wrong (further than
   OK_ST) / silent (voiced share < SILENT_SHARE); talkies: ok / silent;
 * per phrase: sung time inside the marker vs the marker length;
-* uncovered sung time (voiced, loud frames outside every phrase);
+* uncovered sung time outside phrases, actual time under notes and gaps inside phrases;
+* pitch agreement weighted by sung time, with and without octave folding;
 * per WINDOW_S window: flags, and a PNG for every flagged window in `<song>/qa/vocals/`
   (default) - sung pitch dots over note boxes coloured by verdict, phrases shaded, time ticks only;
   no lyric text is drawn or written.
@@ -19,11 +20,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 
 from rb3f.vocals.common import HOP, SR16, frame_db, log, read_mono, release_gpu, torch_device
+from rb3f.vocals.coverage import runs
 
 OK_ST = 1.5
 SILENT_SHARE = 0.3
@@ -31,32 +34,35 @@ WINDOW_S = 20.0
 BAD_SHARE = 0.3          # window flag: share of pitched notes that are octave / wrong / silent
 UNCOVERED_WIN_S = 3.0    # window flag: sung seconds outside phrases
 LOW_SUNG_RATIO = 0.25    # phrase flag: sung time / marker length
+NOTE_GAP_S = 1.0         # uninterrupted voicing inside a phrase with no note
 
 
 def vocals_hash(chart) -> str:
     h = hashlib.sha1()
-    for k in ("vocals", "harm2", "harm3"):
+    for k in ("vocals", "harm1", "harm2", "harm3"):
         v = chart.parts.get(k)
         if v is None:
             continue
         h.update(k.encode())
         for n in sorted(v.notes, key=lambda n: n.tick):
-            h.update(f"{n.tick},{n.dur},{n.pitch};".encode())
+            h.update(f"{n.tick},{n.dur},{n.pitch},{n.flags},{n.lyric == '+'};".encode())
         for s in sorted(v.phrases, key=lambda s: s.tick):
             h.update(f"P{s.tick},{s.dur};".encode())
     return h.hexdigest()[:16]
 
 
-def lead_audio(song_dir: Path) -> np.ndarray:
+def lead_audio(song_dir: Path, analysis: dict | None = None) -> np.ndarray:
     """Lead stem at 16 kHz, with the backing mixed in over the spans vocals.json promoted (as the
     analysis did); for a duet the full vocal stem (PART VOCALS alternates between the singers).
     Read only - nothing is cached or written."""
     st = song_dir / "stems"
     vj = song_dir / "analysis" / "vocals.json"
     spans, duet = [], False
-    if vj.exists():
+    if analysis is not None or vj.exists():
         try:
-            sm = json.loads(vj.read_text(encoding="utf-8")).get("summary") or {}
+            if analysis is None:
+                analysis = json.loads(vj.read_text(encoding="utf-8"))
+            sm = analysis.get("summary") or {}
             spans = sm.get("backing_promoted_spans") or []
             duet = bool((sm.get("duet") or {}).get("detected"))
         except Exception:
@@ -92,8 +98,11 @@ def crepe_track(x16: np.ndarray, device: str | None = None) -> dict:
                 continue
             f, p = torchcrepe.predict(seg, SR16, hop, 65.0, 1100.0, "full", return_periodicity=True,
                                       batch_size=512, device=dev, pad=True)
-            f0s.append(f[0].cpu().numpy())
-            pers.append(p[0].cpu().numpy())
+            # pad=True includes the endpoint of a whole chunk. It is the first
+            # frame of the next chunk, not an extra 10 ms of audio.
+            frames = (seg.shape[1] + hop - 1) // hop
+            f0s.append(f[0, :frames].cpu().numpy())
+            pers.append(p[0, :frames].cpu().numpy())
     release_gpu()
     f0 = np.concatenate(f0s) if f0s else np.zeros(0)
     per = np.concatenate(pers) if pers else np.zeros(0)
@@ -122,8 +131,50 @@ def _verdict(sung: np.ndarray, voiced: np.ndarray, pitch: int | None) -> str:
     return "wrong"
 
 
+def _playability(notes, trk, inph):
+    """Time-weighted diagnostics. Each frame contributes at most once, even on a melisma."""
+    voiced = trk["voiced"]
+    target = np.full(len(voiced), np.nan)
+    talky = np.zeros(len(voiced), bool)
+    for n in notes:
+        a = max(0, round(n["t0"] / HOP))
+        b = max(a + 1, round(n["t1"] / HOP))
+        if n["talky"]:
+            talky[a:b] = True
+        else:
+            target[a:b] = n["pitch"]
+    pitched = np.isfinite(target)
+    under = pitched | talky
+    diff = trk["midi"] - target
+    exact = voiced & (np.abs(diff) <= OK_ST)
+    folded = voiced & (np.abs((diff + 6) % 12 - 6) <= OK_ST)
+    missing = voiced & ~under
+    gaps = runs(missing & inph)
+    longest = max(gaps, key=lambda g: g[1] - g[0], default=(0, 0))
+
+    def seconds(mask):
+        return round(float(mask.sum()) * HOP, 2)
+
+    def share(hit, base):
+        return round(float(hit.sum() / base.sum()), 3) if base.any() else None
+
+    cont = sum(n["continuation"] for n in notes)
+    return {"syllables": len(notes) - cont, "continuations": cont,
+            "voiced_s": seconds(voiced), "voiced_under_note_s": seconds(voiced & under),
+            "voiced_without_note_s": seconds(missing), "inside_phrase_without_note_s": seconds(missing & inph),
+            "longest_inside_gap_s": round((longest[1] - longest[0]) * HOP, 2),
+            "unvoiced_under_note_s": seconds(~voiced & under), "talky_s": seconds(talky),
+            "voiced_under_pitch_s": seconds(voiced & pitched),
+            "same_register_share": share(exact, voiced & pitched),
+            "octave_folded_share": share(folded, voiced & pitched),
+            "octave_folded_voiced_recall": share(folded, voiced)}, gaps
+
+
 def check(chart, tm, trk: dict) -> dict:
-    v = chart.parts.get("vocals")
+    return _check_part(chart.parts["vocals"], tm, trk)
+
+
+def _check_part(v, tm, trk: dict) -> dict:
     n_fr = len(trk["midi"])
     fr = lambda t: max(0, min(n_fr, int(round(t / HOP))))
     notes = []
@@ -133,7 +184,7 @@ def check(chart, tm, trk: dict) -> dict:
         talky = n.pitch is None or any(c in (n.flags or "") for c in "#^")
         verdict = _verdict(trk["midi"][a:b], trk["voiced"][a:b], None if talky else n.pitch)
         notes.append({"t0": round(t0, 3), "t1": round(t1, 3), "pitch": None if talky else n.pitch, "talky": talky,
-                      "verdict": verdict})
+                      "continuation": "+" in (n.flags or "") or getattr(n, "lyric", "") == "+", "verdict": verdict})
     phrases = []
     inph = np.zeros(n_fr, bool)
     for s in sorted(v.phrases, key=lambda s: s.tick):
@@ -143,6 +194,7 @@ def check(chart, tm, trk: dict) -> dict:
         sung = float(trk["voiced"][a:b].sum() * HOP)
         phrases.append({"t0": round(t0, 3), "t1": round(t1, 3), "sung_s": round(sung, 2),
                         "ratio": round(sung / max(HOP, t1 - t0), 2)})
+    playability, gaps = _playability(notes, trk, inph)
     unc = trk["voiced"] & ~inph
     from scipy.ndimage import binary_opening
 
@@ -164,13 +216,16 @@ def check(chart, tm, trk: dict) -> dict:
             flags.append(f"{bad}/{len(wn)} notes octave/wrong/silent")
         if u >= UNCOVERED_WIN_S:
             flags.append(f"{u:.1f} s sung outside phrases")
+        for a, b in gaps:
+            if (b - a) * HOP >= NOTE_GAP_S and a * HOP < w1 and b * HOP > w0:
+                flags.append(f"{a * HOP:.2f}-{b * HOP:.2f} s sung inside phrase without a note")
         if lowp:
             flags.append(f"{len(lowp)} phrases mostly unsung")
         windows.append({"t0": round(float(w0), 1), "t1": round(float(w1), 1), "notes": len(wn), "bad": bad,
                         "uncovered_s": round(u, 1), "flags": flags})
     return {"tracker": trk.get("tracker"), "notes": cnt, "pitched_notes": len(pitched),
             "bad_share": round((cnt["octave"] + cnt["wrong"] + cnt["silent"]) / max(1, len(pitched)), 3),
-            "uncovered_s": round(float(unc.sum() * HOP), 1),
+            "uncovered_s": round(float(unc.sum() * HOP), 1), "playability": playability,
             "phrase_sung_ratio_p50": round(float(np.median([p["ratio"] for p in phrases])), 2) if phrases else None,
             "phrases_mostly_unsung": sum(1 for p in phrases if p["ratio"] < LOW_SUNG_RATIO),
             "windows": windows, "_notes": notes, "_phrases": phrases}
@@ -238,6 +293,9 @@ def check_harmony(chart, tm, trk_b: dict) -> dict:
             t0, t1 = tm.tick_to_sec(n.tick), tm.tick_to_sec(n.tick + max(1, n.dur))
             a, b = fr(t0), max(fr(t0) + 1, fr(t1))
             under[a:b] = True
+            if n.pitch is None or any(c in (getattr(n, "flags", "") or "") for c in "#^"):
+                cnt["talky"] = cnt.get("talky", 0) + 1
+                continue
             v = _verdict(trk_b["midi"][a:b], trk_b["voiced"][a:b], n.pitch)
             cnt["ok" if v in ("ok", "octave") else ("silent" if v == "silent" else "other")] += 1
         res[k] = {**cnt, "notes": len(p.notes)}
@@ -249,32 +307,111 @@ def check_harmony(chart, tm, trk_b: dict) -> dict:
     return res
 
 
-def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
-    from rb3f.model import Chart
+def check_duet(chart, tm, lead: dict, backing: dict) -> dict:
+    """Evaluate each part against its own stem. Route solo notes by chart identity
+    only, never by which tracker agrees better. Unisons can be ambiguous."""
+    from rb3f.model import VocalPart
+
+    solo = chart.parts["vocals"]
+    keys = {k: {(n.tick, n.pitch) for n in chart.parts[k].notes} for k in ("harm1", "harm2")}
+    by_part = {"harm1": [], "harm2": []}
+    ambiguous = unmatched = 0
+    for n in solo.notes:
+        owners = [k for k in keys if (n.tick, n.pitch) in keys[k]]
+        if len(owners) == 1:
+            by_part[owners[0]].append(n)
+        elif owners:
+            ambiguous += 1
+        else:
+            unmatched += 1
+    result = {"ambiguous_solo_notes": ambiguous, "unmatched_solo_notes": unmatched}
+    for k, trk in (("harm1", lead), ("harm2", backing)):
+        part = VocalPart(notes=chart.parts[k].notes, phrases=solo.phrases)
+        full = _check_part(part, tm, trk)
+        own = _check_part(VocalPart(notes=by_part[k]), tm, trk)
+        result[k] = {"notes": full["notes"], "playability": full["playability"],
+                     "solo_notes": own["notes"], "solo_octave_folded_share": own["playability"]["octave_folded_share"]}
+    return result
+
+
+class ReferenceTracks:
+    """One song's independent measurements. Reuse the baseline signal across all variants."""
+
+    def __init__(self, song_dir: Path, analysis: dict):
+        self.song_dir = song_dir
+        self.stems = song_dir / "stems"
+        self.summary = analysis.get("summary") or {}
+        self.use_mix = bool((self.summary.get("duet") or {}).get("detected") and self.has("vocals"))
+
+    def has(self, name):
+        return (self.stems / f"{name}.wav").exists()
+
+    @cached_property
+    def mix(self):
+        return crepe_track(read_mono(self.stems / "vocals.wav"))
+
+    @cached_property
+    def singer_a(self):
+        return crepe_track(read_mono(self.stems / "vocals_lead.wav"))
+
+    @cached_property
+    def backing(self):
+        return crepe_track(backing_audio(self.song_dir))
+
+    @cached_property
+    def lead(self):
+        if self.use_mix:
+            return self.mix
+        if not self.summary.get("backing_promoted_spans"):
+            return self.singer_a if self.has("vocals_lead") else self.mix
+        return crepe_track(lead_audio(self.song_dir, {"summary": self.summary}))
+
+
+def run(song_dir: Path, out_dir: Path | None = None, png: bool = True, candidate: str | Path | None = None,
+        reference: ReferenceTracks | None = None) -> dict:
+    from rb3f.model import Chart, part_from_json
     from rb3f.timing import TempoMap
 
     song_dir = Path(song_dir)
     cp = song_dir / "chart" / "chart.json"
     ch = Chart.load(cp)
     tm = TempoMap.from_chart(ch)
-    trk = crepe_track(lead_audio(song_dir))
+    vjp = Path(candidate) if candidate else song_dir / "analysis" / "vocals.json"
+    vj = json.loads(vjp.read_text(encoding="utf-8")) if candidate or vjp.exists() else {}
+    sm = vj.get("summary") or {}
+    if candidate:
+        from rb3f.vocals.tochart import parts_from_vocals
+
+        parts, _ = parts_from_vocals(vj, tm)
+        for k in ("vocals", "harm1", "harm2", "harm3"):
+            if parts.get(k) is None:
+                ch.parts.pop(k, None)
+            else:
+                ch.parts[k] = part_from_json(parts[k])
+    reference = reference or ReferenceTracks(song_dir, vj)
+    trk = reference.lead
     rep = check(ch, tm, trk)
-    xb = backing_audio(song_dir)
-    if "harm1" in ch.parts and (song_dir / "stems" / "vocals.wav").exists():
-        xb = read_mono(song_dir / "stems" / "vocals.wav")     # duet layout: both singers' own lines
-    if xb is not None and any(ch.parts.get(k) is not None for k in ("harm2", "harm3")):
-        rep["harmony"] = check_harmony(ch, tm, crepe_track(xb))
+    if ("coverage" in (vj.get("duet") or {}) and {"harm1", "harm2"} <= ch.parts.keys()
+            and reference.has("vocals_lead") and reference.has("vocals_backing")):
+        rep["duet"] = check_duet(ch, tm, reference.singer_a, reference.backing)
+    if "harm1" in ch.parts and reference.has("vocals"):
+        # Keep the mixed-voice diagnostic for comparison with old reports.
+        rep["harmony"] = check_harmony(ch, tm, reference.mix)
+        rep["harmony_reference"] = "mixed vocals"
+    elif reference.has("vocals_backing") and any(ch.parts.get(k) is not None for k in ("harm2", "harm3")):
+        rep["harmony"] = check_harmony(ch, tm, reference.backing)
+        rep["harmony_reference"] = "backing"
     rep["chart_vocals_hash"] = vocals_hash(ch)
-    vjp = song_dir / "analysis" / "vocals.json"
-    if vjp.exists():                       # words the two recognisers read differently (no lyrics.txt)
-        agr = (json.loads(vjp.read_text(encoding="utf-8")).get("summary") or {}).get("asr_agreement") or {}
-        if agr:
-            rep["recognisers"] = {"flagged_share": agr.get("charted_flagged_share"),
-                                  "doubtful_windows": agr.get("doubtful_windows") or []}
-            for t0, t1, sh, n in rep["recognisers"]["doubtful_windows"]:
-                log(f"vocal check: words doubtful at {t0:.0f}-{t1:.0f} s ({sh:.0%} of {n} words read differently "
-                    "by the two recognisers)")
-    out = Path(out_dir) if out_dir else song_dir / "qa" / "vocals"
+    agr = sm.get("asr_agreement") or {}
+    if agr:
+        rep["recognisers"] = {"flagged_share": agr.get("charted_flagged_share"),
+                              "doubtful_windows": agr.get("doubtful_windows") or []}
+        for t0, t1, sh, n in rep["recognisers"]["doubtful_windows"]:
+            log(f"vocal check: words doubtful at {t0:.0f}-{t1:.0f} s ({sh:.0%} of {n} words read differently "
+                "by the two recognisers)")
+    rep["source"] = "candidate" if candidate else "chart"
+    rep["analysis_settings"] = {k: sm.get(k) for k in ("pitch_tracker", "octaves", "talkies")}
+    out = Path(out_dir) if out_dir else song_dir / "qa" / ("vocals_candidate" if candidate else "vocals")
     out.mkdir(parents=True, exist_ok=True)
     for f in out.glob("window_*.png"):
         f.unlink()
@@ -286,8 +423,10 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True) -> dict:
                 w["png"] = f.name
     keep = {k: v for k, v in rep.items() if not k.startswith("_")}
     (out / "check.json").write_text(json.dumps(keep, indent=1), encoding="utf-8")
+    pm = rep["playability"]
     log(f"vocal check: {rep['pitched_notes']} pitched notes - ok {rep['notes']['ok']}, octave {rep['notes']['octave']}, "
-        f"wrong {rep['notes']['wrong']}, silent {rep['notes']['silent']}; uncovered {rep['uncovered_s']} s; "
+        f"wrong {rep['notes']['wrong']}, silent {rep['notes']['silent']}; outside phrases {rep['uncovered_s']} s; "
+        f"voiced without a note {pm['voiced_without_note_s']} s; folded recall {pm['octave_folded_voiced_recall']}; "
         f"{sum(1 for w in rep['windows'] if w['flags'])} flagged windows -> {out}"
         + (f"; harmony {rep['harmony']}" if rep.get("harmony") else ""))
     return keep

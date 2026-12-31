@@ -1,4 +1,4 @@
-"""F0 tracking of a vocal stem with FCPE (torchfcpe 0.0.4, bundled weights, MIT).
+"""F0 tracking of a vocal stem with FCPE (default) or optional SwiftF0.
 
 `track(x16)` -> dict of 10 ms frame arrays: `f0` (Hz, 0 = unvoiced), `midi` (float, nan when
 unvoiced), `db` (frame RMS dBFS). Frames sit at k * 10 ms of the padded audio.
@@ -53,9 +53,40 @@ def fcpe_f0(x16: np.ndarray, device: str | None = None, chunk_s: float = 30.0, t
     return out
 
 
-def track(x16: np.ndarray, device: str | None = None, gate_db: float = -38.0) -> dict:
+def _swift_frames(result, n: int) -> np.ndarray:
+    """Nearest frame on the 10 ms grid. Never interpolate through an unvoiced frame."""
+    times = result.timestamps
+    if not len(times):
+        return np.zeros(n, np.float32)
+    grid = np.arange(n) * HOP
+    idx = np.searchsorted((times[:-1] + times[1:]) / 2, grid)
+    hz = result.pitch_hz[idx]
+    # SwiftF0's native hop is 16 ms. Don't extend the end or bridge missing data.
+    valid = ((np.abs(times[idx] - grid) <= 0.008001) & (result.confidence[idx] >= 0.5)
+             & (hz >= F0_MIN) & (hz <= F0_MAX))
+    return np.where(valid, hz, 0.0).astype(np.float32)
+
+
+def swift_f0(x16: np.ndarray) -> np.ndarray:
+    try:
+        from swift_f0 import SwiftF0
+    except ImportError as exc:
+        raise RuntimeError("SwiftF0 requires the optional swift-f0==0.3.0 package and onnxruntime") from exc
+    n = int(np.ceil(len(x16) / int(SR16 * HOP)))
+    if not n:
+        return np.zeros(0, np.float32)
+    result = SwiftF0().detect(x16, SR16, fmin=F0_MIN, fmax=F0_MAX)
+    return _swift_frames(result, n)
+
+
+def track(x16: np.ndarray, device: str | None = None, gate_db: float = -38.0, tracker: str = "fcpe") -> dict:
     """F0 + energy of one stem. Frames quieter than (stem p95 level + gate_db) are unvoiced."""
-    f0 = fcpe_f0(x16, device)
+    if tracker == "swift":
+        f0 = swift_f0(x16)
+    elif tracker == "fcpe":
+        f0 = fcpe_f0(x16, device)
+    else:
+        raise ValueError(f"unknown pitch tracker {tracker!r}")
     db = frame_db(x16)
     n = min(len(f0), len(db))
     f0, db = f0[:n], db[:n]
@@ -63,8 +94,8 @@ def track(x16: np.ndarray, device: str | None = None, gate_db: float = -38.0) ->
     ref = float(np.percentile(active, 95)) if len(active) else -20.0
     f0 = np.where(db < ref + gate_db, 0.0, f0).astype(np.float32)
     midi = hz_to_midi(f0)
-    log(f"f0: {n} frames, voiced {np.mean(f0 > 0) * 100:.1f}%, level p95 {ref:.1f} dBFS")
-    return {"f0": f0, "midi": midi, "db": db, "ref_db": ref}
+    log(f"f0 ({tracker}): {n} frames, voiced {np.mean(f0 > 0) * 100:.1f}%, level p95 {ref:.1f} dBFS")
+    return {"f0": f0, "midi": midi, "db": db, "ref_db": ref, "tracker": tracker}
 
 
 def smooth_midi(midi: np.ndarray, win: int = 9) -> np.ndarray:

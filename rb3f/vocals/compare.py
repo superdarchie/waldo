@@ -1,0 +1,59 @@
+"""One-factor vocal comparisons on local stems. Active charts and the validator report stay untouched."""
+from __future__ import annotations
+
+import csv
+from importlib.util import find_spec
+
+from rb3f import config
+from rb3f.vocals import check, pipeline
+from rb3f.vocals.common import log
+
+
+def compare_song(slug: str, swift: bool = False) -> list[dict]:
+    song = config.song_dir(slug)
+    if not (song / "chart" / "chart.json").exists():
+        raise SystemExit(f"{slug}: vocals-compare needs an existing chart/chart.json")
+    if swift and find_spec("swift_f0") is None:
+        raise SystemExit("--swift needs swift-f0==0.3.0. Install the vocal-comparison extra or omit --swift.")
+    defaults = {"pitch_tracker": "fcpe", "octaves": "auto", "talkies": "auto"}
+    variants = {"default": defaults, "range": dict(defaults, octaves="range"),
+                "conservative": dict(defaults, talkies="conservative")}
+    if swift:
+        variants["swift"] = dict(defaults, pitch_tracker="swift")
+
+    output = song / "qa" / "vocals_compare"
+    rows = []
+
+    def record(name, candidate=None):
+        report = check.run(song, output / name, png=False, candidate=candidate, reference=reference)
+        counts = report["notes"]
+        row = {"variant": name, **report["playability"], **counts, "outside_phrases_s": report["uncovered_s"]}
+        for part in ("harm1", "harm2"):
+            own = report.get("duet", {}).get(part, {})
+            row[part + "_solo_folded_share"] = own.get("solo_octave_folded_share")
+        rows.append(row)
+
+    for name, settings in variants.items():
+        path = song / "analysis" / "vocal_candidates" / name / "vocals.json"
+        log(f"{slug} / {name}")
+        analysis = pipeline.analyse(slug, out_path=path, update_song=False, **settings)
+        if name == "default":
+            # Freeze the checker audio, including any backing promotion or duet
+            # mix. A tracker change must not change the target used to judge it.
+            reference = check.ReferenceTracks(song, analysis)
+            record("current")
+        record(name, path)
+
+    summary = output / "summary.csv"
+    with summary.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    log(f"{slug}   folded recall   missed seconds   talky seconds   syllables   continuations")
+    for row in rows:
+        recall = row["octave_folded_voiced_recall"]
+        pct = "n/a" if recall is None else f"{recall:.1%}"
+        log(f"{row['variant']:<15} {pct:>7} {row['voiced_without_note_s']:>13.2f} {row['talky_s']:>15.2f} "
+            f"{row['syllables']:>11} {row['continuations']:>13}")
+    log(f"Comparison saved to {summary}")
+    return rows

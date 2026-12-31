@@ -17,7 +17,7 @@ Solo line (`solo_line`): both singers' words are cut into turns (`segments`, at 
 turns are taken in time order, a turn that overlaps the line already running is split - its words before the
 running phrase ends are the *other* singer singing at the same time (-> HARM2 line with her own
 words), the rest continues the solo line. PART VOCALS therefore alternates between the singers and
-is one line at every moment; HARM1 = PART VOCALS (phrases identical, so overdrive stays legal).
+is one line at every moment. HARM1 and HARM2 keep the singers' separate lines.
 """
 from __future__ import annotations
 
@@ -119,6 +119,45 @@ def detect(st: dict, override: bool | None = None) -> tuple[bool, str]:
 SEGMENT_GAP = 0.6        # s: a singer's rest this long ends their turn (the other may take the line)
 
 
+def trim_handoffs(words_a: list[dict], words_b: list[dict], tracks: dict, masks: dict) -> int:
+    """Resolve short false overlaps before routing a whole reply to harmony.
+
+    The aligner can put the end of A's last syllable in the silence after A
+    stopped singing. Require a confident attack by B and no A pitch in the
+    cut. Real simultaneous singing and explicit speech keep their boundaries.
+    """
+    from rb3f.vocals.notes import MIN_SYL, TAIL_PAD, analyse_syllable
+
+    words = sorted(words_a + words_b, key=lambda w: w["t0"])
+    changed = 0
+    for prev, reply in zip(words, words[1:]):
+        if prev["singer"] == reply["singer"] or prev.get("spoken_hint") or reply.get("spoken_hint"):
+            continue
+        start = reply["t0"]
+        if not 0.1 < prev["t1"] - start <= 0.35 or not prev.get("syllables"):
+            continue
+        last = prev["syllables"][-1]
+        if last["t0"] + MIN_SYL > start - TAIL_PAD:
+            continue
+        active = masks["lead_active" if reply["singer"] == "A" else "back_active"]
+        a = round(start / HOP)
+        b = round(min(reply["t1"], start + 0.20) / HOP)
+        if active[a:b].sum() * HOP < MIN_SYL:
+            continue
+        trk = tracks[prev["singer"]]
+        i, j = round(last["t0"] / HOP), round(last["t1"] / HOP)
+        voiced = np.flatnonzero(trk["f0"][i:j] > 0)
+        if len(voiced) * HOP < MIN_SYL or j > len(trk["f0"]):
+            continue
+        end = (i + int(voiced[-1]) + 1) * HOP + TAIL_PAD
+        if end > start - TAIL_PAD:
+            continue
+        prev["t1"] = last["t1"] = end
+        analyse_syllable(last, trk)
+        changed += 1
+    return changed
+
+
 def segments(words: list[dict], singer: str, gap: float = SEGMENT_GAP) -> list[dict]:
     """One singer's words cut into turns at rests >= gap."""
     out: list[dict] = []
@@ -194,11 +233,15 @@ def coverage_report(m: dict, phrase_spans, lead_note_spans, harm_note_spans, tol
 
     n = m["n"]
     ph = _interval_mask(n, phrase_spans, tol)
+    lead_note_spans = list(lead_note_spans)
+    actual = _interval_mask(n, lead_note_spans)
     ln = _interval_mask(n, lead_note_spans, 0.05)
     hn = _interval_mask(n, harm_note_spans, 0.05)
     r = lambda x: round(float(x.sum() * HOP), 1)
     return {"a_solo_s": r(m["a_solo"]), "a_solo_charted_s": r(m["a_solo"] & ph),
+            "a_solo_without_note_s": r(m["a_solo"] & ~actual),
             "b_solo_s": r(m["b_solo"]), "b_solo_charted_s": r(m["b_solo"] & ph),
+            "b_solo_without_note_s": r(m["b_solo"] & ~actual),
             "overlap_s": r(m["overlap"]), "overlap_in_phrases_s": r(m["overlap"] & ph),
             "overlap_lead_note_s": r(m["overlap"] & ln), "overlap_second_line_s": r(m["overlap"] & hn)}
 

@@ -1,7 +1,7 @@
 """`rb3f vocals <slug>`: lead/backing vocal stems -> analysis/vocals.json (DESIGN §3).
 
 Steps (all times are seconds of the padded audio):
- 1. F0 + energy of the lead stem (FCPE) and voice timbre features (MFCC).
+ 1. F0 + energy of the lead stem (FCPE or SwiftF0) and voice timbre features (MFCC).
  2. Words: forced alignment of songs/<slug>/lyrics.txt if present, otherwise faster-whisper ASR
     on the lead stem (song language, then a per-passage language search where that left sung
     passages wordless); both refined / placed with wav2vec2 character CTC alignment under a
@@ -87,6 +87,21 @@ def lead_signal(p: SongPaths, lead_name: str, quiet_rel: float = -38.0, back_rel
     return (x + g * b).astype(np.float32), [[round(a, 2), round(c, 2)] for a, c in spans]
 
 
+def _duet_lead(trk: dict, raw: np.ndarray, promoted: list) -> dict:
+    """Remove backing copied into silent stretches of the lead for solo play.
+
+    Counting that copy as A singing hides long B solos from duet detection and
+    can put B's notes on A's part. Include the 50 ms crossfade on each side.
+    """
+    from rb3f.vocals.common import frame_db
+
+    clean = D.without(trk, COV._interval_mask(len(trk["f0"]), promoted, 0.05))
+    clean["db"] = frame_db(raw)[:len(trk["f0"])]
+    active = clean["db"][clean["db"] > -70]
+    clean["ref_db"] = float(np.percentile(active, 95)) if len(active) else -20.0
+    return clean
+
+
 def _mfcc(x16: np.ndarray) -> np.ndarray | None:
     try:
         import librosa
@@ -164,11 +179,12 @@ def _reset_words(ws: list[dict]) -> list[dict]:
     return out
 
 
-def _ensemble(p: SongPaths, phr: list[dict], trk: dict, dur: float, promoted: list) -> tuple[dict, list, list]:
+def _ensemble(p: SongPaths, phr: list[dict], trk: dict, dur: float, promoted: list,
+              talkies: str, octaves: str) -> tuple[dict, list, list]:
     """Solo-line selection for songs with several lead voices (see rb3f/vocals/voices.py)."""
     from rb3f.vocals import voices as V
 
-    trks = V.stream_tracks(V.split_voices(p), len(trk["f0"]))
+    trks = V.stream_tracks(V.split_voices(p), len(trk["f0"]), trk["tracker"])
     quiet = V.quiet_passage(p, dur)
     ov_spans = V.spans(trks["overlap"], V.MIN_OVERLAP, merge=0.3)
     log(f"ensemble: {len(ov_spans)} overlap spans ({sum(b - a for a, b in ov_spans):.1f} s); quiet passage {quiet}")
@@ -208,8 +224,9 @@ def _ensemble(p: SongPaths, phr: list[dict], trk: dict, dur: float, promoted: li
                  "voice_role": info["role"], "follow_stream": info["follow"], "overlap_share": info["overlap_share"],
                  "singer_mix": ph.get("singer_mix"), "streams": info["streams"], "_src": ph,
                  "blanked_s": round(c["blanked_frames"] * 0.01, 2)}
-            notes.decide_spoken([q], adj)
-            notes.fix_octaves([q])
+            notes.decide_spoken([q], adj, talkies)
+            if octaves != "range":
+                notes.fix_octaves([q])
             one = [q]
             t = notes.trim_to_voicing(one, adj)
             for k, v in t.items():
@@ -669,7 +686,7 @@ def _assign_line_singers(p: SongPaths, lines: list[dict], words: list[dict], trk
             try:
                 from rb3f.vocals import voices as V
 
-                trks = V.stream_tracks(V.split_voices(p), n)
+                trks = V.stream_tracks(V.split_voices(p), n, trk["tracker"])
                 # both voices active at once, whatever the interval (unison / octave co-singing too)
                 ov = trks[V.STREAMS[0]]["active"] & trks[V.STREAMS[1]]["active"]
             except Exception as e:
@@ -709,7 +726,7 @@ def _co_singer_lines(p: SongPaths, phr: list[dict], ab_lines: list[int], trk: di
     trks = None
     if any(src.get(li, "split") == "split" for li in ab_lines):
         try:
-            trks = V.stream_tracks(V.split_voices(p), len(trk["f0"]))
+            trks = V.stream_tracks(V.split_voices(p), len(trk["f0"]), trk["tracker"])
         except Exception as e:
             log(f"co-singer lines (one stem) skipped: {type(e).__name__}")
     out, st = [], {"lines": 0, "octave": 0, "unison": 0, "other": 0, "from_backing_stem": 0}
@@ -810,12 +827,20 @@ def _align_backing_parts(aligner, lines: list[dict], words: list[dict], xb, trk_
     return pv_words, back_words, st
 
 
+def _option(song: dict, name: str, override: str | None, choices: tuple[str, ...]) -> str:
+    value = override if override is not None else song.get(name, choices[0])
+    if value not in choices:
+        raise ValueError(f"Invalid {name} in song.json or command line. Choose from {', '.join(choices)}")
+    return value
+
+
 def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool = True,
             write: bool = True, language: str | None = None, harmonies: bool = True,
             asr_model: str = "large-v3", ensemble: bool | None = None, update_song: bool = True,
             pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None,
             lyrics_check: bool = False, redecode: bool = False, asr2: bool = True,
-            ignore_lyrics: bool = False) -> dict:
+            ignore_lyrics: bool = False, pitch_tracker: str | None = None, octaves: str | None = None,
+            talkies: str | None = None) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -825,35 +850,38 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if not p.stem(lead_name).exists():
         raise SystemExit(f"missing {p.stem(lead_name)} - run `rb3f separate {slug}` / `rb3f beats {slug}` first")
     song = config.load_json(p.song_json, default={}) if p.song_json.exists() else {}
+    pitch_tracker = _option(song, "pitch_tracker", pitch_tracker, ("fcpe", "swift"))
+    octaves = _option(song, "octaves", octaves, ("auto", "range"))
+    talkies = _option(song, "talkies", talkies, ("auto", "conservative", "off"))
     language = language or song.get("language") or "en"
     x, promoted = lead_signal(p, lead_name)
     dur = len(x) / 16000.0
     beat_times, have_grid = _beat_times(p, dur)
 
     # 1. pitch
-    trk = pitch.track(x)
+    trk = pitch.track(x, tracker=pitch_tracker)
     trk["midi_s"] = pitch.smooth_midi(trk["midi"], 5)
-    mf = _mfcc(x)
+    x_a = cached_mono16(p, lead_name)[:len(x)] if promoted else x
+    trk_a = _duet_lead(trk, x_a, promoted) if promoted else trk
 
     # 1b. duet detection: a second singer in the backing stem, trading lines with the lead
     trk_b, dm, duet_info, xb_d = None, None, None, None
     if p.stem("vocals_backing").exists():
         xb_d = cached_mono16(p, "vocals_backing")
-        trk_b = pitch.track(xb_d)
+        trk_b = pitch.track(xb_d, tracker=pitch_tracker)
         trk_b["midi_s"] = pitch.smooth_midi(trk_b["midi"], 5)
-        dst = D.stats(trk, trk_b)
+        dst = D.stats(trk_a, trk_b)
         override = duet if duet is not None else (song.get("duet") if isinstance(song.get("duet"), bool) else None)
         is_duet, why = D.detect(dst, override)
         duet_info = {"detected": is_duet, "why": why, "stats": dst}
         log(f"duet: {why} (solo A {dst['a_solo_s']} s, solo B {dst['b_solo_s']} s, overlap {dst['overlap_s']} s, "
             f"{dst['turns']} turns)")
         if is_duet:
-            dm = D.masks(trk, trk_b)
+            dm = D.masks(trk_a, trk_b)
 
     # 2. words: lyrics.txt (route "lyrics") > ASR in the song's language ("asr") > ASR in a detected
     #    language where the first pass left sung passages without words ("asr_lang") > pitch only
     old = config.load_json(p.vocals_json, default={}) if p.vocals_json.exists() else {}
-    conf = COV.confident_mask(trk)
     asr_raw = None
     lyr_info: dict = {}
     if lyrics_lines is not None:
@@ -887,19 +915,17 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                                                   if m_["matched_share"] < 0.5 else ""))
     else:
         source, mode = "asr", "asr"
-        asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr, language_search,
-                                    redecode, asr2=asr2, asr2_on_lead=dm is not None)
     asr_b, words_b = None, []
     lyr_duet = False
     lyr_assign = None
     if mode == "lyrics" and lyrics_lines is None and not any(w.get("lyr_singer") for w in words):
-        lyr_assign = _assign_line_singers(p, lines, words, trk, trk_b, x, stems_duet=dm is not None)
+        lyr_assign = _assign_line_singers(p, lines, words, trk_a, trk_b, x, stems_duet=dm is not None)
         if lyr_assign:
             for w in words:
                 w["lyr_singer"] = lyr_assign["singer"].get(w["line"], "A")
             lyr_info["singers"] = {"mode": lyr_assign["mode"], **lyr_assign["counts"]}
             if lyr_assign["mode"] == "two_stem" and dm is None and trk_b is not None:
-                dm = D.masks(trk, trk_b)          # the lyrics name two singers and the stems carry them
+                dm = D.masks(trk_a, trk_b)        # the lyrics name two singers and the stems carry them
                 duet_info["detected"] = True
                 duet_info["why"] = "lyrics headers name two singers; their lines sit on different stems"
     if dm is not None and mode == "lyrics":
@@ -914,6 +940,14 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             log("duet: lyrics.txt has no singer tags (A: / B:) - charted as one line; tag the lines to get the duet")
             duet_info["why"] += "; second pass skipped (lyrics.txt without singer tags)"
             dm = None
+    if dm is not None and promoted:
+        # The second pass supplies B. Keep the promoted signal for single-line songs only.
+        x, trk, promoted = x_a, trk_a, []
+    conf = COV.confident_mask(trk)
+    mf = _mfcc(x) if dm is None else None
+    if mode == "asr":
+        asr_raw, words = _asr_words(p, x, trk, conf, old, promoted, language, asr_model, reuse_asr, language_search,
+                                    redecode, asr2=asr2, asr2_on_lead=dm is not None)
     if dm is not None and not lyr_duet:
         asr_b, words_b = _duet_asr(p, xb_d, trk_b, dm["back_active"], old, language, asr_model, reuse_asr)
 
@@ -1036,6 +1070,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         trk_of = {"A": D.without(trk, dm["b_solo"]), "B": D.without(trk_b, dm["a_solo"])}
         _syllables_and_notes(words, trk_of["A"])
         _syllables_and_notes(words_b, trk_of["B"])
+        duet_info["handoffs_trimmed"] = D.trim_handoffs(words, words_b, trk_of, dm)
         per = [q for sg, ws in (("A", words), ("B", words_b)) for q in D.segments(ws, sg)]
         words, other_phr = D.solo_line([q for q in per if q["singer"] == "A"], [q for q in per if q["singer"] == "B"])
         log(f"duet: solo line {len(words)} words ({sum(1 for w in words if w['singer'] == 'B')} of the second singer), "
@@ -1060,21 +1095,21 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         ws = [words[i] for i in g]
         phr.append({"t0": ws[0]["t0"], "t1": ws[-1]["t1"], "words": ws, "_g": g})
     if dm is None:
-        notes.decide_spoken(phr, trk)
+        notes.decide_spoken(phr, trk, talkies)
         for ph in phr:                       # same-stem duet (lyrics singers): the phrase's singer
             if ph["words"] and ph["words"][0].get("singer"):
                 ph["singer"] = ph["words"][0]["singer"]
     else:
         for ph in phr:
             ph["singer"] = ph["words"][0]["singer"]
-            notes.decide_spoken([ph], trk_of[ph["singer"]])
+            notes.decide_spoken([ph], trk_of[ph["singer"]], talkies)
     for ph in phr:                       # a placeholder is never a talky: keep it out of spoken phrases
         if ph.get("spoken") and any(w.get("placeholder") for w in ph["words"]):
             keep = [i for i, w in zip(ph["_g"], ph["words"]) if not w.get("placeholder")]
             ph["words"] = [words[i] for i in keep]
             ph["_g"] = keep
             ph["t0"], ph["t1"] = ph["words"][0]["t0"], ph["words"][-1]["t1"]
-    n_oct = notes.fix_octaves(phr)
+    n_oct = notes.fix_octaves(phr) if octaves != "range" else 0
     pfeats, wfeats = [], []
     for ph in phr:
         g = ph.pop("_g")
@@ -1098,7 +1133,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     harmony_lines: list[dict] = []
     extra_back: list[dict] = []
     if dm is None and (ensemble is True or (ensemble is None and song.get("ensemble"))):
-        ens, harmony_lines, extra_back = _ensemble(p, phr, trk, dur, promoted)
+        ens, harmony_lines, extra_back = _ensemble(p, phr, trk, dur, promoted, talkies, octaves)
     elif dm is not None and ensemble:
         log("duet detected: ensemble mode not used (the second singer is in the backing stem)")
 
@@ -1205,6 +1240,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         "lyrics_source": source,
         "summary": {"phrases": len(out_ph), "words": sum(len(ph["words"]) for ph in out_ph), "syllables": n_syl,
                     "melisma_syllables": n_mel, "spoken_phrases": sum(1 for ph in out_ph if ph["spoken"]),
+                    "pitch_tracker": pitch_tracker, "octaves": octaves, "talkies": talkies,
                     "octave_fixes": n_oct, "median_pitch": med,
                     "gender_guess": None,             # filled below (rb3f.vocals.gender)
                     "singer_hints": sorted({ph["singer_hint"] for ph in out_ph if ph["singer_hint"]}),
@@ -1212,7 +1248,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                     "key": (config.load_json(p.analysis / "chords.json", default={}) or {}).get("key")
                     if (p.analysis / "chords.json").exists() else None,
                     "beatgrid": have_grid, "wall_s": round(time.time() - t_start, 1)},
-        "method": {"f0": "torchfcpe 0.0.4 (bundled FCPE weights)", "align": "torchaudio WAV2VEC2_ASR_LARGE_LV60K_960H CTC",
+        "method": {"f0": "SwiftF0 (ONNX)" if pitch_tracker == "swift" else "torchfcpe 0.0.4 (bundled FCPE weights)",
+                   "align": "torchaudio WAV2VEC2_ASR_LARGE_LV60K_960H CTC",
                    "asr": None if asr_raw is None else f"faster-whisper 1.2.1 {asr_raw.get('model')} ({asr_raw.get('compute_type')})",
                    "syllables": "CMUdict 0.7b counts + pyphen 0.19 en_US", "backing": "basic-pitch 0.4.0 ONNX"},
     }

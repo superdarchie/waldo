@@ -68,12 +68,12 @@ def split_voices(p: SongPaths, src_name: str = "vocals_lead", force: bool = Fals
     return files
 
 
-def stream_tracks(files: dict, n_frames: int) -> dict:
+def stream_tracks(files: dict, n_frames: int, tracker: str = "fcpe") -> dict:
     from rb3f.vocals import pitch
 
     trks = {}
     for v, f in files.items():
-        t = pitch.track(read_mono(f), gate_db=-35.0)
+        t = pitch.track(read_mono(f), gate_db=-35.0, tracker=tracker)
         for k, fill in (("f0", 0.0), ("midi", np.nan), ("db", -120.0)):
             a = t[k]
             if len(a) < n_frames:

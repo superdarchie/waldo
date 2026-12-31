@@ -9,5 +9,8 @@ description = "Rock Band 3 custom song factory (local audio -> PS3 custom)"
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+vocal-comparison = ["swift-f0==0.3.0", "mir_eval>=0.8,<0.9", "rapidfuzz>=3"]
+
 [tool.setuptools.packages.find]
 include = ["rb3f*"]

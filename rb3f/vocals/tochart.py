@@ -295,7 +295,8 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
     ev = lead_events(vj)
     scale = key_pitch_classes((vj.get("summary") or {}).get("key"))
     n_phr = len(vj["lead"]["phrases"])
-    shift = octave_plan(ev, n_phr)
+    range_only = (vj.get("summary") or {}).get("octaves") == "range"
+    shift = {} if range_only else octave_plan(ev, n_phr)
     # lenient talkies for very short spoken phrases
     lenient = set()
     for pi in range(n_phr):
@@ -319,7 +320,7 @@ def build_lead(vj: dict, tm: TempoMap) -> tuple[dict, list[dict], dict]:
         if not e["spoken"] and e["pitch"] is not None:
             pf = e["pitch"] + shift.get(e["phrase"], 0)
             m = pmed.get(e["phrase"])
-            if m is not None and abs(pf - m) > FOLD_ST:         # a note far outside its phrase's line
+            if not range_only and m is not None and abs(pf - m) > FOLD_ST:
                 pf -= 12 * np.sign(pf - m)
                 n_fold += 1
             p = round_pitch(pf, scale)

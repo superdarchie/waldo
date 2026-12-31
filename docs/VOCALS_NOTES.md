@@ -1,5 +1,8 @@
 # Vocals area — notes (rb3f/vocals)
 
+For the review of the rbchart comparison, current duet fixes and local A/B commands, see
+[Vocal playability](VOCALS_PLAYABILITY.md). The numbered rounds below describe their original builds.
+
 `rb3f vocals <slug>` turns the lead/backing vocal stems into `analysis/vocals.json` (DESIGN §3);
 `rb3f.vocals.tochart.vocals_to_chart(slug, tempo_map)` turns that into the `vocals` / `harm2` /
 `harm3` parts of `chart.json` (called by `rb3f chart`). No lyric text is ever printed, logged or

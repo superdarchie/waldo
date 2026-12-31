@@ -20,6 +20,7 @@ import numpy as np
 from rb3f import config
 from rb3f.midi_io import read_midi
 from rb3f.timing import TempoMap
+from rb3f.vocals.common import HOP
 from rb3f.vocals.lyrics import strip_for_compare
 
 
@@ -68,6 +69,7 @@ def _match(ref: list[float], est: list[float], window: float):
 
 
 def _prf(n_ref: int, n_est: int, n_match: int) -> dict:
+    n_ref, n_est, n_match = int(n_ref), int(n_est), int(n_match)
     p = n_match / n_est if n_est else 0.0
     r = n_match / n_ref if n_ref else 0.0
     f = 2 * p * r / (p + r) if p + r else 0.0
@@ -90,6 +92,31 @@ def _pitch_stats(pairs) -> dict:
             "exact_semitone": round(np.mean([a == b for a, b in pp]), 3)}
 
 
+def pitch_time_score(ref_notes, est_notes) -> dict:
+    """Pitched time on a shared 10 ms grid for two monophonic parts.
+
+    The union includes early/late estimates. Missing notes and talkies over
+    reference singing lower recall. Extra pitches lower precision.
+    """
+    bounds = [n for seq in (ref_notes, est_notes) for n in seq if n["pitch"] is not None]
+    first = min((round(n["t0"] / HOP) for n in bounds), default=0)
+    last = max((round(n["t1"] / HOP) for n in bounds), default=0)
+
+    def frames(seq):
+        f = np.full(last - first, np.nan)
+        for n in seq:
+            if n["pitch"] is not None:
+                a, b = round(n["t0"] / HOP) - first, round(n["t1"] / HOP) - first
+                f[a:b] = n["pitch"]
+        return f
+
+    ref, est = frames(ref_notes), frames(est_notes)
+    nr, ne = np.count_nonzero(np.isfinite(ref)), np.count_nonzero(np.isfinite(est))
+    delta = est - ref
+    return {"hop_s": HOP, "within1_same_register": _prf(nr, ne, np.count_nonzero(np.abs(delta) <= 1)),
+            "within1_octave_folded": _prf(nr, ne, np.count_nonzero(np.abs((delta + 6) % 12 - 6) <= 1))}
+
+
 def score(ref_notes, ref_phr, est_notes, est_phr, ref_h=None, est_h=None) -> dict:
     res: dict = {}
     r_on = [n["t0"] for n in ref_notes]
@@ -99,6 +126,7 @@ def score(ref_notes, ref_phr, est_notes, est_phr, ref_h=None, est_h=None) -> dic
     m50 = _match(r_on, e_on, 0.05)
     res["onset_50ms_f1"] = _prf(len(r_on), len(e_on), len(m50))["f1"]
     res["pitch_onset_matched"] = _pitch_stats([(est_notes[j]["pitch"], ref_notes[i]["pitch"]) for i, j in m])
+    res["pitch_time"] = pitch_time_score(ref_notes, est_notes)
     # overlap matching: each pitched reference note vs the estimated note overlapping it most
     pairs = []
     k = 0
@@ -246,7 +274,8 @@ def reference_lyric_lines(ref_part) -> list[dict]:
     return lines
 
 
-def evaluate_song(slug: str, reference: str, align_test: bool = False, out: str | None = None) -> dict:
+def evaluate_song(slug: str, reference: str, align_test: bool = False, out: str | None = None,
+                  candidate: str | None = None) -> dict:
     from rb3f.vocals.tochart import parts_from_vocals
 
     p = config.song_dir(slug)
@@ -260,12 +289,13 @@ def evaluate_song(slug: str, reference: str, align_test: bool = False, out: str 
     ref_phr = _phrases_sec(rv, rtm)
     ref_h = {k: _notes_sec(ref.parts[k], rtm) for k in ("harm2", "harm3") if k in ref.parts and ref.parts[k].notes}
 
-    def run(vj):
+    def run(vj, off=None):
         parts, info = parts_from_vocals(vj, tm)
         en = _notes_sec(parts["vocals"], tm, t_add)
         ep = _phrases_sec(parts["vocals"], tm, t_add)
         eh = {k: _notes_sec(parts[k], tm, t_add) for k in ("harm2", "harm3") if parts[k]}
-        off = estimate_offset(np.array([n["t0"] for n in ref_notes]), np.array([n["t0"] for n in en]))
+        if off is None:
+            off = estimate_offset(np.array([n["t0"] for n in ref_notes]), np.array([n["t0"] for n in en]))
         for n in en:
             n["t0"] -= off
             n["t1"] -= off
@@ -275,20 +305,24 @@ def evaluate_song(slug: str, reference: str, align_test: bool = False, out: str 
                 n["t0"] -= off
                 n["t1"] -= off
         r = score(ref_notes, ref_phr, en, ep, ref_h, eh)
+        r["analysis_settings"] = {k: (vj.get("summary") or {}).get(k) for k in ("pitch_tracker", "octaves", "talkies")}
         r["offset_s"] = round(off, 3)
         r["counts"] = {"ref_notes": len(ref_notes), "est_notes": len(en), "ref_phrases": len(ref_phr),
                        "est_phrases": len(ep), "est_octave_shifted_phrases": len(info["octave_shifts"])}
-        return r
+        return r, off
 
     vj = config.load_json(p / "analysis" / "vocals.json")
+    main, offset = run(vj)
     result = {"slug": slug, "reference": str(reference).split("\\")[-1], "lyrics_source": vj.get("lyrics_source"),
-              "main": run(vj)}
+              "main": main}
+    if candidate:
+        result["candidate"], _ = run(config.load_json(candidate), offset)
     if align_test:
         from rb3f.vocals.pipeline import analyse
 
         lines = reference_lyric_lines(rv)
         vj2 = analyse(slug, lyrics_lines=lines, write=False)
-        result["align_test"] = run(vj2)
+        result["align_test"], _ = run(vj2)
     txt = json.dumps(result, indent=1)
     print(txt)
     if out:

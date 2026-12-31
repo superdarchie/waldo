@@ -167,7 +167,7 @@ def phrase_speech_features(ph: dict, trk: dict) -> tuple[float, float]:
     return flat, rate
 
 
-def decide_spoken(phrases: list[dict], trk: dict) -> None:
+def decide_spoken(phrases: list[dict], trk: dict, policy: str = "auto") -> None:
     """Phrase-level talky decision (never mix pitched and unpitched inside a word; avoid mixing
     inside a phrase). Sets phrase["spoken"] and each word's "unpitched"."""
     for ph in phrases:
@@ -193,6 +193,11 @@ def decide_spoken(phrases: list[dict], trk: dict) -> None:
             # You're Welcome's slow spoken lines)
             # slow, held singing with heavy vibrato / scoops reads as "unheld"; speech and rap are
             # fast (reference talky phrases ~5.3 syl/s) - below SPOKEN_MIN_RATE it stays sung
+            spoken = False
+        # Fast sung syllables can trigger the rate term alone. Require positive
+        # evidence of stable singing to overrule it. Keep explicit speech tags.
+        if not hinted and (policy == "off" or
+                           (policy == "conservative" and judged and unst < 0.3 and voiced >= 0.7)):
             spoken = False
         ph["spoken"] = bool(spoken)
         ph["speech_features"] = {"held": round(flat, 3), "syl_per_s": round(rate, 2), "unstable": round(unst, 3),
