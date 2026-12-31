@@ -100,7 +100,10 @@ def test_heartbeat_keeps_a_live_holder_from_looking_stale(root, monkeypatch):
 def test_a_dead_holders_lock_is_taken_over_by_exactly_one_waiter(root):
     lock = consolelock.install_lock_path()
     lock.mkdir(parents=True)
-    (lock / consolelock.OWNER).write_text(json.dumps({"pid": 1, "token": "dead"}), encoding="utf-8")
+    # PID 1 is alive on Linux. Use a real exited child on all platforms.
+    with subprocess.Popen([sys.executable, "-I", "-c", "pass"]) as child:
+        assert child.wait(timeout=10) == 0
+    (lock / consolelock.OWNER).write_text(json.dumps({"pid": child.pid, "token": "dead"}), encoding="utf-8")
     old = time.time() - consolelock.STALE_AFTER - 60
     os.utime(lock, (old, old))
     got, start = [], threading.Barrier(6)
