@@ -291,6 +291,66 @@ def test_a_reused_pid_does_not_keep_a_dead_owners_lock(root):
     held.release()
 
 
+@pytest.mark.parametrize("state, created, age, dead", [
+    (consolelock.DENIED, 123, consolelock.STALE_AFTER + 60, True),     # pid reused by another user's process
+    (consolelock.DENIED, 123, 600, False),                             # recent heartbeat: wait
+    (consolelock.DENIED, None, consolelock.STALE_AFTER + 60, False),   # record cannot tell: stay cautious
+    (None, 123, consolelock.STALE_AFTER * 10, False),                  # any other unknown: alive
+    (False, 123, 600, True),
+])
+def test_owner_liveness_rules(root, monkeypatch, state, created, age, dead):
+    monkeypatch.setattr(consolelock, "_process", lambda pid: (state, None, None))
+    lock = consolelock.install_lock_path()
+    lock.mkdir(parents=True)
+    (lock / consolelock.OWNER).write_text(json.dumps({"pid": 4242, "token": "x", "created": created}))
+    then = time.time() - age
+    os.utime(lock, (then, then))
+    assert consolelock._dead(lock) is dead
+    assert (consolelock.take(wait=0) is not None) is dead
+
+
+def test_an_owner_record_being_written_is_read_again(root, monkeypatch):
+    lock = consolelock.install_lock_path()
+    lock.mkdir(parents=True)
+    (lock / consolelock.OWNER).write_bytes(b'{"pid": 4')            # half-written
+    timer = threading.Timer(0.2, lambda: (lock / consolelock.OWNER).write_text(json.dumps({"pid": 4, "token": "t"})))
+    timer.start()
+    assert consolelock.owner(lock, retry=2.0)["token"] == "t"
+    timer.join()
+
+
+def test_lock_tags_cannot_break_file_names(root, monkeypatch):
+    monkeypatch.setenv(consolelock.TAG_ENV, r"a/b\c:d*e?<>|" + "x" * 40)
+    held = consolelock.take(wait=0)
+    assert held is not None and held.token.startswith("abcdexxxxxxxxxxx") and held.release()
+
+
+def test_a_child_stops_once_the_parent_holding_the_lock_is_gone(root):
+    import signal
+
+    parent, pid = start_holder(root)                                 # a real process holding the lock
+    token = consolelock.owner()["token"]
+    try:
+        os.environ[consolelock.ENV] = token                          # what its children inherit
+        assert consolelock._inherited() == token
+        child = consolelock.Held(token, inherited=True)
+        child.check()                                                # parent alive: carry on
+    finally:
+        os.kill(pid, signal.SIGTERM)
+        parent.wait(30)
+    try:
+        assert consolelock._inherited() is None                      # a dead parent's token is not a lock
+        with pytest.raises(consolelock.ConsoleBusy, match="has stopped"):
+            child.check()                                            # no further transfer
+        # a real child started now does not slip in under the dead parent's token
+        r = run_py("import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; "
+                   "from rb3f import config, consolelock; config.ROOT = Path(sys.argv[2]); "
+                   "print(consolelock._inherited())", root, str(DEV), str(root))
+        assert r.stdout.strip() == "None", r.stderr
+    finally:
+        os.environ.pop(consolelock.ENV, None)
+
+
 def test_a_holder_notices_when_its_lock_is_lost(root, monkeypatch):
     monkeypatch.setattr(consolelock, "HEARTBEAT", 0.02)
     held = consolelock.take(wait=0)
@@ -401,14 +461,26 @@ def load_script(name):
     return mod
 
 
-def test_the_scanner_clears_its_downloads_and_stops_when_the_link_stays_busy(root, monkeypatch):
+def test_the_scanner_clears_only_downloads_no_running_scan_owns(root, monkeypatch):
     mod = load_script("ps3_scan_endings")
-    private = Path(os.environ["RB3F_ROOT"])                              # the test guard's root
+    private = Path(os.environ["RB3F_TEST_ROOT"])                         # the test guard's root
     assert mod.ROOT == private and mod.TMP == private / "tmp" / "scan_moggs"
-    mod.TMP.mkdir(parents=True, exist_ok=True)
-    (mod.TMP / "a.mogg").touch()
+    assert mod.RUN == mod.TMP / f"run-{os.getpid()}"
+    p = subprocess.Popen([sys.executable, "-I", "-c", "import os; print(os.getpid(), flush=True)"],
+                         stdout=subprocess.PIPE, text=True)
+    dead_pid = int(p.stdout.readline())
+    p.wait()
+    for folder in (mod.TMP / f"run-{dead_pid}", mod.RUN):                # an interrupted scan, a running one
+        folder.mkdir(parents=True)
+        (folder / "SONG__x.mogg").touch()
+    loose_old, loose_new = mod.TMP / "old.mogg", mod.TMP / "new.mogg"    # from an older scanner version
+    loose_old.touch()
+    loose_new.touch()
+    old = time.time() - 3600
+    os.utime(loose_old, (old, old))
     mod.clear_downloads()
-    assert not list(mod.TMP.iterdir())
+    assert sorted(f.name for f in mod.TMP.iterdir()) == sorted(["new.mogg", mod.RUN.name])
+    assert (mod.RUN / "SONG__x.mogg").exists()                           # never another live scan's file
     link = mod.Link()
     monkeypatch.setattr(link.session, "ensure", lambda: (_ for _ in ()).throw(consolelock.ConsoleBusy("busy")))
     monkeypatch.setattr(mod.time, "sleep", lambda s: pytest.fail("no retry after ConsoleBusy"))

@@ -29,8 +29,10 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = (Path(os.environ["RB3F_ROOT"]) if os.environ.get("RB3F_ROOT")   # tests: a private root
+ROOT = (Path(os.environ["RB3F_TEST_ROOT"]) if os.environ.get("RB3F_TEST_ROOT")   # tests only: a private root
         else Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent)   # data
+if os.environ.get("RB3F_TEST_ROOT"):
+    os.write(2, f"[{Path(__file__).name}] RB3F_TEST_ROOT is set: data root {ROOT} (tests only)\n".encode())
 CODE = Path(__file__).resolve().parent.parent          # the checkout this script belongs to
 sys.path.insert(0, str(CODE / "scripts"))
 sys.path.insert(0, str(CODE))
@@ -43,6 +45,7 @@ from rb3f import dta  # noqa: E402
 
 USRDIR = px.GAME + "/USRDIR"
 TMP = ROOT / "tmp" / "scan_moggs"
+RUN = TMP / f"run-{os.getpid()}"       # this run's downloads (see clear_downloads)
 WORK = ROOT / "tmp"
 SCAN = ROOT / "ps3" / "scan"
 RESULTS = SCAN / "endings.json"
@@ -272,7 +275,7 @@ def cmd_scan(a):
     px.HOST = cfg.get("ip", px.HOST)
     if int(cfg.get("ftp_port", 21)) != 21:
         raise SystemExit("ps3_rb3dx.connect() only supports port 21")
-    TMP.mkdir(parents=True, exist_ok=True)
+    RUN.mkdir(parents=True, exist_ok=True)
     SCAN.mkdir(parents=True, exist_ok=True)
     res = load_results()
     run = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "host": px.HOST}
@@ -356,7 +359,7 @@ def cmd_scan(a):
             entry["size_changed_since_mirror"] = True
         if folder in REPAIRED_BEFORE:
             entry["previously_repaired"] = True
-        local = TMP / f"{folder}__{Path(song['remote']).name}"
+        local = RUN / f"{folder}__{Path(song['remote']).name}"
         log(f"[{i}/{len(jobs)}] {key} {size / 1e6:.1f} MB")
         t0 = time.time()
         try:
@@ -504,24 +507,29 @@ def main():
     fn = {"scan": cmd_scan, "repair": cmd_repair, "report": cmd_report, "fetch": cmd_fetch}[a.cmd]
     if a.cmd != "scan":
         return fn(a)
-    clear_downloads(older_than=consolelock.READER_FILE_FRESH)   # left by an interrupted scan
+    clear_downloads()                       # what interrupted scans left behind
     try:
         fn(a)
     except consolelock.ConsoleBusy as e:
         raise SystemExit(f"scan stopped: {e}. Results so far are saved; run it again later to continue.")
     finally:
-        clear_downloads()
+        shutil.rmtree(RUN, ignore_errors=True)
 
 
-def clear_downloads(older_than: float = 0.0) -> None:
-    """Empty this scanner's download folder (tmp/scan_moggs): defective files have already been
-    moved to ps3/scan/<FOLDER>/, anything still here is an unfinished or finished temp copy."""
+def clear_downloads() -> None:
+    """Remove downloads that no running scan owns. Each scan downloads into its own
+    tmp/scan_moggs/run-<pid>/ (defective files are moved to ps3/scan/<FOLDER>/ first, anything
+    left is a temp copy): a run folder whose process is gone is removed, a running scan's is never
+    touched, and loose files from older versions go once nothing has written them for a minute."""
     if not TMP.is_dir():
         return
     now = time.time()
     for f in TMP.iterdir():
         try:
-            if f.is_file() and now - f.stat().st_mtime >= older_than:
+            if f.is_dir() and f.name.startswith("run-") and f.name[4:].isdigit():
+                if consolelock._process(int(f.name[4:]))[0] is False:
+                    shutil.rmtree(f, ignore_errors=True)
+            elif f.is_file() and now - f.stat().st_mtime >= consolelock.READER_FILE_FRESH:
                 f.unlink()
         except OSError:
             pass

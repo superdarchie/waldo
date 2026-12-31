@@ -4,8 +4,9 @@
 from a worktree. This guard, for each test:
 
 * points ROOT, SONGS, CORPUS, INPUT, DIST and CONFIG_FILE at a fresh temporary folder, and sets
-  RB3F_ROOT so the scripts in scripts/ (batch_songs.py, ps3_*.py, ...) take it as their data root
-  when a test (or a child process it starts) loads them;
+  RB3F_TEST_ROOT (tests only; the scripts print a line when they see it) so the scripts in
+  scripts/ (batch_songs.py, ps3_*.py, ...) take it as their data root when a test (or a child
+  process it starts) loads them. It does not redirect the rb3f package: the guard patches that;
 * keeps the console lock, pause flags and Songbook state (`rb3f.consolelock.tmp_dir()`) private,
   always, and fails the test if anything asked for that folder under the real root;
 * tags every lock token with RB3F_LOCK_TAG, also in child processes, and fails the test if a
@@ -13,7 +14,7 @@ from a worktree. This guard, for each test:
   there, so it cannot get in the way of a real install that releases its lock meanwhile.
 
 A test that needs to *read* the real songs/ or corpus/ folders says so with
-`@pytest.mark.real_data` (its config paths and RB3F_ROOT then stay real, read-only by convention;
+`@pytest.mark.real_data` (its config paths and RB3F_TEST_ROOT then stay real, read-only by convention;
 the console markers stay private).
 """
 from __future__ import annotations
@@ -65,7 +66,7 @@ def private_project_root(request, tmp_path_factory, monkeypatch):
         for key in ("SONGS", "CORPUS", "INPUT", "DIST"):
             monkeypatch.setattr(config, key, root / key.lower())
         monkeypatch.setattr(config, "CONFIG_FILE", root / "config.yaml")
-        monkeypatch.setenv("RB3F_ROOT", str(root))
+        monkeypatch.setenv("RB3F_TEST_ROOT", str(root))
     monkeypatch.setenv(consolelock.TAG_ENV, TAG)
     private_tmp, asked = root / "tmp", []
 

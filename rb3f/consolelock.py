@@ -97,7 +97,8 @@ def _wait_marks() -> list[Path]:
 
 
 def _token() -> str:
-    return os.environ.get(TAG_ENV, "") + secrets.token_hex(8)
+    tag = "".join(c for c in os.environ.get(TAG_ENV, "") if c.isascii() and (c.isalnum() or c in "-_"))[:16]
+    return tag + secrets.token_hex(8)
 
 
 def _age(path: Path) -> float | None:
@@ -127,8 +128,12 @@ def _read_bytes(path: Path) -> bytes | None:
 
 
 # --------------------------------------------------------------------------- processes
-def _process(pid) -> tuple[bool | None, int | None, str | None]:
+DENIED = "denied"           # the pid runs, but as another user: not one of our tools
+
+
+def _process(pid) -> tuple[bool | str | None, int | None, str | None]:
     """(running, creation time, executable name) of a process; None where it cannot be told.
+    `running` is DENIED when a process with that pid exists but may not be inspected.
 
     The creation time tells a reused pid from the original process."""
     try:
@@ -144,7 +149,7 @@ def _process(pid) -> tuple[bool | None, int | None, str | None]:
     except ProcessLookupError:
         return False, None, None
     except PermissionError:
-        return True, None, None
+        return DENIED, None, None
     except OSError:
         return None, None, None
     created = name = None
@@ -186,7 +191,7 @@ def _process_windows(pid: int) -> tuple[bool | None, int | None, str | None]:
         err = ctypes.get_last_error()
         if err == 87:                                        # ERROR_INVALID_PARAMETER: no such process
             return False, None, None
-        return (True if err == 5 else None), None, None      # 5: exists, belongs to someone else
+        return (DENIED if err == 5 else None), None, None    # 5: exists, belongs to someone else
     try:
         code = wintypes.DWORD()
         if k32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259:   # STILL_ACTIVE
@@ -212,11 +217,18 @@ def _me() -> dict:
             "since": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
-def _alive(info: dict) -> bool:
-    """Is the process an owner record names still running? Unknown counts as running."""
+def _alive(info: dict, age: float | None = None) -> bool:
+    """Is the process an owner record names still running? Unknown counts as running.
+
+    Access denied means the pid runs as another user, which our tools never do: the pid has been
+    reused. That counts as dead once the lock (`age`: seconds since its last refresh) has gone
+    STALE_AFTER without a heartbeat, and only when the record has a creation time (it was written
+    by a tool that can tell; older records keep the cautious answer)."""
     running, created, _ = _process(info.get("pid"))
     if running is False:
         return False
+    if running == DENIED:
+        return not (info.get("created") is not None and age is not None and age > STALE_AFTER)
     if running and created is not None and info.get("created") is not None and created != info.get("created"):
         return False                                         # the pid now belongs to another process
     return True
@@ -269,13 +281,21 @@ def _remove_owned(path: Path, token: str, retry: float | None = None) -> bool:
     return True
 
 
-def owner(lock: Path | None = None) -> dict:
-    """owner.json of a lock ({} when there is none or it cannot be read)."""
-    try:
-        data = json.loads(((lock or install_lock_path()) / OWNER).read_bytes())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+def owner(lock: Path | None = None, retry: float = 0.0) -> dict:
+    """owner.json of a lock ({} when there is none or it cannot be read). With `retry`, a file that
+    exists but cannot be read right now (being written, held open) is tried again for that long."""
+    path = (lock or install_lock_path()) / OWNER
+    deadline = time.time() + retry
+    while True:
+        try:
+            data = json.loads(path.read_bytes())
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            if time.time() >= deadline:
+                return {}
+            time.sleep(0.05)
 
 
 def describe(lock: Path | None = None) -> str:
@@ -293,10 +313,10 @@ def _dead(path: Path, stale_after: float = STALE_AFTER) -> bool:
         return False
     if age <= min(stale_after, 3 * HEARTBEAT):               # refreshed lately: a live holder
         return False
-    info = owner(path)
+    info = owner(path, retry=1.0)
     if not info:                                             # an older tool's lock, or half-written
         return age > stale_after
-    return not _alive(info)
+    return not _alive(info, age)
 
 
 # --------------------------------------------------------------------------- state
@@ -386,7 +406,11 @@ class Held:
             self.lost.set()
 
     def check(self) -> None:
-        """Call between whole files: ConsoleBusy once the lock is no longer ours."""
+        """Call between whole files: ConsoleBusy once the lock is no longer ours (for an inherited
+        lock: also once the parent process that holds it has gone)."""
+        if self.inherited and self.ours() and not _parent_alive(self.path, self.token):
+            self.lost.set()
+            raise ConsoleBusy("the process that holds the PS3 link for this one has stopped; stopped between files")
         if self.lost.is_set() or not self.ours():
             self.lost.set()
             raise ConsoleBusy(f"the PS3 link was taken over ({describe(self.path)}); stopped between files")
@@ -433,10 +457,17 @@ def _take_over_dead(stale_after: float) -> None:
         _remove_owned(guard, token, retry=1.0)
 
 
+def _parent_alive(lock: Path, token: str) -> bool:
+    """The process named in the lock's owner record holds `token` and still runs."""
+    info = owner(lock, retry=1.0)
+    return info.get("token") == token and _alive(info, _age(lock))
+
+
 def _inherited() -> str | None:
-    """The parent process's token when it holds the lock and passed it down."""
+    """The parent process's token when it holds the lock, passed it down and still runs."""
     token = os.environ.get(ENV)
-    if token and ("lock", token) not in _held_here and _owns(install_lock_path(), token):
+    lock = install_lock_path()
+    if token and ("lock", token) not in _held_here and _owns(lock, token) and _parent_alive(lock, token):
         return token
     return None
 
@@ -504,8 +535,8 @@ def _readers_quiet(quiet_seconds: float, give_up_after: float, poll: float) -> b
     scan_tmp = scan_tmp_path()
 
     def busy() -> bool:
-        try:
-            return any(_fresh(f, READER_FILE_FRESH) for f in scan_tmp.iterdir())
+        try:            # each scan run downloads into its own subfolder
+            return any(f.is_file() and _fresh(f, READER_FILE_FRESH) for f in scan_tmp.rglob("*"))
         except OSError:
             return False
 
