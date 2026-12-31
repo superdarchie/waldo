@@ -570,3 +570,105 @@ test("requester identity never reaches the factory-facing routes",async()=>{
   for (const text of seen) for (const secret of ["member-7f3a","example.test","Quinn","filer"])
     assert.ok(!text.includes(secret),secret);
 });
+
+const tell = (call, jobs, status) => call("report",JSON.stringify({rows:jobs.map(j=>({cloud_id:j.attempt,status,reference:"",
+  shortname:"",qa_summary:""})),console:"At XMB",allow_install:true,songs:[]}));
+
+test("an owner's cancel or removal is final: later factory reports and member retries do not undo it",async()=>{
+  const env=local(), call=caller(env);
+  await admit(call,"m");
+  await admit(call,"keep");
+  assert.equal((await call("queue",withAudio([{title:"Cancelled"}]),"keep")).status,201);
+  assert.equal((await add(call,"m",1,"Removed")).status,201);
+  // The factory tab lists (and would download) both jobs before the owner acts.
+  const taken=await (await call("factory")).json();
+  assert.equal(taken.length,2);
+  const [first]=await (await call("queue")).json();
+  assert.equal((await call("queue/"+first.row_id+"/cancel","{}")).status,200);
+  const {members}=await (await call("members")).json();
+  assert.equal((await call("members/"+members.find(x=>x.label==="m").id+"/remove","{}")).status,200);
+  for (const status of ["Separating","Built"]) assert.equal((await tell(call,taken,status)).status,200);
+  const ended=[["Error","Cancelled by the owner."],["Error","Removed by the owner."]];
+  assert.deepEqual((await (await call("queue")).json()).map(r=>[r.status,r.qa_summary]),ended);
+  assert.deepEqual(await (await call("factory")).json(),[]);
+  assert.equal((await call("install/"+taken[0].attempt,"{}")).status,409);
+  // The member cannot bring a cancelled request back; the owner can, and then it is ordinary again.
+  const [row]=await (await call("queue",null,"keep")).json();
+  const retry=withAudio([{title:"Cancelled"}]);
+  retry.set("attempt",row.attempt);
+  assert.deepEqual(await reply(await call("queue/"+row.row_id+"/retry",retry,"keep")),
+    {status:403,body:{error:"The owner ended this request. Ask the owner to retry it."}});
+  assert.equal(env.DB.prepare("SELECT status FROM requests WHERE id=?").bind(row.row_id).first().status,"Error");
+  assert.equal((await call("queue/"+row.row_id+"/retry",retry)).status,201);
+  const [again]=await (await call("factory")).json();
+  assert.equal((await tell(call,[again],"Separating")).status,200);
+  assert.equal((await (await call("queue")).json())[0].status,"Separating");
+});
+
+test("an upload that never finished is ended after 10 minutes and stops counting toward the limits",async()=>{
+  const env=local(), call=caller(env);
+  await admit(call,"m");
+  const put=env.BUCKET.put;
+  env.BUCKET.put=()=>new Promise(()=>{});      // the worker "dies" after the insert, before the upload is stored
+  for (let n=0;n<3;n++) call("queue",withAudio([{title:"Stuck "+n}]),"m");
+  for (let n=0;n<100 && count(env,"SELECT COUNT(*) AS n FROM requests")<3;n++) await new Promise(r=>setTimeout(r,5));
+  env.BUCKET.put=put;
+  assert.equal(count(env,"SELECT COUNT(*) AS n FROM requests WHERE attachment=2 AND status='Queued'"),3);
+  assert.deepEqual(await (await call("factory")).json(),[]);
+  assert.deepEqual(await reply(await add(call,"m")),open);
+  const age=title=>env.DB.prepare("UPDATE requests SET upload_started=upload_started-11*60000 WHERE payload LIKE ?")
+    .bind('%"'+title+'"%').run();
+  age("Stuck 0");
+  age("Stuck 1");
+  assert.equal((await add(call,"m")).status,201);   // the two old rows are ended first
+  const note="The upload did not finish. Attach the file again.";
+  const rows=await (await call("queue",null,"m")).json();
+  assert.deepEqual(rows.map(r=>[r.title,r.status,r.qa_summary]).slice(0,3),
+    [["Stuck 0","Error",note],["Stuck 1","Error",note],["Stuck 2","Queued","Waiting for the factory computer to pick up this request."]]);
+  // The factory's regular report also ends old ones.
+  age("Stuck 2");
+  assert.equal((await tell(call,[],"Queued")).status,200);
+  assert.equal(env.DB.prepare("SELECT status FROM requests WHERE id=3").first().status,"Error");
+  assert.equal(count(env,"SELECT COUNT(*) AS n FROM requests WHERE attachment=2"),0);
+  // Not a final ending: the member may attach the file again.
+  await settle(call,"Built");
+  const retry=withAudio([{title:"Stuck 0"}]);
+  retry.set("attempt",rows[0].attempt);
+  env.DB.prepare("DELETE FROM filings").run();
+  assert.equal((await call("queue/"+rows[0].row_id+"/retry",retry,"m")).status,201);
+});
+
+test("the owner's retries do not count toward a member's retry cap",async()=>{
+  const env=local(), call=caller(env);
+  await admit(call,"m");
+  assert.equal((await add(call,"m")).status,201);
+  const retry=async role=>{
+    await settle(call,"Error");
+    const [row]=await (await call("queue",null,role)).json();
+    const form=submission([{title:"Song 0"}]);
+    form.set("attempt",row.attempt);
+    return (await call("queue/"+row.row_id+"/retry",form,role)).status;
+  };
+  for (let n=0;n<4;n++) assert.equal(await retry("owner"),201);
+  assert.equal(count(env,"SELECT retries AS n FROM requests"),0);
+  for (let n=0;n<3;n++) assert.equal(await retry("m"),201);
+  assert.equal(await retry("m"),429);
+});
+
+test("the pinned owner account id is shown to the owner only",async()=>{
+  const env=local(), call=caller(env);
+  const own=(path,body)=>call(path,body,"acct-owner-77",undefined,{"oai-authenticated-user-email":"owner@example.test"});
+  assert.deepEqual((await (await own("members")).json()).owner,{id:"acct-owner-77",fixed:false});
+  const {link}=await (await own("invites","{}")).json();
+  assert.equal((await call("join",JSON.stringify({token:token(link)}),"m")).status,200);
+  const song="f".repeat(24);
+  assert.equal((await own("report",JSON.stringify({rows:[],console:"At XMB",songs:[{title:"S",play_id:song,revision:"",seconds:60}]}))).status,200);
+  assert.equal((await call("queue",submission([{title:"Song"}]),"m")).status,201);
+  const seen=[];
+  for (const path of ["library","queue","playtests/"+song,"members","factory"]) seen.push(await (await call(path,null,"m")).text());
+  for (const path of ["factory","library","queue"]) seen.push(await (await own(path)).text());
+  seen.push(await (await own("report",JSON.stringify({rows:[],console:"At XMB",playtest_cursor:0}))).text());
+  for (const text of seen) assert.ok(!text.includes("acct-owner-77"));
+  env.FACTORY_OWNER_ID="acct-owner-77";
+  assert.deepEqual((await (await own("members")).json()).owner,{id:"acct-owner-77",fixed:true});
+});

@@ -55,7 +55,11 @@ window.people = (() => {
     list.append(li);
   }
   async function load() {
-    const {members, invites} = await send("members");
+    const {members, invites, owner} = await send("members");
+    $("owner-id").value = owner.id;
+    $("owner-note").textContent = owner.fixed ?
+      "This account id is set as FACTORY_OWNER_ID in the hosting settings, so only this account is the owner." :
+      "Songbook pinned this account id as the owner. Set it as FACTORY_OWNER_ID in the hosting settings to make that permanent. Do this before opening sign-in to people outside the hosting platform's list.";
     const ml = $("member-list"), il = $("invite-list");
     ml.replaceChildren();
     il.replaceChildren();
@@ -93,15 +97,17 @@ window.people = (() => {
       $("invite-result").hidden = false;
     }).finally(() => { button.disabled = false; });
   };
-  $("invite-copy").onclick = async () => {
+  const copy = (field, done) => async () => {
     try {
-      await navigator.clipboard.writeText($("invite-link").value);
-      $("people-status").textContent = "Link copied.";
+      await navigator.clipboard.writeText($(field).value);
+      $("people-status").textContent = done;
     } catch {
-      $("invite-link").select();
-      $("people-status").textContent = "Select the link and copy it.";
+      $(field).select();
+      $("people-status").textContent = "Select the text and copy it.";
     }
   };
+  $("invite-copy").onclick = copy("invite-link", "Link copied.");
+  $("owner-copy").onclick = copy("owner-id", "Account id copied.");
   $("invite-share").onclick = () =>
     navigator.share({title:"Waldo Songbook", text:"Join Waldo Songbook", url:$("invite-link").value}).catch(() => {});
   $("people").addEventListener("click", e => {

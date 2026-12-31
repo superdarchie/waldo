@@ -10,7 +10,7 @@ const maxUpload = 24 * 1024 * 1024;
 const memberOpen = 3, memberDaily = 5, memberRetries = 3, pendingTotal = 20;
 const playtestsPerSong = 20, playtestsDaily = 60;
 const inviteDays = 7, invitesOpen = 20;
-const day = 86400000;
+const day = 86400000, staleUpload = 10 * 60000;  // an unfinished upload older than this is ended
 const active = "('Queued','Separating','Analyzing','Charting','Building','Deploying')";
 const notInvited = {error:"Songbook is private. Ask the owner for an invitation link.",invite:true};
 const badInvite = "This invitation link does not work. Ask the owner for a new one.";
@@ -46,15 +46,21 @@ async function refusal(env, who, adding) {
   return fail("The request queue is full right now. Try again later.",429);
 }
 
-// Requests ended here are ones the factory has not received; their uploads are deleted.
-async function end(env, where, values, note) {
+// Requests ended here are ones the factory has not reported on; their uploads are deleted. An
+// owner's ending is final: later factory reports leave the row alone and members cannot retry it
+// (a factory tab that already took the job may still build it on the PC).
+async function end(env, where, values, note, final=false) {
   const {results} = await env.DB.prepare(`SELECT attempt FROM requests WHERE received=0 AND attachment>0 AND ${where}`)
     .bind(...values).all();
   const result = await env.DB.prepare(`UPDATE requests SET status='Error',qa_summary=?,updated=?,received=1,attachment=0,
-    approved_until=0,install_until=0 WHERE received=0 AND ${where}`).bind(note,stamp(),...values).run();
+    approved_until=0,install_until=0,cancelled=? WHERE received=0 AND ${where}`).bind(note,stamp(),final?1:0,...values).run();
   if (results.length) await env.BUCKET.delete(results.map(r=>"upload/"+r.attempt));
   return result.meta.changes;
 }
+
+// A worker that died mid-upload leaves its row waiting (attachment=2): end it so it stops counting.
+const sweep = env => end(env,"attachment=2 AND upload_started<?",[Date.now()-staleUpload],
+  "The upload did not finish. Attach the file again.");
 
 // Store a recording only once its row is in. Until then (attachment=2) the factory does not list it.
 async function store(env, attempt, data, type) {
@@ -105,7 +111,9 @@ async function enqueue(req, env, id, owner, online, who) {
     if (!previous || !["Error","Needs audio","QA Failed"].includes(previous.status) ||
         form.get("attempt") !== previous.attempt) return fail("Request changed. Refresh the queue.",409);
     if (!audio && previous.status === "Needs audio") return fail("Attach your recording first.");
+    if (previous.cancelled && !owner) return fail("The owner ended this request. Ask the owner to retry it.",403);
   }
+  await sweep(env);
   if (id && !owner && previous.retries >= memberRetries)
     return fail(`Members can retry a request ${memberRetries} times. Ask the owner to look at this one.`,429);
   const now = Date.now(), limits = fits(owner,who,rows.length);
@@ -113,14 +121,15 @@ async function enqueue(req, env, id, owner, online, who) {
   if (id) {
     const [result] = await env.DB.batch([
       env.DB.prepare(`UPDATE requests SET previous=attempt,attempt=?,updated=?,status='Queued',attachment=?,received=0,
-        qa_summary='',shortname='',install_until=0,approved_until=0,retries=retries+1
-        WHERE id=? AND attempt=? AND status=? AND (? OR retries<${memberRetries}) AND ${limits.sql}`)
-        .bind(attempt,stamp(),audio?2:0,id,previous.attempt,previous.status,owner?1:0,...limits.values),
+        qa_summary='',shortname='',install_until=0,approved_until=0,retries=retries+?,cancelled=0,upload_started=?
+        WHERE id=? AND attempt=? AND status=? AND (? OR (retries<${memberRetries} AND cancelled=0)) AND ${limits.sql}`)
+        .bind(attempt,stamp(),audio?2:0,owner?0:1,audio?now:0,id,previous.attempt,previous.status,owner?1:0,...limits.values),
       env.DB.prepare("INSERT INTO filings(requester,at) SELECT ?,? FROM requests WHERE attempt=?").bind(who,now,attempt),log]);
     if (!result.meta.changes) {
-      const still = await env.DB.prepare("SELECT retries FROM requests WHERE id=? AND attempt=? AND status=?")
+      const still = await env.DB.prepare("SELECT retries,cancelled FROM requests WHERE id=? AND attempt=? AND status=?")
         .bind(id,previous.attempt,previous.status).first();
       if (!still) return fail("Request changed. Refresh the queue.",409);
+      if (still.cancelled && !owner) return fail("The owner ended this request. Ask the owner to retry it.",403);
       if (still.retries >= memberRetries && !owner)
         return fail(`Members can retry a request ${memberRetries} times. Ask the owner to look at this one.`,429);
       return refusal(env,who,1);
@@ -129,9 +138,9 @@ async function enqueue(req, env, id, owner, online, who) {
     // One statement adds every row of the submission or none of them.
     const items = JSON.stringify(rows.map((row,i)=>({a:i?crypto.randomUUID():attempt,p:JSON.stringify(row)})));
     const [result] = await env.DB.batch([
-      env.DB.prepare(`INSERT INTO requests(attempt,payload,updated,attachment,approved_until,requester)
-        SELECT json_extract(value,'$.a'),json_extract(value,'$.p'),?,?,?,? FROM json_each(?) WHERE ${limits.sql} ORDER BY key`)
-        .bind(stamp(),audio?2:0,approvedUntil,who,items,...limits.values),
+      env.DB.prepare(`INSERT INTO requests(attempt,payload,updated,attachment,approved_until,requester,upload_started)
+        SELECT json_extract(value,'$.a'),json_extract(value,'$.p'),?,?,?,?,? FROM json_each(?) WHERE ${limits.sql} ORDER BY key`)
+        .bind(stamp(),audio?2:0,approvedUntil,who,audio?now:0,items,...limits.values),
       env.DB.prepare(`INSERT INTO filings(requester,at) SELECT ?,? FROM requests
         WHERE attempt IN (SELECT json_extract(value,'$.a') FROM json_each(?))`).bind(who,now,items),log]);
     if (result.meta.changes !== rows.length) return refusal(env,who,rows.length);
@@ -185,16 +194,17 @@ async function report(req, env) {
       approved_until=CASE WHEN ? IN ('Needs audio','Error','QA Failed','Deploying','Installed','Install failed')
         THEN 0 ELSE approved_until END
       WHERE attempt=? AND (received=0 OR status!=? OR qa_summary!=? OR shortname!=? OR reference!=?)
-      AND (status!='Installed' OR ?='Installed')`).bind(r.status,stamp(),r.qa_summary,r.shortname,r.reference,
+      AND (status!='Installed' OR ?='Installed') AND cancelled=0`).bind(r.status,stamp(),r.qa_summary,r.shortname,r.reference,
         r.status,r.status,r.cloud_id,r.status,r.qa_summary,r.shortname,r.reference,r.status));
     // Consume this attempt's approval once. A late status or failed install cannot re-arm it.
     if (r.status === "Built" && allow_install && !busy && state === "At XMB") {
       const now = Date.now();
       statements.push(env.DB.prepare(`UPDATE requests SET install_until=MIN(approved_until,?),approved_until=0
-        WHERE attempt=? AND status='Built' AND approved_until>?`).bind(now+120000,r.cloud_id,now));
+        WHERE attempt=? AND status='Built' AND approved_until>? AND cancelled=0`).bind(now+120000,r.cloud_id,now));
     }
   }
   for (let n=0; n<statements.length; n+=80) await env.DB.batch(statements.slice(n,n+80));
+  await sweep(env);
   const consumed = await env.DB.prepare("SELECT attempt FROM requests WHERE received=1 AND attachment=1 LIMIT 50").all();
   if (consumed.results.length) {
     await env.BUCKET.delete(consumed.results.map(r=>"upload/"+r.attempt));
@@ -228,12 +238,12 @@ async function invite(req, env) {
   return json({id,expires,link:new URL(req.url).origin+"/#join="+token},201);
 }
 
-async function people(env) {
+async function people(env, account) {
   const {results:members} = await env.DB.prepare(`SELECT members.invite AS id,members.email,members.joined,invites.label
     FROM members LEFT JOIN invites ON invites.id=members.invite ORDER BY members.joined`).all();
   const {results:invites} = await env.DB.prepare(`SELECT id,label,created,expires FROM invites
     WHERE used_by IS NULL AND revoked=0 AND expires>? ORDER BY created`).bind(Date.now()).all();
-  return json({members:members.map(m=>({...m,label:m.label||""})),invites});
+  return json({members:members.map(m=>({...m,label:m.label||""})),invites,owner:account});
 }
 
 // Removing a member ends their requests the factory has not received yet (and deletes those
@@ -243,7 +253,7 @@ async function remove(env, id) {
   if (!member) return fail("This person was already removed.",409);
   const user = member.user_id;
   await env.DB.prepare("DELETE FROM members WHERE user_id=?").bind(user).run();
-  await end(env,"requester=?",[user],"Removed by the owner.");
+  await end(env,"requester=?",[user],"Removed by the owner.",true);
   await env.DB.batch([
     env.DB.prepare("UPDATE requests SET requester=NULL WHERE requester=?").bind(user),
     env.DB.prepare("UPDATE playtests SET filer=NULL WHERE filer=?").bind(user),
@@ -333,7 +343,8 @@ export async function handle(req, env, assets) {
   const retry = path.match(/^\/api\/queue\/(\d+)\/retry$/);
   if (post && retry) return enqueue(req,env,Number(retry[1]),owner,online,identity);
   if (/^\/api\/(invites|members)(\/|$)/.test(path) && !owner) return fail("Only the owner can invite people.",403);
-  if (get && path==="/api/members") return people(env);
+  // The owner's own account id, for pinning it as FACTORY_OWNER_ID. Owner-only, like the rest of People.
+  if (get && path==="/api/members") return people(env,{id:identity,fixed:Boolean(env.FACTORY_OWNER_ID)});
   if (post && path==="/api/invites") return invite(req,env);
   const revoke = path.match(/^\/api\/invites\/([0-9a-f-]{36})\/revoke$/);
   if (post && revoke) {
@@ -345,7 +356,7 @@ export async function handle(req, env, assets) {
   if (post && removal) return remove(env,removal[1]);
   if (!owner) return fail("Only the owner can connect the factory or install.",403);
   const stop = path.match(/^\/api\/queue\/(\d+)\/cancel$/);
-  if (post && stop) return await end(env,"id=?",[Number(stop[1])],"Cancelled by the owner.") ? json({ok:true}) :
+  if (post && stop) return await end(env,"id=?",[Number(stop[1])],"Cancelled by the owner.",true) ? json({ok:true}) :
     fail("The factory already has this request.",409);
   const cancel = path.match(/^\/api\/cancel-install\/([0-9a-f-]{36})$/);
   if (post && cancel) {
@@ -354,7 +365,7 @@ export async function handle(req, env, assets) {
     return result.meta.changes ? json({ok:true}) : fail("Approval has expired or installation was already requested.",409);
   }
   if (get && path==="/api/factory") {
-    const {results}=await env.DB.prepare(`SELECT * FROM requests WHERE (received=0 AND attachment!=2) OR install_until>?
+    const {results}=await env.DB.prepare(`SELECT * FROM requests WHERE cancelled=0 AND ((received=0 AND attachment!=2) OR install_until>?)
       ORDER BY id LIMIT 50`)
       .bind(Date.now()).all();
     return json(results.map(r=>({attempt:r.attempt,previous:r.previous,upload:Boolean(r.attachment),

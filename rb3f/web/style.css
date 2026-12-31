@@ -167,6 +167,8 @@ body.locked header .primary,body.locked main>:not(#gate) {display:none !importan
 #invite-form .primary {width:100%}
 #invite-result input {width:100%;margin-top:12px;background:var(--base);font-size:14px}
 #invite-result .pair button {flex:1}
+#owner-account {margin-top:10px}
+#owner-account input {flex:1;background:var(--base);font-size:14px}
 .people {list-style:none;padding:0;margin:8px 0 0}
 .people li {display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:10px 0}
 .people li>div {min-width:0}

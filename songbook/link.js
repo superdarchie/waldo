@@ -88,7 +88,8 @@ window.songbook = (() => {
       await refresh();
     },
     async cancelRequest(id,refresh) {
-      if (!confirm("Cancel this request before the factory picks it up? Any attached recording is deleted.")) return;
+      if (!confirm("Cancel this request? Any attached recording is deleted here and the request stays ended. "+
+        "If the factory computer already took the job, it may still be built there.")) return;
       const r = await fetch("/api/queue/"+Number(id)+"/cancel",{method:"POST",headers});
       if (!r.ok) alert((await r.json()).error);
       await refresh();
