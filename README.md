@@ -26,19 +26,22 @@ Run [a vocal comparison](docs/VOCAL_LAB.md) to check the flagged passages across
 
 ## Invite people
 
-Songbook admits only the owner (the `FACTORY_OWNER` account) and people the owner invited from inside the app. Anyone else who signs in sees an **Invitation needed** page and nothing else.
+Songbook admits only the owner and people the owner invited from inside the app. Anyone else who signs in sees an **Invitation needed** page and nothing else.
 
-**Invite someone.** Signed in as the owner, tap **People**, optionally type a name that only you will see, and tap **Invite someone**. Use **Copy** or **Share** and send the link privately. Each link works once, expires after 7 days and is shown only at that moment; Songbook stores only a hash of it. The person opens the link while signed in and taps **Join Songbook**. The browser removes the link's secret part from the address bar straight away. **Revoke** cancels an unused link. **Remove** ends a member's access at once; their past requests stay in the queue without their name.
+**Who is the owner.** The account with the `FACTORY_OWNER` e-mail *and* one account id. If the site sets `FACTORY_OWNER_ID`, that id is the owner's. Otherwise Songbook pins the id of the first sign-in with the owner's e-mail (in the `owner_account` table). From then on another account that carries the same e-mail is treated as an ordinary visitor. To move ownership to a new account, set `FACTORY_OWNER_ID`, or delete the `owner_account` row with the hosting platform's database tools and sign in with the new account first.
+
+**Invite someone.** Signed in as the owner, tap **People**, optionally type a name that only you will see, and tap **Invite someone**. Use **Copy** or **Share** and send the link privately. Each link works once, expires after 7 days and is shown only at that moment; Songbook stores only a hash of it. The person opens the link while signed in and taps **Join Songbook**. The browser removes the link's secret part from the address bar straight away. If signing in drops the link, they can paste it into the **Invitation needed** page. **Revoke** cancels an unused link. **Remove** ends a member's access at once. Their requests the factory has not picked up yet are ended as **Error** ("Removed by the owner.") and those uploads are deleted; everything else, playtests included, stays without their name. **Cancel request** on a queue entry does the same for any one request the factory has not picked up.
 
 **What members can do.** Browse the library, request songs (with a recording up to 24 MB), attach a file to or retry their own requests, and save vocal playtests. They see every request's title and status but not who asked, and never see anyone's e-mail address. They cannot pair the factory, ask for a PS3 install or manage people. Only the owner sees who asked for a request and members' e-mail addresses. The factory never receives who asked.
 
-**Limits** (the owner is exempt): 3 songs in progress per member, 5 new requests per member in 24 hours, and no new member requests while 20 songs are in progress in total. In progress means queued or being processed; requests that need audio, failed or are built do not count. The constants are at the top of `songbook/worker.mjs`.
+**Limits** (the owner is exempt): 3 songs in progress per member; 5 new requests or retries per member in 24 hours; 3 retries per request (then the owner decides); no new member requests while 20 songs are in progress in total; and 20 playtest moments per song and 60 in all per member in 24 hours. In progress means queued or being processed; requests that need audio, failed or are built do not count. Each limit is checked in the same database statement that writes the request, so requests sent at the same moment cannot slip past it, and an upload is stored only once its request is accepted. The constants are at the top of `songbook/worker.mjs`.
 
 **Deployment order.**
 
 1. Deploy this version. It immediately restricts Songbook to the owner and in-app members. Existing household accounts are locked out until they join: earlier requests do not record who filed them, so they cannot be turned into members automatically. Those earlier requests stay; only the owner can retry them.
-2. Send each existing household member a link and check that they appear under **Members**.
-3. Only then, if wanted, widen the hosting platform's sign-in policy so that accounts that are not on the platform's own list can reach the site. That is a setting on the hosting platform, which this repository cannot see or check. If the platform cannot admit signed-in accounts beyond its own invite list, friends must still be added there as well, and in-app invites then only control what they can do.
+2. Open Songbook once as the owner so your account id is pinned (or set `FACTORY_OWNER_ID`). Do this before step 4.
+3. Send each existing household member a link and check that they appear under **Members**.
+4. Only then, if wanted, widen the hosting platform's sign-in policy so that accounts that are not on the platform's own list can reach the site. That is a setting on the hosting platform, which this repository cannot see or check. If the platform cannot admit signed-in accounts beyond its own invite list, friends must still be added there as well, and in-app invites then only control what they can do.
 
 ## Connect the home factory
 

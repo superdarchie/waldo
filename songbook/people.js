@@ -3,10 +3,29 @@
 window.people = (() => {
   const $ = id => document.getElementById(id);
   const headers = {"X-Songbook":"1"};
-  const found = location.hash.match(/^#join=([\w-]{43})$/);
-  if (location.hash.startsWith("#join=")) {
-    if (found) sessionStorage.setItem("joinToken", found[1]);
+  let shut = false, admitted = false;
+  // Read a #join= link at load and whenever the fragment changes in an open tab.
+  function readLink() {
+    if (!location.hash.startsWith("#join=")) return;
+    const found = location.hash.match(/^#join=([\w-]{43})$/);
     history.replaceState(null, "", location.pathname);
+    if (!found || admitted) return;
+    sessionStorage.setItem("joinToken", found[1]);
+    if (shut) {
+      $("join-status").textContent = "";
+      show();
+    }
+  }
+  readLink();
+  addEventListener("hashchange", readLink);
+  function show() {
+    const token = sessionStorage.getItem("joinToken");
+    $("gate-title").textContent = token ? "You've been invited" : "Invitation needed";
+    $("gate-text").textContent = token ?
+      "Tap Join to add the account you are signed in with to Waldo Songbook. You can then browse the library, request songs and save playtests." :
+      "Songbook is private. Ask the owner for an invitation link, then open it on this device while signed in.";
+    $("join").hidden = !token;
+    $("paste-form").hidden = Boolean(token);
   }
   const day = ms => new Date(ms).toLocaleDateString([], {month:"short", day:"numeric"});
   async function send(path, body) {
@@ -91,31 +110,46 @@ window.people = (() => {
     if (btn?.dataset.remove && confirm("Remove " + btn.dataset.name + "? They lose access right away. Their past requests stay."))
       act(() => send("members/" + btn.dataset.remove + "/remove", "{}"));
   });
-  $("join").onclick = async () => {
-    const status = $("join-status"), token = sessionStorage.getItem("joinToken");
-    $("join").disabled = true;
+  async function redeem(token, button) {
+    const status = $("join-status");
+    button.disabled = true;
     try {
       await send("join", JSON.stringify({token}));
       status.textContent = "You're in. Opening Songbook…";
       location.reload();
     } catch (e) {
       status.textContent = e.message;
-      $("join").hidden = true;
     } finally {
       sessionStorage.removeItem("joinToken");
-      $("join").disabled = false;
+      button.disabled = false;
+      show();
     }
+  }
+  $("join").onclick = () => redeem(sessionStorage.getItem("joinToken"), $("join"));
+  // For a link that sign-in dropped: accept the whole link or just the code after #join=.
+  $("paste-form").onsubmit = e => {
+    e.preventDefault();
+    const field = $("paste-form").elements.link, text = field.value.trim();
+    const found = text.match(/^(?:\S*#join=)?([\w-]{43})$/);
+    field.value = "";
+    if (!found) {
+      $("join-status").textContent = "Paste the whole invitation link the owner sent you.";
+      return;
+    }
+    redeem(found[1], $("paste-form").querySelector("button"));
   };
   return {
     status(info) {
       // A member or the owner opening a link leaves it unused for the person it was meant for.
+      admitted = true;
       sessionStorage.removeItem("joinToken");
       $("people-open").hidden = !info.owner;
     },
     locked() {
+      shut = true;
       document.body.classList.add("locked");
       $("gate").hidden = false;
-      $("join").hidden = !sessionStorage.getItem("joinToken");
+      show();
     }
   };
 })();

@@ -9,8 +9,20 @@ CREATE TABLE members (
  invite TEXT NOT NULL UNIQUE
 );
 --> statement-breakpoint
+CREATE TABLE owner_account (id INTEGER PRIMARY KEY CHECK (id = 1), user_id TEXT NOT NULL);
+--> statement-breakpoint
+CREATE TABLE filings (requester TEXT NOT NULL, at INTEGER NOT NULL);
+--> statement-breakpoint
+CREATE INDEX filings_requester ON filings(requester, at);
+--> statement-breakpoint
 ALTER TABLE requests ADD COLUMN requester TEXT;
 --> statement-breakpoint
-ALTER TABLE requests ADD COLUMN filed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE requests ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
 --> statement-breakpoint
-CREATE INDEX requests_requester ON requests(requester, filed);
+CREATE INDEX requests_requester ON requests(requester, status);
+--> statement-breakpoint
+ALTER TABLE playtests ADD COLUMN filer TEXT;
+--> statement-breakpoint
+ALTER TABLE playtests ADD COLUMN at INTEGER NOT NULL DEFAULT 0;
+--> statement-breakpoint
+CREATE INDEX playtests_filer ON playtests(filer, at);

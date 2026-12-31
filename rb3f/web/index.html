@@ -55,9 +55,13 @@
     <div id="queue"></div>
   </section>
   <section id="gate" hidden>
-    <h1>Invitation needed</h1>
-    <p>Songbook is private. Ask the owner for an invitation link, then open it on this device while signed in.</p>
+    <h1 id="gate-title">Invitation needed</h1>
+    <p id="gate-text">Songbook is private. Ask the owner for an invitation link, then open it on this device while signed in.</p>
     <button class="primary" id="join" hidden>Join Songbook</button>
+    <form id="paste-form">
+      <label>Paste your invitation link<input name="link" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="300"></label>
+      <button type="submit">Use this link</button>
+    </form>
     <p id="join-status" role="status"></p>
   </section>
 </main>

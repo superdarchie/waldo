@@ -1,10 +1,13 @@
 // In-memory equivalents of the Worker bindings for local tests and preview only.
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync, readdirSync} from "node:fs";
-export function local() {
+// seed(db, file), if given, runs before each migration file (to test upgrading existing data).
+export function local(seed) {
   const db = new DatabaseSync(":memory:"), files = new Map();
-  for (const file of readdirSync("drizzle").filter(f=>f.endsWith(".sql")).sort())
+  for (const file of readdirSync("drizzle").filter(f=>f.endsWith(".sql")).sort()) {
+    seed?.(db,file);
     db.exec(readFileSync("drizzle/"+file,"utf8"));
+  }
   const env = {
     FACTORY_OWNER: "owner@example.test",
     DB:{

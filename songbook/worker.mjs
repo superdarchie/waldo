@@ -6,8 +6,11 @@ const fail = (message, status=400) => json({error:message}, status);
 const stamp = () => new Date().toISOString().slice(0,16).replace("T"," ") + " UTC";
 const maxUpload = 24 * 1024 * 1024;
 // Member limits (the owner is exempt). "Open" means the factory still has work to do on it.
-const memberOpen = 3, memberDaily = 5, pendingTotal = 20;
+// A filing is a new request or a retry; the daily cap counts both.
+const memberOpen = 3, memberDaily = 5, memberRetries = 3, pendingTotal = 20;
+const playtestsPerSong = 20, playtestsDaily = 60;
 const inviteDays = 7, invitesOpen = 20;
+const day = 86400000;
 const active = "('Queued','Separating','Analyzing','Charting','Building','Deploying')";
 const notInvited = {error:"Songbook is private. Ask the owner for an invitation link.",invite:true};
 const badInvite = "This invitation link does not work. Ask the owner for a new one.";
@@ -24,16 +27,47 @@ function valid(row) {
     ["Auto","1","2","3"].includes(row.target_vocals ?? "Auto") && ["","male","female"].includes(row.vocal_gender ?? "");
 }
 
-async function limit(env, who, adding, fresh) {
-  const count = async (where, ...values) =>
-    (await env.DB.prepare("SELECT COUNT(*) AS n FROM requests WHERE "+where).bind(...values).first()).n;
-  if (await count("requester=? AND status IN "+active,who) + adding > memberOpen)
-    return `Members can have ${memberOpen} songs in progress. Add more when one finishes.`;
-  if (fresh && await count("requester=? AND filed>?",who,Date.now()-86400000) + adding > memberDaily)
-    return `Members can add ${memberDaily} songs a day. Try again tomorrow.`;
-  if (await count("status IN "+active) + adding > pendingTotal)
-    return "The request queue is full right now. Try again later.";
-  return "";
+// The member limits as one SQL condition, so a request is written only by the same statement
+// that checks it still fits: parallel requests cannot all pass a count taken before any insert.
+function fits(owner, who, adding) {
+  return {sql:`(? OR ((SELECT COUNT(*) FROM requests WHERE requester=? AND status IN ${active})+?<=${memberOpen}
+    AND (SELECT COUNT(*) FROM filings WHERE requester=? AND at>?)+?<=${memberDaily}
+    AND (SELECT COUNT(*) FROM requests WHERE status IN ${active})+?<=${pendingTotal}))`,
+    values:[owner?1:0,who,adding,who,Date.now()-day,adding,adding]};
+}
+
+// Only explains a refusal that fits() already made.
+async function refusal(env, who, adding) {
+  const count = async (sql, ...values) => (await env.DB.prepare(sql).bind(...values).first()).n;
+  if (await count("SELECT COUNT(*) AS n FROM requests WHERE requester=? AND status IN "+active,who) + adding > memberOpen)
+    return fail(`Members can have ${memberOpen} songs in progress. Add more when one finishes.`,429);
+  if (await count("SELECT COUNT(*) AS n FROM filings WHERE requester=? AND at>?",who,Date.now()-day) + adding > memberDaily)
+    return fail(`Members can add or retry ${memberDaily} songs a day. Try again tomorrow.`,429);
+  return fail("The request queue is full right now. Try again later.",429);
+}
+
+// Requests ended here are ones the factory has not received; their uploads are deleted.
+async function end(env, where, values, note) {
+  const {results} = await env.DB.prepare(`SELECT attempt FROM requests WHERE received=0 AND attachment>0 AND ${where}`)
+    .bind(...values).all();
+  const result = await env.DB.prepare(`UPDATE requests SET status='Error',qa_summary=?,updated=?,received=1,attachment=0,
+    approved_until=0,install_until=0 WHERE received=0 AND ${where}`).bind(note,stamp(),...values).run();
+  if (results.length) await env.BUCKET.delete(results.map(r=>"upload/"+r.attempt));
+  return result.meta.changes;
+}
+
+// Store a recording only once its row is in. Until then (attachment=2) the factory does not list it.
+async function store(env, attempt, data, type) {
+  try {
+    await env.BUCKET.put("upload/"+attempt,data,{httpMetadata:{contentType:type}});
+    const done = await env.DB.prepare("UPDATE requests SET attachment=1 WHERE attempt=? AND attachment=2").bind(attempt).run();
+    if (done.meta.changes) return null;
+    await env.BUCKET.delete(["upload/"+attempt]);
+    return fail("Request changed. Refresh the queue.",409);
+  } catch {
+    await end(env,"attempt=?",[attempt],"The upload did not finish. Attach the file again.");
+    return fail("The upload did not finish. Attach the file again.",500);
+  }
 }
 
 async function enqueue(req, env, id, owner, online, who) {
@@ -72,26 +106,45 @@ async function enqueue(req, env, id, owner, online, who) {
         form.get("attempt") !== previous.attempt) return fail("Request changed. Refresh the queue.",409);
     if (!audio && previous.status === "Needs audio") return fail("Attach your recording first.");
   }
-  const busy = !owner && await limit(env,who,rows.length,!id);
-  if (busy) return fail(busy,429);
-  if (audio) await env.BUCKET.put("upload/"+attempt,data,{httpMetadata:{contentType:type}});
+  if (id && !owner && previous.retries >= memberRetries)
+    return fail(`Members can retry a request ${memberRetries} times. Ask the owner to look at this one.`,429);
+  const now = Date.now(), limits = fits(owner,who,rows.length);
+  const log = env.DB.prepare("DELETE FROM filings WHERE at<?").bind(now-day);
   if (id) {
-    const result = await env.DB.prepare(`UPDATE requests SET previous=attempt,attempt=?,updated=?,status='Queued',
-      attachment=?,received=0,qa_summary='',shortname='',install_until=0,approved_until=0 WHERE id=? AND attempt=? AND status=?`)
-      .bind(attempt,stamp(),audio?1:0,id,previous.attempt,previous.status).run();
+    const [result] = await env.DB.batch([
+      env.DB.prepare(`UPDATE requests SET previous=attempt,attempt=?,updated=?,status='Queued',attachment=?,received=0,
+        qa_summary='',shortname='',install_until=0,approved_until=0,retries=retries+1
+        WHERE id=? AND attempt=? AND status=? AND (? OR retries<${memberRetries}) AND ${limits.sql}`)
+        .bind(attempt,stamp(),audio?2:0,id,previous.attempt,previous.status,owner?1:0,...limits.values),
+      env.DB.prepare("INSERT INTO filings(requester,at) SELECT ?,? FROM requests WHERE attempt=?").bind(who,now,attempt),log]);
     if (!result.meta.changes) {
-      if (audio) await env.BUCKET.delete("upload/"+attempt);
-      return fail("Request changed. Refresh the queue.",409);
+      const still = await env.DB.prepare("SELECT retries FROM requests WHERE id=? AND attempt=? AND status=?")
+        .bind(id,previous.attempt,previous.status).first();
+      if (!still) return fail("Request changed. Refresh the queue.",409);
+      if (still.retries >= memberRetries && !owner)
+        return fail(`Members can retry a request ${memberRetries} times. Ask the owner to look at this one.`,429);
+      return refusal(env,who,1);
     }
   } else {
-    await env.DB.batch(rows.map((row,i)=>env.DB.prepare(
-      "INSERT INTO requests(attempt,payload,updated,attachment,approved_until,requester,filed) VALUES(?,?,?,?,?,?,?)")
-      .bind(i?crypto.randomUUID():attempt,JSON.stringify(row),stamp(),audio?1:0,approvedUntil,who,Date.now())));
+    // One statement adds every row of the submission or none of them.
+    const items = JSON.stringify(rows.map((row,i)=>({a:i?crypto.randomUUID():attempt,p:JSON.stringify(row)})));
+    const [result] = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO requests(attempt,payload,updated,attachment,approved_until,requester)
+        SELECT json_extract(value,'$.a'),json_extract(value,'$.p'),?,?,?,? FROM json_each(?) WHERE ${limits.sql} ORDER BY key`)
+        .bind(stamp(),audio?2:0,approvedUntil,who,items,...limits.values),
+      env.DB.prepare(`INSERT INTO filings(requester,at) SELECT ?,? FROM requests
+        WHERE attempt IN (SELECT json_extract(value,'$.a') FROM json_each(?))`).bind(who,now,items),log]);
+    if (result.meta.changes !== rows.length) return refusal(env,who,rows.length);
+  }
+  if (audio) {
+    const problem = await store(env,attempt,data,type);
+    if (problem) return problem;
   }
   return json({added:rows.length},201);
 }
 
-async function playtest(req, env, key) {
+// The filer is kept on the site only to cap members; the factory's pull never includes it.
+async function playtest(req, env, key, owner, who) {
   if (req.method==="POST") {
     const flag=await req.json().catch(()=>null);
     const parts=["vocals","harm1","harm2","harm3"];
@@ -105,8 +158,13 @@ async function playtest(req, env, key) {
     const song=snapshot && (await snapshot.json()).find(s=>s.play_id===key);
     if (!song || flag.at_s>(song.seconds || 86400)) return fail("Check the song and time.");
     if (flag.revision!==(song.revision||"")) return fail("Chart changed. Refresh the library.",409);
-    await env.DB.prepare("INSERT INTO playtests(song,at_s,part,issue,revision) VALUES(?,?,?,?,?)")
-      .bind(key,flag.at_s,flag.part,flag.issue,flag.revision).run();
+    const since = Date.now()-day;
+    const added = await env.DB.prepare(`INSERT INTO playtests(song,at_s,part,issue,revision,filer,at) SELECT ?,?,?,?,?,?,?
+      WHERE ? OR ((SELECT COUNT(*) FROM playtests WHERE filer=? AND at>?)<${playtestsDaily}
+        AND (SELECT COUNT(*) FROM playtests WHERE filer=? AND song=? AND at>?)<${playtestsPerSong})`)
+      .bind(key,flag.at_s,flag.part,flag.issue,flag.revision,who,Date.now(),owner?1:0,who,since,who,key,since).run();
+    if (!added.meta.changes)
+      return fail(`Members can save ${playtestsPerSong} moments per song and ${playtestsDaily} a day. Try again tomorrow.`,429);
   }
   const {results}=await env.DB.prepare(
     "SELECT at_s,part,issue,revision FROM playtests WHERE song=? ORDER BY id DESC LIMIT 100").bind(key).all();
@@ -178,14 +236,19 @@ async function people(env) {
   return json({members:members.map(m=>({...m,label:m.label||""})),invites});
 }
 
-// Removing a member keeps their requests but forgets who filed them.
+// Removing a member ends their requests the factory has not received yet (and deletes those
+// uploads), keeps the rest and their playtests, and forgets who filed any of them.
 async function remove(env, id) {
   const member = await env.DB.prepare("SELECT user_id FROM members WHERE invite=?").bind(id).first();
   if (!member) return fail("This person was already removed.",409);
+  const user = member.user_id;
+  await env.DB.prepare("DELETE FROM members WHERE user_id=?").bind(user).run();
+  await end(env,"requester=?",[user],"Removed by the owner.");
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM members WHERE user_id=?").bind(member.user_id),
-    env.DB.prepare("UPDATE requests SET requester=NULL WHERE requester=?").bind(member.user_id),
-    env.DB.prepare("UPDATE invites SET used_by='' WHERE used_by=?").bind(member.user_id)]);
+    env.DB.prepare("UPDATE requests SET requester=NULL WHERE requester=?").bind(user),
+    env.DB.prepare("UPDATE playtests SET filer=NULL WHERE filer=?").bind(user),
+    env.DB.prepare("DELETE FROM filings WHERE requester=?").bind(user),
+    env.DB.prepare("UPDATE invites SET used_by='' WHERE used_by=?").bind(user)]);
   return json({ok:true});
 }
 
@@ -197,12 +260,30 @@ async function join(req, env, identity, email) {
   if (typeof token!=="string" || !/^[\w-]{43}$/.test(token)) return fail(badInvite,403);
   const hash = await digest(token), now = Date.now();
   const [used] = await env.DB.batch([
-    env.DB.prepare("UPDATE invites SET used_by=?,used_at=? WHERE token_hash=? AND used_by IS NULL AND revoked=0 AND expires>?")
-      .bind(identity,now,hash,now),
+    env.DB.prepare(`UPDATE invites SET used_by=?,used_at=? WHERE token_hash=? AND used_by IS NULL AND revoked=0 AND expires>?
+      AND NOT EXISTS (SELECT 1 FROM members WHERE user_id=?)`).bind(identity,now,hash,now,identity),
     env.DB.prepare(`INSERT OR IGNORE INTO members(user_id,email,joined,invite)
       SELECT ?,?,?,id FROM invites WHERE token_hash=? AND used_by=?`)
       .bind(identity,String(email||"").slice(0,254),now,hash,identity)]);
-  return used.meta.changes ? json({joined:true}) : fail(badInvite,403);
+  if (used.meta.changes) return json({joined:true});
+  // The same person redeeming two links at once: the other link stays unused.
+  const member = await env.DB.prepare("SELECT 1 AS ok FROM members WHERE user_id=?").bind(identity).first();
+  return member ? json({joined:true}) : fail(badInvite,403);
+}
+
+// The owner is FACTORY_OWNER's e-mail AND one account id: FACTORY_OWNER_ID when set, otherwise
+// the id of the first owner-e-mail sign-in, pinned in owner_account. Another account carrying
+// the owner's e-mail is an ordinary visitor. Deleting the owner_account row resets the pin.
+async function isOwner(env, identity, email) {
+  if (!email || !env.FACTORY_OWNER || email.toLowerCase()!==env.FACTORY_OWNER.toLowerCase()) return false;
+  if (env.FACTORY_OWNER_ID) return identity===env.FACTORY_OWNER_ID;
+  const pinned = () => env.DB.prepare("SELECT user_id FROM owner_account WHERE id=1").first();
+  let pin = await pinned();
+  if (!pin) {
+    await env.DB.prepare("INSERT OR IGNORE INTO owner_account(id,user_id) VALUES(1,?)").bind(identity).run();
+    pin = await pinned();
+  }
+  return pin?.user_id===identity;
 }
 
 export async function handle(req, env, assets) {
@@ -214,9 +295,9 @@ export async function handle(req, env, assets) {
   }
   const identity = req.headers.get("oai-authenticated-user-id");
   const email = req.headers.get("oai-authenticated-user-email");
-  const owner = Boolean(email && env.FACTORY_OWNER && email.toLowerCase()===env.FACTORY_OWNER.toLowerCase());
   if (!identity) return fail("Sign in to Songbook first.",401);
   if (post && req.headers.get("X-Songbook") !== "1") return fail("Invalid origin",403);
+  const owner = await isOwner(env,identity,email);
   // The gate. Nothing below this line is reachable without owner or member standing.
   if (!owner && !(await env.DB.prepare("SELECT 1 AS ok FROM members WHERE user_id=?").bind(identity).first())) {
     if (post && path==="/api/join") return join(req,env,identity,email);
@@ -243,11 +324,12 @@ export async function handle(req, env, assets) {
       ({...JSON.parse(payload),row_id:id,attempt,updated,status:install_until>Date.now()?"Install requested":status,
         approvedUntil:approved_until>Date.now()?approved_until:0,
         qa_summary:received?qa_summary:"Waiting for the factory computer to pick up this request.",shortname,reference,
-        mine:requester===identity,...(owner && by_email ? {by:by_label||by_email} : {})})));
+        mine:requester===identity,...(owner && by_email ? {by:by_label||by_email} : {}),
+        ...(owner && !received ? {cancellable:true} : {})})));
   }
   if (post && path==="/api/queue") return enqueue(req,env,null,owner,online,identity);
   const marker = path.match(/^\/api\/playtests\/([a-f0-9]{24})$/);
-  if ((get || post) && marker) return playtest(req,env,marker[1]);
+  if ((get || post) && marker) return playtest(req,env,marker[1],owner,identity);
   const retry = path.match(/^\/api\/queue\/(\d+)\/retry$/);
   if (post && retry) return enqueue(req,env,Number(retry[1]),owner,online,identity);
   if (/^\/api\/(invites|members)(\/|$)/.test(path) && !owner) return fail("Only the owner can invite people.",403);
@@ -262,6 +344,9 @@ export async function handle(req, env, assets) {
   const removal = path.match(/^\/api\/members\/([0-9a-f-]{36})\/remove$/);
   if (post && removal) return remove(env,removal[1]);
   if (!owner) return fail("Only the owner can connect the factory or install.",403);
+  const stop = path.match(/^\/api\/queue\/(\d+)\/cancel$/);
+  if (post && stop) return await end(env,"id=?",[Number(stop[1])],"Cancelled by the owner.") ? json({ok:true}) :
+    fail("The factory already has this request.",409);
   const cancel = path.match(/^\/api\/cancel-install\/([0-9a-f-]{36})$/);
   if (post && cancel) {
     const result = await env.DB.prepare("UPDATE requests SET approved_until=0 WHERE attempt=? AND approved_until>?")
@@ -269,7 +354,8 @@ export async function handle(req, env, assets) {
     return result.meta.changes ? json({ok:true}) : fail("Approval has expired or installation was already requested.",409);
   }
   if (get && path==="/api/factory") {
-    const {results}=await env.DB.prepare("SELECT * FROM requests WHERE received=0 OR install_until>? ORDER BY id LIMIT 50")
+    const {results}=await env.DB.prepare(`SELECT * FROM requests WHERE (received=0 AND attachment!=2) OR install_until>?
+      ORDER BY id LIMIT 50`)
       .bind(Date.now()).all();
     return json(results.map(r=>({attempt:r.attempt,previous:r.previous,upload:Boolean(r.attachment),
       item:JSON.parse(r.payload),install:r.install_until>Date.now()})));

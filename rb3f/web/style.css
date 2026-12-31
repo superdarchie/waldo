@@ -158,6 +158,8 @@ a {color:var(--mint)}
 body.locked header .primary,body.locked main>:not(#gate) {display:none !important}
 #gate .primary {margin-top:20px}
 #gate [role=status] {margin-top:14px}
+#paste-form {max-width:520px}
+#paste-form button {margin-top:12px}
 #people>p,#people [role=status] {margin-top:12px}
 #people [role=status]:empty {display:none}
 #people h3 {font-size:1rem;margin-top:22px}

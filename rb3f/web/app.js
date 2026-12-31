@@ -137,12 +137,17 @@ function renderSongs() {
   lazyArt.disconnect();
   if (hosted && !songs.length) {
     $("summary").textContent = "Waiting for the first library sync";
-    const help = !factory.worker ?
+    // Setup steps are for the owner; members only learn whether the factory is reachable.
+    const help = !factory.owner ? (factory.worker ?
+      "The library appears after the home factory's first sync. You can already request songs." :
+      "The home factory is offline. Requests are saved until it reconnects.") :
+      !factory.worker ?
       "Run Start Songbook.cmd on the home computer. Sign in as the site owner, allow local network access and leave the pairing tab open." :
       factory.console !== "At XMB" ?
         "Turn on the PS3, check webMAN and return to the home screen. Waldo will check again automatically." :
         "Keep the paired tab open. Waldo reads installed song metadata from webMAN. If the scan does not start, update the home factory and restart Songbook.";
-    $("songs").innerHTML = empty(factory.worker ? "Syncing your PS3 library" : "Connect your home factory",help,"Request a song","new");
+    const title = factory.worker ? "Syncing your PS3 library" : factory.owner ? "Connect your home factory" : "Factory offline";
+    $("songs").innerHTML = empty(title,help,"Request a song","new");
     return;
   }
   if (!selected.length) {
@@ -375,6 +380,7 @@ document.addEventListener("click", e => {
   if (btn.dataset.index != null) detail(songs[btn.dataset.index]);
   if (btn.dataset.install && hosted) window.songbook.install(btn.dataset.install, refresh);
   if (btn.dataset.cancelInstall && hosted) window.songbook.cancel(btn.dataset.cancelInstall, refresh);
+  if (btn.dataset.cancelRequest && hosted) window.songbook.cancelRequest(btn.dataset.cancelRequest, refresh);
   if (btn.dataset.retry != null) openEntry(queue[btn.dataset.retry]);
 });
 refresh();

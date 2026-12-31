@@ -71,16 +71,25 @@ window.songbook = (() => {
     },
     actions(row) {
       if (!/^[0-9a-f-]{36}$/.test(row.attempt)) return "";
+      // Only the owner, and only before the factory has picked the request up.
+      const stop = owner && row.cancellable && Number.isInteger(row.row_id) ?
+        '<button data-cancel-request="'+row.row_id+'">Cancel request</button>' : "";
       if (row.approvedUntil) {
         const time = new Date(row.approvedUntil).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
-        return "<p>PS3 installation approved until "+time+"</p>" +
+        return stop + "<p>PS3 installation approved until "+time+"</p>" +
           (owner ? '<button data-cancel-install="'+row.attempt+'">Cancel approval</button>' : "");
       }
-      if (!canInstall || !["Built","Install failed"].includes(row.status)) return "";
-      return '<button data-install="'+row.attempt+'">Install on PS3</button>';
+      if (!canInstall || !["Built","Install failed"].includes(row.status)) return stop;
+      return stop + '<button data-install="'+row.attempt+'">Install on PS3</button>';
     },
     async cancel(id,refresh) {
       const r = await fetch("/api/cancel-install/"+id,{method:"POST",headers});
+      if (!r.ok) alert((await r.json()).error);
+      await refresh();
+    },
+    async cancelRequest(id,refresh) {
+      if (!confirm("Cancel this request before the factory picks it up? Any attached recording is deleted.")) return;
+      const r = await fetch("/api/queue/"+Number(id)+"/cancel",{method:"POST",headers});
       if (!r.ok) alert((await r.json()).error);
       await refresh();
     },
