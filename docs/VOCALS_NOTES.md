@@ -1303,3 +1303,55 @@ Reading it:
 * **Reproducibility:** two fresh Whisper decodes of dont_stop_believin's lead (the song where the
   trial's re-run added a 93-word loop) gave identical words (197 = 197). Two runs of the whole
   vocals stage on Twist and Shout gave identical merged output.
+
+### 17.1 Fix: notes just before their phrase (`fit_boundaries`, `enclose_notes`)
+
+`rb3f vocals --chart` on baby_its_cold_outside and evil_woman gave `note_outside_phrase` errors.
+In each case a PART VOCALS / HARM1 note started 15 ticks before its phrase marker.
+
+**Cause:** `fit_boundaries` (round 9). When it moved the boundary of two phrases 1/64 apart past
+a harmony note, it put the new end at note end + 1/128 and then re-added the old 1/64 rest. The
+next phrase then started 1/128 after a lead note that sat 1/64 after the harmony note. Fixed: the
+end of the first phrase and the start of the second are now computed from the notes, as end = note
+end and start = end + the old rest, and only when that start is at or before the next lead note
+(mirrored for the move the other way).
+
+**Invariant:** `parts_from_vocals` now ends with `enclose_notes`, whatever note-timing step ran
+before. Every PART VOCALS, HARM1, HARM2 and HARM3 note must lie inside a PART VOCALS (= HARM1)
+phrase marker. Otherwise:
+* a note running past its phrase end extends that end, never into the next phrase;
+* a note starting in a rest pulls the next phrase's start back to it, or extends the previous
+  phrase, whichever moves a marker less;
+* where neither fits, the note is trimmed to its phrase;
+* a harmony note still outside is dropped.
+
+HARM1's markers are re-copied from PART VOCALS afterwards. Counts are in
+`info["phrase_invariant_fixed"/"_unresolved"]`. Over the 50 song folders' vocals.json files it now
+has nothing left to fix (0 / 0); the boundary fix alone removes the errors. Regression tests: the
+straddling-note case with phrases 1/64 apart (which fails on the old code), and the invariant on
+a conversion with a response held across a rest.
+
+### 17.2 Fix: vocal overdrive beginning as a note ends (jersey_giant, Magma)
+
+On jersey_giant, Magma rejected PART VOCALS / HARM1 overdrive that "begins during a note". The
+overdrive span was exactly a phrase marker, but the previous phrase's last note ended exactly on
+it. Cause: the §17.1 boundary fix allowed the "move before" case with touching phrases, which put
+the new boundary right at the last lead note's end. The older round-9 code kept a 1/64 margin.
+
+**Changes:**
+* `fit_boundaries` moves a boundary before a harmony note only when the last lead note ends at
+  least 1/64 earlier.
+* `enclose_notes` keeps EDGE (1/128) between a note's end and the next marker.
+* A final `clear_phrase_starts` pass in the conversion shortens any note still sounding at, or
+  ending exactly on, a phrase start.
+* `place_vocal_overdrive` never picks a phrase whose start or end a PART VOCALS / HARM1 note
+  still sounds at.
+
+**Validator (hard errors, on the MIDI as written, so HARM1 / HARM2 built by the writer are
+checked):**
+
+| rule | what it catches | corpus mode (Harmonix MIDI) |
+|---|---|---|
+| `vocal_od_during_note` | a note sounds at an overdrive start, or ends exactly on it | hard error (Harmonix: 0 in 1479) |
+| `vocal_od_end_in_note` | overdrive ends inside a note | warning (3 in Harmonix) |
+| `vocal_od_phrase` | overdrive span is not exactly a phrase marker of its track | warning (11 % in Harmonix) |
