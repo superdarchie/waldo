@@ -120,3 +120,84 @@ def test_installed_models_find_a_real_change_in_a_synthetic_signal(model):
     assert len(syl["notes"]) == 2
     assert abs(syl["notes"][1]["t0"] - 1.5) < .05
     assert abs(syl["notes"][0]["pitch"] - 57) < .2
+
+
+def _stacked_chart(backing, routing="joint"):
+    from rb3f.vocals.tochart import parts_from_vocals
+    from rb3f.model import part_from_json
+    syl = dict(text="la", t0=.5, t1=3.5, pitch=60, voiced=True)
+    word = dict(text="la", t0=.5, t1=3.5, syllables=[syl])
+    phrase = dict(t0=.5, t1=3.5, words=[word], spoken=False)
+    vj = dict(lead={"phrases": [phrase]}, backing={"notes": backing}, summary={"harmony_routing": routing})
+    tm = TempoMap([(0, 120.)])
+    parts, info = parts_from_vocals(vj, tm)
+    chart = Chart(parts={key: part_from_json(part) for key, part in parts.items() if part})
+    return chart, info, check.harmony_counts(chart, tm)
+
+
+def test_short_chord_requires_sustained_distinct_polyphonic_evidence():
+    one = dict(t=.5, dur=3., pitch=57, conf=.87)
+    two = dict(t=.72, dur=2.78, pitch=64, conf=.77)
+    blip = dict(t=3.4, dur=.1, pitch=67, conf=.9)
+    old, _, before = _stacked_chart([one, two], "auto")
+    assert before["three_part_s"] == 0
+    chart, info, counts = _stacked_chart([one, two, blip])
+    assert info["held_stack_notes"] == 2 and counts["three_part_s"] > 2.6
+    assert counts["harm2"] == counts["harm3"] == 1
+    assert chart.parts["vocals"].notes == old.parts["vocals"].notes
+    for bad in (dict(conf=.4), dict(pitch=69), dict(pitch=72), dict(src="f0"), dict(dur=.9)):
+        _, _, counts = _stacked_chart([one, {**two, **bad}])
+        assert counts["harm2"] == counts["harm3"] == 0
+
+
+def test_detect_short_chord_from_audio_without_inventing_an_extra_singer(tmp_path):
+    pytest.importorskip("basic_pitch")
+    pytest.importorskip("torchfcpe")
+    import soundfile as sf
+    from rb3f.vocals import harmony
+    from rb3f.vocals.common import frame_db
+
+    t = np.arange(4 * 16000) / 16000
+
+    def tone(key, rate, start):
+        freq = 440 * np.exp2((key - 69 + .29 * np.sin(2*np.pi*rate*t)) / 12)
+        phase = np.cumsum(freq * 2*np.pi/16000)
+        env = np.clip(10 * np.minimum(t - start, 3.5 - t), 0, 1)
+        return env * sum(np.sin(i * phase) / i for i in range(1, 9))
+
+    first, quiet = .2 * tone(57, 5.1, .5), .025 * tone(64, 5.6, .72)
+    for second in (False, True):
+        wave = (first + second * quiet).astype(np.float32)
+        path = tmp_path / "test.wav"
+        sf.write(path, wave, 16000)
+        back = harmony.backing_notes(path, wave, frame_db(wave), -17)
+        chart, _, counts = _stacked_chart(back)
+        if second:
+            assert counts["three_part_s"] > 2.4
+            assert {chart.parts[k].notes[0].pitch for k in ("harm2", "harm3")} == {57, 64}
+        else:
+            assert counts["harm2"] == counts["harm3"] == 0
+
+
+def test_rosvot_protocol_only_passes_local_audio_and_durations(tmp_path, monkeypatch):
+    from pathlib import Path
+    root = tmp_path / "backend"
+    (root / "inference").mkdir(parents=True)
+    (root / "inference/rosvot.py").touch()
+    monkeypatch.setenv("RB3F_ROSVOT_HOME", str(root))
+
+    def stub(cmd, **kwargs):
+        data = json.loads(Path(cmd[cmd.index("--metadata")+1]).read_text())
+        assert len(data) == 1 and "private" not in json.dumps(data)
+        assert sum(data[0]["word_durs"]) == 2
+        result = Path(cmd[cmd.index("--save_dir")+1]) / "midi"
+        result.mkdir(parents=True)
+        mid = mido.MidiFile(ticks_per_beat=480)
+        track = mid.add_track()
+        track.append(mido.Message("note_on", note=57))
+        track.append(mido.Message("note_off", note=57, time=960))
+        mid.save(result / (data[0]["item_name"] + ".mid"))
+
+    monkeypatch.setattr(note_models.subprocess, "run", stub)
+    spans = note_models._rosvot(np.zeros(88200), [dict(t0=.5, t1=1.5, text="private")], tmp_path)
+    assert spans == [(0, 1, 57)]

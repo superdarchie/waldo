@@ -395,6 +395,28 @@ class ReferenceTracks:
         return crepe_track(lead_audio(self.song_dir, {"summary": self.summary}))
 
 
+def harmony_counts(chart, tm):
+    """Time with pitched targets on all three lanes, including charts without stems."""
+    counts = {}
+    changes = {}
+    for slot, key in enumerate(("harm1", "harm2", "harm3")):
+        part = chart.parts.get(key, chart.parts["vocals"] if slot == 0 else None)
+        counts[key] = len(part.notes) if part else 0
+        for n in part.notes if part else []:
+            if n.pitch is None or any(c in (n.flags or "") for c in "#^") or n.dur <= 0:
+                continue
+            for tick, change in ((n.tick, 1), (n.tick + n.dur, -1)):
+                changes.setdefault(tick, [0, 0, 0])[slot] += change
+    active = [0, 0, 0]
+    prev = total = 0
+    for tick in sorted(changes):
+        if min(active) > 0:
+            total += tm.tick_to_sec(tick) - tm.tick_to_sec(prev)
+        active = [a + delta for a, delta in zip(active, changes[tick])]
+        prev = tick
+    return dict(counts, three_part_s=round(total, 3))
+
+
 def playtest_windows(chart, tm, reference, flags):
     """Describe the same four seconds for each variant. Never score an isolated part against a chord."""
     scores = []
@@ -455,6 +477,7 @@ def run(song_dir: Path, out_dir: Path | None = None, png: bool = True, candidate
     reference = reference or ReferenceTracks(song_dir, vj)
     trk = reference.lead
     rep = check(ch, tm, trk)
+    rep["harmony_counts"] = harmony_counts(ch, tm)
     if flags:
         rep["playtests"] = playtest_windows(ch, tm, reference, flags)
     rep["authoring"] = authoring_profile(ch, tm)

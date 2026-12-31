@@ -265,7 +265,7 @@ def test_compare_changes_one_factor_at_a_time_and_shares_the_judge(tmp_path, mon
     monkeypatch.setattr(pipeline, "analyse", analyse)
     monkeypatch.setattr(check, "read_mono", lambda _: np.zeros(32000))
     monkeypatch.setattr(check, "crepe_track", track)
-    assert main(["vocals-compare", "fixture"]) == 0
+    assert main(["vocals-compare", "fixture", "--include", "joint"]) == 0
     assert len(judged) == 1
     assert seen == [{"pitch_tracker": "fcpe", "octaves": "auto", "talkies": "auto"},
                     {"pitch_tracker": "fcpe", "octaves": "range", "talkies": "auto"},
@@ -274,10 +274,14 @@ def test_compare_changes_one_factor_at_a_time_and_shares_the_judge(tmp_path, mon
     assert not (song / "analysis" / "vocals.json").exists() and not (song / "qa" / "vocals").exists()
     lines = (song / "qa" / "vocals_compare" / "summary.csv").read_text().splitlines()
     assert "harm1_silent_notes" in lines[0] and "harm2_missed_s" in lines[0]
-    assert [line.split(",")[0] for line in lines[1:]] == ["current", "default", "range", "conservative"]
+    assert [line.split(",")[0] for line in lines[1:]] == ["current", "default", "range", "conservative", "joint"]
+    baseline = config.load_json(song / "analysis/vocal_candidates/default/vocals.json")
+    joint = config.load_json(song / "analysis/vocal_candidates/joint/vocals.json")
+    assert joint["summary"].pop("harmony_routing") == "joint"
+    assert joint == baseline
     with (song / "qa/vocals_compare/playtests.csv").open(encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    assert len(rows) == 8
+    assert len(rows) == 10
     current = next(r for r in rows if r["part"] == "vocals" and r["variant"] == "current")
     assert float(current["voiced_without_note_s"]) == 1 and float(current["target_s"]) == 1
     assert all(r["voiced_s"] == "" for r in rows if r["part"] == "harm3")

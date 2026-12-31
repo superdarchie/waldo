@@ -622,7 +622,7 @@ def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, 
                                                                   for c in cand.values()])
     spans = [(tm.tick_to_sec(s), tm.tick_to_sec(s + d)) for s, d in lead["phrases"]]
     builds = [(a_, b_) for a_, b_, *r_ in resp if r_[1:2] == [True]]      # [t0, t1, n_words, build]
-    h2e, h3e, i3 = S.assign(streams, spans, entry_order=builds)
+    h2e, h3e, i3 = S.assign(streams, spans, entry_order=builds, prioritize_held=joint)
     info.update(i3)
     words = ((vj.get("backing") or {}).get("words") or [])
     syls = sorted(((sy["t0"], sy["t1"], sy["text"]) for w in words for sy in w.get("syllables", [])), key=lambda x: x[0])
@@ -672,6 +672,16 @@ def build_stream_harmonies(vj: dict, lead: dict, meta: list[dict], shift: dict, 
     mk = lambda ns: ({"kind": "vocals", "phrases": [], "notes": ns, "overdrive": [], "percussion": []}
                      if (len(ns) >= need or secs(ns) >= 4.0) else None)
     h2, h3 = mk(n2), mk(n3)
+    if joint and n2 and n3 and (h2 is None or h3 is None):
+        keep = S.supported_stack(h2e, h3e, ln, (vj.get("backing") or {}).get("notes") or [])
+        if keep:
+            # Only admit the corroborated held notes on an otherwise sparse part.
+            # Retain the usual note/duration threshold for all other events.
+            def held(events):
+                ns = part([e for e in events if id(e) in keep])
+                return {"kind": "vocals", "phrases": [], "notes": ns, "overdrive": [], "percussion": []}
+            h2, h3 = h2 or held(h2e), h3 or held(h3e)
+            info["held_stack_notes"] = len(keep)
     if h2 is None and h3 is not None:
         h2, h3 = h3, None
         h2["notes"] = [[a, b, c, d.rstrip("$"), e] for a, b, c, d, e in h2["notes"]]

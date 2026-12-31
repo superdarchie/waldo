@@ -34,6 +34,9 @@ def compare_song(slug: str, swift: bool = False, include=(), reference_midi=None
         else:
             if name in ("game", "some"):
                 model_files.require(name)
+            if name == "some":
+                from rb3f.vocals.note_models import some_python
+                some_python()
             variants[name] = dict(defaults, note_model=name)
 
     output = song / "qa" / "vocals_compare"
@@ -50,6 +53,9 @@ def compare_song(slug: str, swift: bool = False, include=(), reference_midi=None
         counts = report["notes"]
         row = {"variant": name, **report["playability"], **counts, "outside_phrases_s": report["uncovered_s"]}
         row["backing_missed_s"] = report.get("harmony", {}).get("backing_without_harmony_note_s")
+        for part in ("harm2", "harm3"):
+            row[part + "_notes"] = report["harmony_counts"][part]
+        row["three_part_s"] = report["harmony_counts"]["three_part_s"]
         profile = report.get("authoring", {}).get("metrics", {})
         for metric in ("phrase_sec", "notes_per_phrase", "pitch_range", "talky_share", "slide_share", "nps"):
             row["chart_" + metric] = profile.get(metric, {}).get("value")
@@ -74,7 +80,14 @@ def compare_song(slug: str, swift: bool = False, include=(), reference_midi=None
     for name, settings in variants.items():
         path = candidates / name / "vocals.json"
         log(f"{slug} / {name}")
-        analysis = pipeline.analyse(slug, out_path=path, update_song=False, **settings)
+        if name == "joint":
+            # Routing happens entirely at chart time. Keep the exact same detected
+            # backing notes and words, and skip a redundant separation/ASR pass.
+            analysis = config.load_json(candidates / "default" / "vocals.json")
+            analysis["summary"]["harmony_routing"] = name
+            config.save_json(path, analysis, indent=None)
+        else:
+            analysis = pipeline.analyse(slug, out_path=path, update_song=False, **settings)
         if name == "default":
             # Freeze the checker audio, including any backing promotion or duet
             # mix. A tracker change must not change the target used to judge it.

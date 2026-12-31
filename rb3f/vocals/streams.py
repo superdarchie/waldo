@@ -188,6 +188,43 @@ def form_streams_joint(events: list[dict], max_voices: int = MAX_VOICES) -> tupl
     return streams, {"streams": len(streams), "dropped_4th_voice": dropped, "joint_attacks": chords}
 
 
+def supported_stack(h2, h3, lead, backing):
+    """Find short, sustained three-part chords lost to the song-wide note count threshold.
+
+    Require continuous high-confidence polyphonic evidence for both backing pitches.
+    A peak confidence on a long merged F0 event is insufficient.
+    """
+    sustained = 1.5
+    detected, _ = prepare_events([e for e in backing if e.get("src") != "f0"], [], min_conf=0.55)
+    def supported(line):
+        for event in line:
+            if event["t1"] - event["t0"] < sustained:
+                continue
+            for source in detected:
+                if source["pitch"] != event["pitch"]:
+                    continue
+                a, b = max(event["t0"], source["t0"]), min(event["t1"], source["t1"])
+                if b - a >= sustained and b - a >= 0.8 * (event["t1"] - event["t0"]):
+                    yield event, a, b
+
+    def distinct(p, q):
+        return abs((p - q + 6) % 12 - 6) >= 1.5
+
+    keep = set()
+    lower = list(supported(h3))
+    for x, a, b in supported(h2):
+        for y, c, d in lower:
+            start, end = max(a, c), min(b, d)
+            if end - start < sustained or not distinct(x["pitch"], y["pitch"]):
+                continue
+            overlap = sum(max(0, min(n["t1"], end) - max(n["t0"], start)) for n in lead
+                          if n["pitch"] is not None and distinct(n["pitch"], x["pitch"])
+                          and distinct(n["pitch"], y["pitch"]))
+            if overlap >= sustained:
+                keep.update((id(x), id(y)))
+    return keep
+
+
 def _held_together(groups: list[list[dict]], min_overlap: float = 0.2) -> bool:
     """Do at least two of these streams sound at the same time (>= min_overlap s)?"""
     for i, g in enumerate(groups):
@@ -198,7 +235,8 @@ def _held_together(groups: list[list[dict]], min_overlap: float = 0.2) -> bool:
 
 
 def assign(streams: list[list[dict]], spans: list[tuple[float, float]],
-           entry_order: list[tuple[float, float]] | None = None) -> tuple[list[dict], list[dict], dict]:
+           entry_order: list[tuple[float, float]] | None = None, *,
+           prioritize_held: bool = False) -> tuple[list[dict], list[dict], dict]:
     """Per span (a HARM1 phrase, seconds), rank the streams sounding in it by median pitch: the
     highest -> HARM2, the next -> HARM3. Returns (harm2 events, harm3 events, info)."""
     h2, h3 = [], []
@@ -219,6 +257,12 @@ def assign(streams: list[list[dict]], spans: list[tuple[float, float]],
             ranked = sorted(per, key=lambda sid: min(e["t0"] for e in per[sid]))
         else:
             ranked = sorted(per, key=lambda sid: -float(np.median([e["pitch"] for e in per[sid]])))
+        if prioritize_held and len(ranked) > 2:
+            # A fleeting high partial must not evict a sustained voice from a chord.
+            duration = {sid: sum(min(b_, e["t1"]) - max(a_, e["t0"]) for e in line)
+                        for sid, line in per.items()}
+            if sum(sec >= 1.5 for sec in duration.values()) >= 2:
+                ranked.sort(key=lambda sid: duration[sid] < 0.25)
         if ranked:
             h2.extend(per[ranked[0]])
         if len(ranked) > 1:

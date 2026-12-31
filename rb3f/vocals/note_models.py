@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 
 from rb3f.vocals import model_files
-from rb3f.vocals.common import HOP, SR16
+from rb3f.vocals.common import ENVS, HOP, SR16
 
 CHOICES = ("contour", "game", "some", "rosvot")
 RATE = 44100
@@ -62,13 +62,32 @@ def _game(wave, words, language):
     return spans
 
 
+def some_python():
+    # The documented Windows factory pins torch 2.5.1. Keep the checkpoint
+    # reader isolated so the experiment never changes its GPU dependencies.
+    path = ENVS / "some" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if path.is_file():
+        return str(path)
+    import torch
+
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (2, 6):
+        raise RuntimeError("Create the separate envs/some environment in docs/VOCAL_LAB.md or omit some.")
+    return sys.executable
+
+
 def _some(wave, tmp):
     root = model_files.require("some")
     source, result = tmp / "input.npy", tmp / "output.json"
     np.save(source, wave, allow_pickle=False)
     # Separate process so upstream names such as modules never shadow project packages.
-    flags = ["-I"] if sys.flags.isolated else []
-    subprocess.run([sys.executable, *flags, "-m", "rb3f.vocals.some_worker",
+    exe = some_python()
+    if exe == sys.executable:
+        args = (["-I"] if sys.flags.isolated else []) + ["-m", "rb3f.vocals.some_worker"]
+    else:
+        # Isolated mode also prevents vocals/coverage.py from shadowing the
+        # coverage package used by numba when the file is run as a script.
+        args = ["-I", str(Path(__file__).with_name("some_worker.py"))]
+    subprocess.run([exe, *args,
                     str(root), str(source), str(result)], check=True, timeout=1800)
     return json.loads(result.read_text(encoding="ascii"))
 
