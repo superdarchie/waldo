@@ -27,6 +27,7 @@ from rb3f.vocals import coverage as COV
 from rb3f.vocals import duet as D
 from rb3f.vocals import harmony, note_models, notes, phrases as PH, pitch, pitchonly as PO, words as W
 from rb3f.vocals import lyrics as L
+from rb3f.vocals import playtest as trial
 from rb3f.vocals.common import HOP, SongPaths, cached_mono16, log, release_gpu
 
 RETRY_MIN_S = 2.0        # uncovered confident singing in a passage that triggers the language search
@@ -115,8 +116,10 @@ def _r3(v):
     return None if v is None else round(float(v), 3)
 
 
-def _syllables_and_notes(words: list[dict], trk: dict) -> None:
+def _syllables_and_notes(words: list[dict], trk: dict, *, responses=None, other=None) -> None:
     W.extend_through_voicing(words, trk)
+    if responses is not None:
+        trial.pickups(words, trk, responses, other)
     W.place_syllables(words, trk)
     for w in words:
         for s in w["syllables"]:
@@ -148,6 +151,9 @@ def _serialise(phr: list[dict], cnt: dict) -> list[dict]:
                   "syllables": sy, "route": w.get("route", "asr")}
             if w.get("placeholder"):
                 od["placeholder"] = True
+            for flag in ("cue", "shared", "answer"):
+                if w.get(flag):
+                    od[flag] = True
             if w.get("lang"):
                 od["lang"] = w["lang"]
             if w.get("agree") is not None:
@@ -778,7 +784,8 @@ def _co_singer_lines(p: SongPaths, phr: list[dict], ab_lines: list[int], trk: di
     return out
 
 
-def _align_backing_parts(aligner, lines: list[dict], words: list[dict], xb, trk_b: dict, promoted: list) -> tuple[list[dict], list[dict], dict]:
+def _align_backing_parts(aligner, lines: list[dict], words: list[dict], xb, trk_b: dict, promoted: list,
+                         *, playtest=False, fallback=None) -> tuple[list[dict], list[dict], dict]:
     """Parenthesised parts of the lyrics (backing / echo / response words) aligned on the backing
     stem, each in a window from its line's start to the next line's start (+0.5 s). Response-only
     lines that fall in a promoted span (the backing carries the song there and PART VOCALS sings
@@ -804,12 +811,21 @@ def _align_backing_parts(aligner, lines: list[dict], words: list[dict], xb, trk_
             # a response written after its line is sung after it (call and response): search from just
             # before the line's end, so it cannot land on the lead singing the same words
             w0 = max(t0, spans[li][1] - 0.5) if (after[pi_] and li in spans) else t0
+            if playtest and ln.get("response_only") and prev is not None:
+                w0 = max(w0, spans[prev][1] - .12)
+            if w0 >= t1:
+                continue
             res = aligner.align_words(logp_b, part, int(w0 * FPS), int(np.ceil(t1 * FPS)), sil_b)
+            lead_rest = False
+            if playtest and after[pi_] and prev is not None:
+                start = max(w0, spans[prev][1])
+                stop = min(spans[nxt][0] if nxt is not None else t1, start + 3.)
+                res, lead_rest = trial.reply_in_rest(aligner, part, res, trk_b, fallback, start, stop, FPS)
             if not res:
                 continue
             ws = [{"text": t, "t0": r["t0"], "t1": r["t1"], "chars": r["chars"], "conf": r["score"], "line": li,
                    "route": "lyrics", "sent_start": k == 0, "seg": li, "stanza": False, "spoken_hint": False,
-                   "part": st["parts"] - 1}
+                   "part": st["parts"] - 1, **({"lead_rest": True} if lead_rest else {})}
                   for k, (t, r) in enumerate(zip(part, res)) if r]
             if not ws:
                 continue
@@ -842,7 +858,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             pitch_fill: bool = True, language_search: bool = True, out_path=None, duet: bool | None = None,
             lyrics_check: bool = False, redecode: bool = False, asr2: bool = True,
             ignore_lyrics: bool = False, pitch_tracker: str | None = None, octaves: str | None = None,
-            talkies: str | None = None, note_model: str | None = None, harmony_routing: str | None = None) -> dict:
+            talkies: str | None = None, note_model: str | None = None, harmony_routing: str | None = None,
+            playtest: bool = False, playtest_cues=None) -> dict:
     """Run the vocal analysis. `lyrics_lines` (in-memory, same shape as lyrics.read_lyrics_txt)
     overrides lyrics.txt / ASR - used by the evaluation's alignment test; nothing is written then
     unless write=True."""
@@ -888,6 +905,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     old = config.load_json(p.vocals_json, default={}) if p.vocals_json.exists() else {}
     asr_raw = None
     lyr_info: dict = {}
+    lines = lyrics_lines or []
     if lyrics_lines is not None:
         source, mode = "eval-text", "lyrics"
         words = W.words_from_lyrics(lyrics_lines, language)
@@ -955,6 +973,10 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if dm is not None and not lyr_duet:
         asr_b, words_b = _duet_asr(p, xb_d, trk_b, dm["back_active"], old, language, asr_model, reuse_asr)
 
+    if playtest and playtest_cues:
+        matched = trial.apply_cues(words, lines, playtest_cues)
+        log(f"playtest: {matched} passage matches for {len(playtest_cues)} cues")
+
     from rb3f.vocals.align import CTCAligner, silent_mask
 
     aligner = CTCAligner()
@@ -988,9 +1010,11 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if mode == "asr":
         W.refine_with_ctc(words, aligner, logp, sil, mode)
     back_lyr_words, back_lyr_stats = [], None
-    if mode == "lyrics" and lyrics_lines is None and xb_d is not None and trk_b is not None \
-            and any(ln.get("backing") for ln in lines):
-        pv_resp, back_lyr_words, back_lyr_stats = _align_backing_parts(aligner, lines, words, xb_d, trk_b, promoted)
+    reply_trk = trk_b if trk_b is not None else (trk if playtest else None)
+    if mode == "lyrics" and lyrics_lines is None and reply_trk is not None and any(ln.get("backing") for ln in lines):
+        pv_resp, back_lyr_words, back_lyr_stats = _align_backing_parts(
+            aligner, lines, words, xb_d if xb_d is not None else x, reply_trk, promoted, playtest=playtest,
+            fallback=(logp, sil, trk) if playtest and trk_b is not None else None)
         if pv_resp:
             words = sorted(words + pv_resp, key=lambda w: w["t0"] if w.get("t0") is not None else 1e9)
         lyr_info["backing_parts"] = back_lyr_stats
@@ -1011,7 +1035,14 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     if mode == "lyrics":
         lyr_info["placed"] = sum(1 for w in words if w.get("t0") is not None)
         lyr_info["lines"] = len({w["line"] for w in words if w.get("line") is not None})
+    recoverable = [(w, w.copy()) for w in words if playtest and dm is None and w.get("line") is not None
+                   and w.get("t0") is not None and (w.get("anchored") or w.get("answer"))]
     words = W.voice_check(words, trk)
+    if playtest:
+        words = [w for w in words if not trial.unreliable_insert(w, trk)]
+        if back_lyr_words:
+            back_lyr_words = (W.voice_check([w for w in back_lyr_words if not w.get("lead_rest")], reply_trk)
+                              + [w for w in back_lyr_words if w.get("lead_rest")])
     W.fix_order(words)
     for w in words:
         w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
@@ -1040,6 +1071,13 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             return bool(toks) and bool(back) and all(vowel.match(t) for t in toks + back)
         resp_spans = [[round(a_ - 0.05, 3), round(b_ + 0.1, 3), n_, bool(is_build(li))]
                       for a_, b_, n_, li in sorted(by_part.values())]
+    if playtest and source == "file" and dm is None and old.get("asr_raw") and words:
+        candidates = [w for w in asr_cmp if words[0]["t0"] < w["t0"] and w["t1"] < words[-1]["t1"]]
+        extra = trial.recover(words, candidates, trk_a, resp_spans)
+        for w in extra:
+            w["ctc_t0"], w["ctc_t1"] = w["t0"], w["t1"]
+        words = sorted(words + extra, key=lambda w: w["t0"])
+        lyr_info["recovered"] = len(extra)
     if pitch_fill:
         conf_fill = conf
         if resp_spans:                          # response time is the harmony parts', not PART VOCALS'
@@ -1076,15 +1114,15 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
             trk_b["boundaries"] = note_models.boundaries(xb_d, words_b, note_model, language)
         # each singer's notes stop where the other sings alone (no tube carried on by bleed)
         trk_of = {"A": D.without(trk, dm["b_solo"]), "B": D.without(trk_b, dm["a_solo"])}
-        _syllables_and_notes(words, trk_of["A"])
-        _syllables_and_notes(words_b, trk_of["B"])
+        _syllables_and_notes(words, trk_of["A"], responses=resp_spans if playtest else None)
+        _syllables_and_notes(words_b, trk_of["B"], responses=[] if playtest else None)
         duet_info["handoffs_trimmed"] = D.trim_handoffs(words, words_b, trk_of, dm)
         per = [q for sg, ws in (("A", words), ("B", words_b)) for q in D.segments(ws, sg)]
         words, other_phr = D.solo_line([q for q in per if q["singer"] == "A"], [q for q in per if q["singer"] == "B"])
         log(f"duet: solo line {len(words)} words ({sum(1 for w in words if w['singer'] == 'B')} of the second singer), "
             f"{len(other_phr)} simultaneous lines ({sum(len(q['words']) for q in other_phr)} words)")
     else:
-        _syllables_and_notes(words, trk)
+        _syllables_and_notes(words, trk, responses=resp_spans if playtest else None, other=trk_b)
 
     # 5. phrases (needed before the spoken decision, which is phrase-level)
     feats = PH.word_features(words, mf, trk["midi"]) if dm is None else None
@@ -1162,7 +1200,7 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         for q in other_phr:
             kept = []
             for w in q["words"]:
-                if D.doubling(w, solo_ws):
+                if D.doubling(w, solo_ws) and not (playtest and w.get("lyr_singer") == "AB"):
                     n_dbl += 1
                 else:
                     kept.append(w)
@@ -1176,7 +1214,8 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
                   "spoken": False, "singer": q["singer"]}
             one = [hl]
             notes.trim_to_voicing(one, trk_of[q["singer"]])
-            if one and sum(len(w["syllables"]) for w in hl["words"]) >= 2:
+            if one and (sum(len(w["syllables"]) for w in hl["words"]) >= 2 or
+                        (playtest and any(w.get("route") == "lyrics" for w in hl["words"]))):
                 harmony_lines.append(hl)
         duet_info["harmony_lines"] = len(harmony_lines)
     else:
@@ -1193,9 +1232,14 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         back = harmony.backing_notes(p.stem("vocals_backing"), xb, trk["db"], trk["ref_db"], tracker=pitch_tracker)
     back = sorted(back + extra_back, key=lambda b: (b["t"], b["pitch"]))
     # 6a. lyrics: the parenthesised parts are the words of the backing's lines
+    if recoverable:
+        rescued = trial.rescue_answers(recoverable, phr, back_lyr_words, trk_b)
+        back_lyr_words.extend(rescued)
+        lyr_info["rescued_answers"] = len(rescued)
     if back_lyr_words:
         W.fix_order(back_lyr_words)
-        W.place_syllables(back_lyr_words, trk_b)
+        W.place_syllables([w for w in back_lyr_words if not w.get("lead_rest")], reply_trk)
+        W.place_syllables([w for w in back_lyr_words if w.get("lead_rest")], trk)
     # 6b. words for harmony lines the backing sings on its own (echoes, answers, stacked builds):
     #     recognition on the backing stem where it sings and the lead does not
     back_words, back_asr = [], None
@@ -1206,9 +1250,16 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
         back_asr = {"source": "lyrics.txt parentheses", "parts": back_lyr_stats}
         for w, sw in zip(back_words, back_lyr_words):
             w["part"] = sw.get("part")
-    elif harmonies and back and dm is None and trk_b is not None and mode == "asr":
+            if sw.get("lead_rest"):
+                w["lead_rest"] = True
+    if harmonies and dm is None and trk_b is not None and (playtest or (back and mode == "asr" and not back_words)):
         try:
-            back_asr, back_words = _backing_words(p, xb_d, trk, trk_b, old, language, asr_model, reuse_asr)
+            raw, found = _backing_words(p, xb_d, trk_a if playtest else trk, trk_b, old, language, asr_model, reuse_asr)
+            if playtest:
+                found = trial.recover(back_words, found, trk_b, resp_spans + [
+                    (w["t0"], w["t1"]) for ph in phr for w in ph["words"] if not w.get("placeholder")])
+            back_words.extend(found)
+            back_asr = raw
         except Exception as e:                      # optional: harmony lines fall back to placeholders
             log(f"backing words skipped: {type(e).__name__}")
     if dm is not None and back:
@@ -1362,6 +1413,10 @@ def analyse(slug: str, lyrics_lines: list[dict] | None = None, reuse_asr: bool =
     elif mode == "lyrics" and old.get("asr_raw"):
         res["asr_raw"] = old["asr_raw"]     # keep the recognition transcript: the lyrics QA match uses it
     s = res["summary"]
+    if playtest:
+        intro = config.slugify(song.get("title", "")) == "whereyouare"
+        counts = trial.annotate(res, lines, trk_b, intro=intro, inferred=bool(lyr_assign), lead_track=trk)
+        log(f"playtest: {counts}")
     log(f"{s['phrases']} phrases, {s['words']} words, {s['syllables']} syllables, {s['melisma_syllables']} melismas, "
         f"{s['spoken_phrases']} spoken phrases, {len(back)} backing notes, median pitch {med}, "
         f"{s['wall_s']} s")

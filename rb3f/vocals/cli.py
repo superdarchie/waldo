@@ -125,6 +125,7 @@ def cmd_models(a):
 def register(sub):
     p = sub.add_parser("vocals-ab", help="make isolated Original, Experimental and Consensus vocal packages")
     p.add_argument("slugs", nargs="*", help="existing projects (default: little_talks where_you_are)")
+    p.add_argument("--revision", action="store_true", help="build only D Playtest for the four feedback projects")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true", help="check source projects without building")
     mode.add_argument("--project-only", action="store_true", help="validate and write Onyx projects without packaging")

@@ -90,9 +90,10 @@ def lead_events(vj: dict) -> list[dict]:
     """Flatten vocals.json lead into note events in seconds: {t0, t1, pitch, lyric, cont, phrase, spoken, word}."""
     ev = []
     for pi, ph in enumerate(vj["lead"]["phrases"]):
-        spoken = bool(ph.get("spoken"))
+        phrase_spoken = bool(ph.get("spoken"))
         singer = ph.get("singer")                       # duets only
         for wi, w in enumerate(ph["words"]):
+            spoken = phrase_spoken or bool(w.get("talky"))
             for s in w["syllables"]:
                 toks = s.get("notes") if (not spoken and s.get("notes")) else None
                 if toks:
@@ -931,6 +932,8 @@ def _parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
         info.update(hi)
     else:
         h2, h3 = build_harmonies(vj, lead, meta, info["octave_shifts"])
+    if (vj.get("summary") or {}).get("playtest"):
+        return playtest_layout(vj, lead, meta, tempo_map, info, h2, h3)
     lines = _line_notes(vj, tempo_map)
     if lines:
         # the other simultaneous voice's own words go to HARM2 (HARM1 phrases are extended over
@@ -991,6 +994,100 @@ def _parts_from_vocals(vj: dict, tempo_map: TempoMap) -> tuple[dict, dict]:
         info.update(di)
         return {"vocals": lead, "harm1": h1, "harm2": h2, "harm3": h3}, info
     return {"vocals": lead, "harm2": h2, "harm3": h3}, info
+
+
+def playtest_layout(vj, lead, meta, tm, info, h2, h3):
+    """Distribute the already playable Solo words, then fit answers, doubles and held vowels.
+
+    Preserve character ownership across phrases. Never let a guessed parallel line
+    displace a supplied word, or split a reply across two players.
+    """
+    slots = [[], [], []]
+    shared = {}
+    phrases = vj["lead"]["phrases"]
+    for n, event in zip(lead["notes"], meta, strict=True):
+        pi, wi = event["word"]
+        w = phrases[pi]["words"][wi]
+        slots[w.get("lane", 0)].append(n.copy())
+        if "share_with" in w:
+            double = n.copy()
+            sy = min(w["syllables"], key=lambda s: abs(s["t0"] - event["t0"]))
+            if n[2] is not None and "other_pitch" in sy:
+                double[2] = int(round(sy["other_pitch"]))
+                while double[2] > VMAX:
+                    double[2] -= 12
+                while double[2] < VMIN:
+                    double[2] += 12
+            shared.setdefault((pi, wi, w["share_with"]), []).append(double)
+
+    def insert(group, choices):
+        for i in choices:
+            if group and all(_free(slots[i], n) for n in group):
+                slots[i].extend(group)
+                return True
+        return False
+
+    for line in vj.get("harmony_lines") or []:
+        owner = 0 if line.get("singer") == "A" else 1
+        for ph in line["phrases"]:
+            group = _line_notes({"harmony_lines": [{"phrases": [ph]}], "summary": vj["summary"]}, tm)
+            insert(group, [owner, 2])
+
+    replies = {}
+    for w in vj["backing"].get("words", []):
+        if not w.get("syllables") or not all("pitch" in s for s in w["syllables"]):
+            continue
+        # A supplied part is a single answer. Adjacent recognized words form a turn.
+        key = w.get("part")
+        if key is None:
+            key = "asr"
+            if key in replies and w["t0"] > replies[key][-1]["t1"] + .45:
+                replies["clip" + str(len(replies))] = replies.pop(key)
+        replies.setdefault(key, []).append(dict(w, talky=all(s["pitch"] is None for s in w["syllables"])))
+    info["answers_placed"] = 0
+    for ws in replies.values():
+        group, _, _ = build_lead({"lead": {"phrases": [{"words": ws}]}, "summary": vj["summary"]}, tm)
+        if insert(group["notes"], [1, 2, 0]):
+            info["answers_placed"] += 1
+    for (_, _, lane), notes in shared.items():
+        insert(notes, [lane])
+
+    # Keep a real held chord. Do not scatter detached lyric fragments across
+    # players when only a few syllables happen to line up with the backing.
+    for lane, stream in enumerate((h2, h3), 1):
+        if not stream:
+            continue
+        for n in stream["notes"]:
+            dur = tm.tick_to_sec(n[0] + n[1]) - tm.tick_to_sec(n[0])
+            if n[3].rstrip("$").lower() == "ah" and dur < .45:
+                continue
+            if any(abs(m[0] - n[0]) < GAP and m[2] == n[2] for j, slot in enumerate(slots)
+                   if j != lane for m in slot):
+                continue
+            if n[3].rstrip("$") not in ("+", "ah", "Ah") and not any(
+                    m[0] == n[0] and _wkey(m[3]) == _wkey(n[3]) for m in lead["notes"]):
+                continue
+            insert([n.copy()], [lane])
+
+    for slot in slots:
+        slot.sort(key=lambda n: n[0])
+    harmony = [n for slot in slots for n in slot]
+    spans = lead["phrases"]
+    info["phrases_extended"] = extend_phrases(spans, harmony)
+    info["phrase_boundaries_moved"], info["harmony_notes_trimmed"] = fit_boundaries(spans, lead["notes"], harmony)
+    for slot in slots:
+        slot[:] = [n for n in slot if _enclosed(spans, n)]
+        fix_continuations(slot, spans)
+    used = [slot for slot in slots if slot]
+    if len(used) < 2:
+        return {"vocals": lead, "harm2": None, "harm3": None}, info
+    used.extend([[]] * (3 - len(used)))
+    info["harm3_hidden"] = hide_harm3(used[1], used[2])
+    parts = {"vocals": lead}
+    for i, part in enumerate(used, 1):
+        parts[f"harm{i}"] = ({"kind": "vocals", "phrases": [], "notes": part,
+                              "overdrive": [], "percussion": []} if part else None)
+    return parts, info
 
 
 def duet_layout(vj: dict, lead: dict, meta: list[dict], tm: TempoMap) -> tuple[dict, dict | None, None, dict]:

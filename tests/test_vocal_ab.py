@@ -337,6 +337,45 @@ def test_resume_six_in_deluxe_without_models_or_rebuild(home, simulated, monkeyp
     assert set(con.http_log) == {"/cpursx.ps3"}
 
 
+def test_playtest_only_preserves_abc_and_resumes_in_deluxe(home, simulated, monkeypatch, capsys):
+    from importlib.util import find_spec
+    from rb3f.midi_io import write_midi
+
+    con, old = simulated
+    old_data = old.read_bytes()
+    (con.root / "cpursx.html").write_text(RB3_PAGE)
+    pkg = con.root / "dev_hdd0/packages/Beatles-test.pkg"
+    pkg.write_bytes(b"opaque")
+    assert ab.beatles_locations(con) == ["/dev_hdd0/packages/Beatles-test.pkg"]
+    monkeypatch.setattr(ps3, "open_console", lambda args: con)
+    monkeypatch.setattr("builtins.input", lambda prompt: "INSTALL")
+    before = [ab.inputs(root)[3] for root in home]
+    sheet = config.SONGS / "Waldo-Cues.json"
+    uncued = [ab.inputs(root, revision=True)[3] for root in home]
+    config.save_json(sheet, {"littletalks": [{"match": "private sample", "share": True}]})
+    assert ab.inputs(home[0], revision=True)[3] != uncued[0]
+    assert ab.inputs(home[1], revision=True)[3] == uncued[1]
+    write_midi(Chart.load(home[0] / ab.CHART), home[0] / "reference.mid")
+    rows, packages = ab.compare(home, revision=True)
+    assert len(packages) == len(home) == 2
+    assert [ab.inputs(root)[3] for root in home] == before
+    assert all(row["version"] == "D Playtest" for row in rows)
+    assert bool(rows[0]["chart_scores"]) == (find_spec("mir_eval") is not None)
+    assert not rows[1]["chart_scores"]
+    assert "private sample" not in str(rows)
+    assert all("private sample" not in str(config.load_song(r["slug"])) for r in rows)
+    ab.report(rows)
+    reports = config.DIST / "vocal-tests"
+    assert not (reports / "comparison.csv").exists()
+    assert "D Playtest" in (reports / "playtest.html").read_text(encoding="utf-8")
+    assert main(["vocals-ab", "--revision", "--install-only"]) == 0
+    assert old.read_bytes() == old_data and pkg.read_bytes() == b"opaque"
+    output = capsys.readouterr().out
+    assert "Skipping twist_and_shout" in output and "Skipping jersey_giant" in output
+    assert "Beatles-test.pkg" in output and "Transfers complete" in output
+    assert main(["vocals-ab", "--revision", "--plan", "absent"]) != 0
+
+
 def test_deluxe_refuses_other_games_and_stops_before_first_upload(home, simulated):
     con, old = simulated
     _, packages = ab.compare(home[:1])

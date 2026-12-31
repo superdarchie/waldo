@@ -218,6 +218,53 @@ def _stem_file(sd, nj: dict, an: dict, part: str):
     return (Path(sd) / f) if f else None
 
 
+def unsupported_ending(gems, tm, music_end, gate, onsets):
+    """Return the tick of a detached, quiet final tap with no attack evidence."""
+    if len(gems) < 3 or not gate.ok or gate.ref <= -80:
+        return None
+    prev, last = gems[-2:]
+    tick = last[0]
+    t = tm.tick_to_sec(tick)
+    if (last[1] or len(last[2]) != 1 or not -0.25 <= music_end - t <= 3
+            or t - tm.tick_to_sec(prev[0] + prev[1]) < 1.5):
+        return None
+    if any(abs(o["t"] - t) <= .18 and o.get("strength", .5) >= .2 for o in onsets):
+        return None
+    if not len(gate.t) or gate.t[-1] < t:
+        return None
+    peak = gate.TR.level_at(gate.t, gate.db, [t], pre=.13, post=.18)[0]
+    before = gate.TR.level_at(gate.t, gate.db, [t - .25], pre=.1, post=.08)[0]
+    if peak < gate.TR.silence_threshold(gate.ref) or (peak < gate.ref - 30 and peak < before + 4):
+        return tick
+    return None
+
+
+def trim_trial_guitar(chart, root):
+    """Apply the same end check to a saved comparison copy, protecting authored spans."""
+    part = chart.parts.get("guitar")
+    if not part or not part.diffs.get("X"):
+        return None
+    from rb3f import config
+
+    analysis = root / "analysis"
+    end = config.load_json(analysis / "beatgrid.json").get("music_end")
+    nj = config.load_json(analysis / "notes_guitar.json", default={})
+    if end is None or str(nj.get("stem_file", "stems/guitar.wav")).replace("\\", "/") != "stems/guitar.wav":
+        return None
+    tm = chart.tempo()
+    tick = unsupported_ending(part.diffs["X"], tm, end, AudioGate(root / "stems/guitar.wav"), nj.get("onsets", []))
+    if tick is None or any(s.tick <= tick < s.tick + s.dur for spans in
+                           (part.overdrive, part.solos, part.trills, part.tremolos, part.bre) for s in spans):
+        return None
+    if any(len(gems) < 2 or gems[-1].tick != tick or gems[-1].dur
+           for gems in part.diffs.values() if any(g.tick == tick for g in gems)):
+        return None
+    for gems in part.diffs.values():
+        if gems and gems[-1].tick == tick:
+            gems.pop()
+    return round(tm.tick_to_sec(tick), 3)
+
+
 def _gate(events, gate: AudioGate, report: dict, key: str = "silence") -> list:
     if not (gate.ok or gate.mix_ok):
         report.setdefault("fallbacks", []).append("no stem/mix audio: silence gate off")
@@ -782,6 +829,12 @@ def build_expert(slug: str, part: str, tempo_map) -> dict:
     gems = _sustains(gems, q, tm, part, caps)
     gems = MO.stamp_lanes(gems, q, motifs, tm, copy_dur=True, transposed=False, dur_caps=caps)
     gems = _finalise(gems, tm)
+    if part == "guitar" and not routing.get("fallback") and q and not q[-1].extra.get("orch"):
+        tick = unsupported_ending(gems, tm, music_end, gate, nj.get("onsets", []))
+        if tick is not None:
+            gems.pop()
+            q = [event for event in q if event.tick != tick]
+            report["unsupported_final_tap"] = tick
     gems = _avoid_hopo_runs(gems)
     trills, trems = _trills_tremolos(gems, tm)
     solos = _solos(gems, part, sections, tm)
