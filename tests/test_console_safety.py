@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -235,6 +236,186 @@ def test_readers_give_way_to_a_waiting_installer(root):
     assert not consolelock.install_lock_path().exists()
 
 
+# ----------------------------------------------------------------------------- live owners, real processes
+HOLDER = ("import sys, time; sys.path.insert(0, sys.argv[1]); from pathlib import Path; "
+          "from rb3f import config, consolelock; config.ROOT = Path(sys.argv[2]); "
+          "h = consolelock.take(wait=0); print(os.getpid() if h else 'busy', flush=True); "
+          "time.sleep(float(sys.argv[3]))").replace("import sys, time", "import os, sys, time")
+
+
+def start_holder(root, seconds=60):
+    """A real second process holding the lock. Returns (process, the interpreter's pid): the venv's
+    python.exe is a launcher, so the interpreter is a child of the process we start."""
+    p = subprocess.Popen([sys.executable, "-I", "-c", HOLDER, str(DEV), str(root), str(seconds)],
+                         stdout=subprocess.PIPE, text=True)
+    line = p.stdout.readline().strip()
+    assert line.isdigit(), line
+    return p, int(line)
+
+
+def test_a_live_owner_is_never_taken_over_however_old_its_lock_looks(root):
+    import signal
+
+    p, pid = start_holder(root)
+    try:
+        lock = consolelock.install_lock_path()
+        ancient = time.time() - consolelock.STALE_AFTER * 10      # a 3-hour laptop sleep or a clock step
+        os.utime(lock, (ancient, ancient))
+        assert consolelock.take(wait=0.3, poll=0.05) is None and consolelock.install_locked()
+        with pytest.raises(consolelock.ConsoleBusy, match=f"pid {pid} "):
+            with consolelock.install_lock(wait=0):
+                pass
+        assert consolelock.owner()["pid"] == pid
+    finally:
+        os.kill(pid, signal.SIGTERM)                              # TerminateProcess: no cleanup runs
+        p.wait(30)
+    # now the owner is gone: the next waiter takes over at once, without the 20-minute wait
+    old = time.time() - 600
+    os.utime(consolelock.install_lock_path(), (old, old))
+    held = consolelock.take(wait=0)
+    assert held is not None and consolelock.owner()["pid"] == os.getpid()
+    assert held.release() and not list((root / "tmp").glob("ps3_install.lock*"))
+
+
+def test_a_reused_pid_does_not_keep_a_dead_owners_lock(root):
+    lock = consolelock.install_lock_path()
+    lock.mkdir(parents=True)
+    me = consolelock._me()
+    # our own pid is alive, but with another creation time it is not the process that wrote this
+    (lock / consolelock.OWNER).write_text(json.dumps(dict(me, token="old", created=me["created"] - 10_000_000)))
+    (lock / "holder-old").touch()
+    old = time.time() - 600
+    os.utime(lock, (old, old))
+    held = consolelock.take(wait=0)
+    assert held is not None
+    held.release()
+
+
+def test_a_holder_notices_when_its_lock_is_lost(root, monkeypatch):
+    monkeypatch.setattr(consolelock, "HEARTBEAT", 0.02)
+    held = consolelock.take(wait=0)
+    held.check()
+    (consolelock.install_lock_path() / f"holder-{held.token}").unlink()       # as if taken over
+    for _ in range(200):
+        if held.lost.is_set():
+            break
+        time.sleep(0.01)
+    assert held.lost.is_set()                                                  # the heartbeat saw it
+    with pytest.raises(consolelock.ConsoleBusy, match="taken over"):
+        held.check()
+    con = consolelock.PoliteConsole(SimpleNamespace(read=lambda p: b"x", close=lambda: None), held)
+    with pytest.raises(consolelock.ConsoleBusy):
+        con.read("/x")
+    assert held.release() is False and consolelock.install_lock_path().is_dir()   # never removes another's
+    shutil.rmtree(consolelock.install_lock_path())
+
+
+def test_deploy_and_folder_install_stop_between_files_when_the_lock_is_lost(root, monkeypatch):
+    sd = finished()
+    lost = SimpleNamespace(check=lambda: (_ for _ in ()).throw(consolelock.ConsoleBusy("taken over")))
+    monkeypatch.setattr(ps3, "_pkg_module", lambda: SimpleNamespace(Pkg=lambda p: SimpleNamespace(
+        items=lambda: [{"name": "USRDIR/OTUNE/songs/songs.dta", "offset": 0, "size": 1, "is_dir": False}],
+        read_data=lambda o, s: b"x", f=SimpleNamespace(close=lambda: None))))
+    config.save_json(sd / "dist/build.json", dict(config.load_json(sd / "dist/build.json"), folder="OTUNE",
+                                                   song_id=1950000001, pkg_size=7))
+    con = ps3.LocalConsole(root / "fake")
+    with pytest.raises(consolelock.ConsoleBusy):
+        ps3.deploy("tune", con=con, guard=lost.check, skip_xmb_check=True)
+    assert not list((root / "fake" / "dev_hdd0" / "packages").iterdir())       # nothing was sent
+    path = list(sys.path)
+    sys.path.insert(0, str(DEV / "scripts"))
+    try:
+        spec = importlib.util.spec_from_file_location("install_folder_under_test", DEV / "scripts" / "ps3_install_folder.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = path
+    ftp = SimpleNamespace(calls=[])
+    ftp.size = lambda p: ftp.calls.append("size") or None
+    ftp.quit = lambda: ftp.calls.append("quit")
+    items = [{"name": "USRDIR/OTUNE/songs/songs.dta", "size": 1}]
+    with pytest.raises(SystemExit, match="stopped after 0 of 1 files"):
+        mod.copy_folder(SimpleNamespace(reinstall=False), items, "OTUNE", root, held=lost, f=ftp)
+    assert ftp.calls == ["size", "quit"]                                       # closed, nothing uploaded
+
+
+def test_release_succeeds_while_another_process_keeps_reading_owner_json(root):
+    reader = ("import sys, time; from pathlib import Path; p = Path(sys.argv[1]) / 'owner.json'\n"
+              "end = time.time() + 6\n"
+              "while time.time() < end:\n"
+              "    try:\n        p.read_bytes()\n    except OSError:\n        pass\n")
+    p = subprocess.Popen([sys.executable, "-I", "-c", reader, str(consolelock.install_lock_path())])
+    try:
+        for _ in range(40):
+            held = consolelock.take(wait=2, poll=0.01)
+            assert held is not None
+            assert held.release() is True                                   # retried until the reader let go
+            assert not consolelock.install_lock_path().exists()
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_a_shared_flag_in_another_encoding_is_respected_and_never_crashes(root, monkeypatch):
+    monkeypatch.setattr(consolelock, "HEARTBEAT", 0.02)
+    consolelock.tmp_dir().mkdir(parents=True)
+    flag = consolelock.pause_flag_path()
+    flag.write_bytes("pause\r\n".encode("utf-16"))                     # PowerShell 5.1: "pause" > flag
+    errors = []
+    monkeypatch.setattr(threading, "excepthook", lambda a: errors.append(a.exc_type))
+    assert consolelock.ftp_paused()                                     # raised by another tool
+    with consolelock.pause_readers(quiet_seconds=0, poll=0.01):
+        time.sleep(0.2)
+    assert not errors and flag.read_bytes() == "pause\r\n".encode("utf-16")   # still up: not ours
+    with pytest.raises(consolelock.ConsoleBusy):
+        with consolelock.polite_read(quiet_seconds=0):
+            pass
+
+
+def test_files_left_by_a_crashed_scan_never_block_an_install(root):
+    scan = consolelock.scan_tmp_path()
+    scan.mkdir(parents=True)
+    left = scan / "SONG__song.mogg.part"
+    left.write_bytes(b"half a file")
+    old = time.time() - 3600
+    os.utime(left, (old, old))
+    t0 = time.time()
+    with consolelock.console_link(wait=0, quiet_seconds=0.2, claim_wait=3, poll=0.05):
+        pass
+    assert time.time() - t0 < 2
+    left.touch()                                                        # a transfer in progress does
+    with pytest.raises(consolelock.ConsoleBusy):
+        with consolelock.console_link(wait=0, quiet_seconds=0.2, claim_wait=0.5, poll=0.05):
+            pass
+
+
+def load_script(name):
+    path = list(sys.path)
+    sys.path.insert(0, str(DEV / "scripts"))
+    try:
+        spec = importlib.util.spec_from_file_location(f"{name}_under_test", DEV / "scripts" / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = path
+    return mod
+
+
+def test_the_scanner_clears_its_downloads_and_stops_when_the_link_stays_busy(root, monkeypatch):
+    mod = load_script("ps3_scan_endings")
+    private = Path(os.environ["RB3F_ROOT"])                              # the test guard's root
+    assert mod.ROOT == private and mod.TMP == private / "tmp" / "scan_moggs"
+    mod.TMP.mkdir(parents=True, exist_ok=True)
+    (mod.TMP / "a.mogg").touch()
+    mod.clear_downloads()
+    assert not list(mod.TMP.iterdir())
+    link = mod.Link()
+    monkeypatch.setattr(link.session, "ensure", lambda: (_ for _ in ()).throw(consolelock.ConsoleBusy("busy")))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: pytest.fail("no retry after ConsoleBusy"))
+    with pytest.raises(consolelock.ConsoleBusy):
+        link.call("LIST /", lambda f: None)
+
+
 # ----------------------------------------------------------------------------- commands
 class Recorder:
     """A console that records use; it must only ever be used under the lock."""
@@ -262,10 +443,11 @@ def finished(slug="tune", qa=None):
     pkg = sd / "dist" / f"{slug}.pkg"
     pkg.parent.mkdir(parents=True, exist_ok=True)
     pkg.write_bytes(b"package")
-    config.save_json(sd / "dist/build.json", {"slug": slug, "pkg_file": pkg.name, "sha256": build.sha256_file(pkg),
-                                              "magma": "require", "shortname": slug})
     (sd / "onyx").mkdir(exist_ok=True)
     (sd / "onyx/notes.mid").write_bytes(b"MThd")
+    config.save_json(sd / "dist/build.json", {"slug": slug, "pkg_file": pkg.name, "sha256": build.sha256_file(pkg),
+                                              "magma": "require", "shortname": slug,
+                                              "notes_mid_sha256": build.sha256_file(sd / "onyx/notes.mid")})
     return sd
 
 
@@ -273,7 +455,7 @@ def test_rb3f_deploy_and_library_take_the_lock_and_run_the_checks(root, monkeypa
     finished()
     con = Recorder()
     monkeypatch.setattr(ps3, "open_console", lambda args: con)
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (True, "OK"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (True, "OK"))
     seen = []
 
     def deploy(slug, con=None, pkg=None, expect_sha256=None, **kw):
@@ -290,7 +472,7 @@ def test_rb3f_deploy_and_library_take_the_lock_and_run_the_checks(root, monkeypa
     # failed checks: nothing is opened
     seen.clear()
     con.ops.clear()
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (False, "DEFECT: audio stops early"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (False, "DEFECT: audio stops early"))
     assert ps3.cmd_deploy(cli("deploy", "tune", "--wait", "0")) == 1 and not seen and not con.ops
     config.save_json(config.song_dir("tune") / "qa/report.json", {"ok": False, "errors": [{"rule": "x"}]})
     assert ps3.cmd_deploy(cli("deploy", "tune", "--wait", "0")) == 1 and not seen
@@ -306,7 +488,7 @@ def test_rb3f_deploy_and_library_take_the_lock_and_run_the_checks(root, monkeypa
 
 def test_deploy_installs_only_the_checked_package(root, monkeypatch):
     sd = finished()
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (True, "OK"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (True, "OK"))
     with installcheck.checked_package("tune") as (copy, sha):
         (sd / "dist/tune.pkg").write_bytes(b"rebuilt meanwhile")       # a rebuild during the lock wait
         assert copy.read_bytes() == b"package"
@@ -372,12 +554,12 @@ def test_batch_install_checks_under_the_lock_and_installs_the_checked_copy(root,
     bs = load_batch()
     monkeypatch.setattr(bs, "ROOT", root)
     sd = finished()
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (False, "DEFECT: no end-of-stream page"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (False, "DEFECT: no end-of-stream page"))
     monkeypatch.setattr(bs.subprocess, "run", lambda *a, **kw: pytest.fail("no install"))
     out = bs.install("tune")
     assert out.startswith("built, NOT installed (end-of-song check failed") and not consolelock.install_locked()
     assert not consolelock.ftp_paused()
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (True, "OK"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (True, "OK"))
     calls = []
 
     def run(cmd, **kw):
@@ -391,6 +573,53 @@ def test_batch_install_checks_under_the_lock_and_installs_the_checked_copy(root,
     assert not consolelock.install_locked()
     config.save_json(sd / "qa/report.json", {"ok": False, "errors": [{"rule": "x"}]})
     assert "validation" in bs.install("tune")
+
+
+def test_the_check_uses_the_chart_the_package_was_built_from(root, monkeypatch):
+    sd = finished()
+    seen = []
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: seen.append(
+        Path(mid).read_bytes()) or (True, "OK"))
+    assert installcheck.problems("tune") == [] and seen == [b"MThd"]
+    (sd / "onyx/notes.mid").write_bytes(b"MThd edited after the build")
+    problems = installcheck.problems("tune")
+    assert problems and "changed since the build" in problems[0] and len(seen) == 1
+    # a build from before build.json recorded the chart: accepted while notes.mid is not newer
+    info = config.load_json(sd / "dist/build.json")
+    info.pop("notes_mid_sha256")
+    config.save_json(sd / "dist/build.json", info)
+    pkg = sd / "dist/tune.pkg"
+    older, newer = time.time() - 100, time.time()
+    os.utime(sd / "onyx/notes.mid", (older, older))
+    os.utime(pkg, (newer, newer))
+    assert installcheck.problems("tune") == []
+    os.utime(sd / "onyx/notes.mid", (newer + 50, newer + 50))
+    assert "newer than the package" in installcheck.problems("tune")[0]
+
+
+def test_refusals_say_whether_they_would_repeat(root, monkeypatch):
+    finished()
+    sha = build.sha256_file(config.song_dir("tune") / "dist/tune.pkg")
+    for verdict, repeats in (("DEFECT: no end-of-stream page", True), ("could not run (OSError)", False)):
+        monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None, v=verdict: (False, v))
+        with pytest.raises(installcheck.Refused) as e:
+            with installcheck.checked_package("tune"):
+                pass
+        assert e.value.sha256 == sha and e.value.deterministic is repeats
+
+
+def test_copies_left_by_crashed_checks_are_swept(root, monkeypatch):
+    finished()
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (True, "OK"))
+    work = root / "tmp"
+    stale, fresh = work / "checked_dead1", work / "endcheck_live1"
+    for d in (stale, fresh):
+        d.mkdir(parents=True)
+        (d / "tune.pkg").write_bytes(b"x" * 10)
+    old = time.time() - 2 * 86400
+    os.utime(stale, (old, old))
+    assert installcheck.problems("tune") == []
+    assert not stale.exists() and fresh.exists()
 
 
 def test_windows_device_names_never_become_folders(root):

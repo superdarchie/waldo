@@ -18,9 +18,13 @@ difficulties each, built with Onyx and installed over FTP/webMAN.
   hand-arranged songs are never rebuilt by a request.
 - **Console safety.** Every tool here that uses the PS3's FTP goes through `rb3f/consolelock.py`
   (`tmp/ps3_install.lock` with owner token + heartbeat, per-holder pause flags, waiting marks).
-  The song installers (`rb3f deploy`, `sheets approve`, `batch_songs.py --install`) check a copy
-  of the package with `rb3f/installcheck.py` (validation, package, end-of-song check) under the
-  lock and install exactly that copy.
+  Only a lock whose owner process is no longer running (pid gone, or reused by a process with
+  another start time) is ever taken over; a lock without an owner record, written by older
+  tools, counts as dead after 20 minutes without a refresh. A holder that finds its lock gone
+  stops between whole files. The song installers (`rb3f deploy`, `sheets approve`,
+  `batch_songs.py --install`) check a copy of the package and of its chart with
+  `rb3f/installcheck.py` (validation, package, chart unchanged since the build, end-of-song check)
+  under the lock and install exactly that copy.
   Songbook installs are approved on the factory PC (`rb3f sheets approve`), never by the
   hosted site.
 - **Charts must be fun, not literal.** Rhythm follows what is audible in the instrument's stem;

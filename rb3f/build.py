@@ -629,6 +629,9 @@ def build(slug: str, force: bool = False, magma: str = "require", midi: str | No
     (w / "stems").mkdir(parents=True, exist_ok=True)
     for f in ("song.yml", "notes.mid", "cover.png"):
         _sync(onyx_dir / f, w / "onyx" / f)
+    # the chart this package is built from; the end-of-song check compares it (rb3f/installcheck.py)
+    built_mid = w / "onyx" / "notes.mid"
+    built_mid_sha = sha256_file(built_mid) if built_mid.is_file() else None
     for st in stems:
         _sync(sd / "stems" / f"{st}.wav", w / "stems" / f"{st}.wav")
     # stale gen-* dirs (different exe/yml mtime) are dead weight
@@ -663,7 +666,7 @@ def build(slug: str, force: bool = False, magma: str = "require", midi: str | No
     info = inspect_pkg(out_pkg, verify_dir=w / "verify")
     info.update({"slug": slug, "built_at": time.strftime("%Y-%m-%d %H:%M:%S"), "build_seconds": round(dt, 1),
                  "onyx": str(config.ONYX), "magma": magma, "magma_messages": msgs, "notes": notes,
-                 "pkg_file": out_pkg.name})
+                 "pkg_file": out_pkg.name, "notes_mid_sha256": built_mid_sha})
     # sanity: what Onyx made of our metadata
     d = info["dta"]
     if str(d.get("song_id")) != str(song["song_id"]):

@@ -109,10 +109,10 @@ def register(app, client, library):
         """Background inventory read: polite to every other console job (rb3f.consolelock)."""
         nonlocal scan_due, scan_status
         try:
-            with consolelock.polite_read():
+            with consolelock.polite_read() as held:
                 con = console()
                 try:
-                    ps3.refresh_songbook(consolelock.PoliteConsole(con))
+                    ps3.refresh_songbook(consolelock.PoliteConsole(con, held))
                 finally:
                     con.close()
             scan_status = "Library synced"

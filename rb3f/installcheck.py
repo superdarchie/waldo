@@ -1,11 +1,11 @@
-"""Checks every install runs first (Songbook approvals and scripts/batch_songs.py --install).
+"""Checks the song installers run first (`rb3f deploy`, Songbook approvals, batch_songs --install).
 
 Never install a failed build: qa/report.json must exist without hard errors, the package must be
 the one build.json describes, and the end-of-song check must pass. Songs whose audio stops
 before the chart's [end] event hang the game at the end of the song, so that check is not
-optional: the .mogg is read out of the very package that will be installed and
-scripts/fix_mogg_end.py's ``inspect`` runs on it against songs/<slug>/onyx/notes.mid; only the
-verdict "OK" passes.
+optional: the .mogg is read out of a copy of the very package that will be installed and
+scripts/fix_mogg_end.py's ``inspect`` runs on it against a copy of the chart the package was built
+from (songs/<slug>/onyx/notes.mid); only the verdict "OK" passes.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import contextlib
 import importlib.util
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from rb3f import config
@@ -89,22 +90,39 @@ def extract_mogg(pkg: Path, dest: Path) -> Path:
         p.f.close()
 
 
-def end_of_song(slug: str, pkg: Path | None = None) -> tuple[bool, str]:
-    """(passed, verdict) for the package that will be installed."""
+SWEEP_AFTER = 86400         # temp copies older than a day were left by a crash
+
+
+def _work_dir() -> Path:
+    """tmp/ under the project root, with leftovers of crashed checks (package-sized copies) swept."""
+    work = config.ROOT / "tmp"
+    work.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for old in list(work.glob("checked_*")) + list(work.glob("endcheck_*")):
+        try:
+            if old.is_dir() and now - old.stat().st_mtime > SWEEP_AFTER:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+    return work
+
+
+def end_of_song(slug: str, pkg: Path | None = None, mid: Path | None = None) -> tuple[bool, str]:
+    """(passed, verdict) for the package that will be installed, against the chart `mid`
+    (default songs/<slug>/onyx/notes.mid). A verdict starting "DEFECT" is a property of the
+    package; anything else ("could not run", a missing file) may pass another time."""
     sd = config.song_dir(slug)
     if pkg is None:
         try:
             pkg = sd / "dist" / config.load_json(sd / "dist" / "build.json")["pkg_file"]
         except (OSError, ValueError, KeyError):
             return False, "no build record"
-    mid = sd / "onyx" / "notes.mid"
+    mid = Path(mid) if mid is not None else sd / "onyx" / "notes.mid"
     if not Path(pkg).is_file():
         return False, "package file missing"
     if not mid.is_file():
         return False, "onyx/notes.mid missing"
-    work = config.ROOT / "tmp"
-    work.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix="endcheck_", dir=str(work)))
+    tmp = Path(tempfile.mkdtemp(prefix="endcheck_", dir=str(_work_dir())))
     try:
         info = inspect_mogg(extract_mogg(Path(pkg), tmp), mid, tmp)
     except Exception as e:  # noqa: BLE001 - a check that cannot run is a failed check
@@ -116,40 +134,55 @@ def end_of_song(slug: str, pkg: Path | None = None) -> tuple[bool, str]:
 
 
 class Refused(Exception):
-    """The package must not be installed; `problems` says why."""
+    """The package must not be installed; `problems` says why.
 
-    def __init__(self, problems: list[str]):
+    `sha256`: the package that was checked (None when the check stopped before that).
+    `deterministic`: the same package would fail again (an end-of-song DEFECT); otherwise the
+    failure may be temporary (Onyx missing, a locked file, a rebuild racing the check)."""
+
+    def __init__(self, problems: list[str], sha256: str | None = None, deterministic: bool = False):
         super().__init__("; ".join(problems))
-        self.problems = problems
+        self.problems, self.sha256, self.deterministic = problems, sha256, deterministic
 
 
 @contextlib.contextmanager
 def checked_package(slug: str, pkg: Path | None = None):
     """Yield (copy, sha256): a private copy of the package, checked, to install exactly as it is.
 
-    The copy is taken first and every check runs on it, so a rebuild during a lock wait or the
-    upload can never put an unchecked file on the console. Raises Refused. Run it while holding
-    the console lock, right before the install."""
+    The package and its chart (onyx/notes.mid) are copied first and every check runs on the
+    copies, so a rebuild or a chart edit during a lock wait or the upload can never put an
+    unchecked file on the console. The chart must be the one the package was built from
+    (build.json `notes_mid_sha256`; builds made before that field existed: notes.mid must not be
+    newer than the package). Raises Refused. Run it while holding the console lock, right before
+    the install."""
+    from rb3f.build import sha256_file
+
     out = qa_problems(slug) + package_problems(slug, verify_hash=False)
     if out:
         raise Refused(out)
     sd = config.song_dir(slug)
     info = config.load_json(sd / "dist" / "build.json")
     src = Path(pkg) if pkg is not None else sd / "dist" / info["pkg_file"]
-    work = config.ROOT / "tmp"
-    work.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix="checked_", dir=str(work)))
+    mid = sd / "onyx" / "notes.mid"
+    tmp = Path(tempfile.mkdtemp(prefix="checked_", dir=str(_work_dir())))
     try:
         copy = tmp / src.name
         shutil.copyfile(src, copy)
-        from rb3f.build import sha256_file
-
         sha = sha256_file(copy)
         if sha != info.get("sha256"):
-            raise Refused(["package changed since the build; rebuild it"])
-        ok, verdict = end_of_song(slug, copy)
+            raise Refused(["package changed since the build; rebuild it"], sha)
+        if not mid.is_file():
+            raise Refused(["onyx/notes.mid missing"], sha)
+        mid_copy = tmp / "notes.mid"
+        shutil.copyfile(mid, mid_copy)
+        if info.get("notes_mid_sha256"):
+            if sha256_file(mid_copy) != info["notes_mid_sha256"]:
+                raise Refused(["the chart (onyx/notes.mid) changed since the build; rebuild it"], sha)
+        elif mid.stat().st_mtime > src.stat().st_mtime:
+            raise Refused(["onyx/notes.mid is newer than the package; rebuild it"], sha)
+        ok, verdict = end_of_song(slug, copy, mid_copy)
         if not ok:
-            raise Refused([f"end-of-song check failed ({verdict})"])
+            raise Refused([f"end-of-song check failed ({verdict})"], sha, deterministic=verdict.startswith("DEFECT"))
         yield copy, sha
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

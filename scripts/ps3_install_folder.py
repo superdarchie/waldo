@@ -35,27 +35,42 @@ def mkdirs(f: ftplib.FTP, path: str) -> None:
             pass  # exists
 
 
-def copy_folder(a, items, folder, tmp):
-    f = connect()
-    remote_root = f"{GAME}/USRDIR/{folder}"
-    exists = rsize(f, f"{remote_root}/songs/songs.dta") is not None
-    if exists and not a.reinstall:
-        raise SystemExit(f"{remote_root} is already installed (use --reinstall to overwrite)")
-    done = []
-    for it in sorted(items, key=lambda x: x["size"]):
-        local = tmp / it["name"]
-        remote = f"{GAME}/{it['name']}"
-        mkdirs(f, str(PurePosixPath(remote).parent))
-        part = remote + ".part"
-        upload(f, local, part)
-        verify_remote(f, local, part)
-        if rsize(f, remote) is not None:
-            f.delete(remote)
-        f.rename(part, remote)
-        done.append({"remote": remote, "bytes": it["size"], "sha256": sha256(local)})
-        print(f"  installed {it['name']} ({it['size']} bytes, verified)", flush=True)
-    f.quit()
-    return done, exists
+def copy_folder(a, items, folder, tmp, held=None, f=None):
+    """Upload the song's files one whole file at a time. `held` (the console lock): checked before
+    every file, so a lost lock stops the install between files, never in the middle of one."""
+    f = f or connect()
+    try:
+        remote_root = f"{GAME}/USRDIR/{folder}"
+        exists = rsize(f, f"{remote_root}/songs/songs.dta") is not None
+        if exists and not a.reinstall:
+            raise SystemExit(f"{remote_root} is already installed (use --reinstall to overwrite)")
+        done = []
+        for it in sorted(items, key=lambda x: x["size"]):
+            if held is not None:
+                try:
+                    held.check()
+                except consolelock.ConsoleBusy as e:
+                    raise SystemExit(f"stopped after {len(done)} of {len(items)} files: {e}")
+            local = tmp / it["name"]
+            remote = f"{GAME}/{it['name']}"
+            mkdirs(f, str(PurePosixPath(remote).parent))
+            part = remote + ".part"
+            upload(f, local, part)
+            verify_remote(f, local, part)
+            if rsize(f, remote) is not None:
+                f.delete(remote)
+            f.rename(part, remote)
+            done.append({"remote": remote, "bytes": it["size"], "sha256": sha256(local)})
+            print(f"  installed {it['name']} ({it['size']} bytes, verified)", flush=True)
+        return done, exists
+    finally:
+        try:
+            f.quit()
+        except Exception:  # noqa: BLE001 - a broken connection: just drop it
+            try:
+                f.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def main():
@@ -86,8 +101,8 @@ def main():
         # The shared console lock + pause flag; run by batch_songs.py (which holds them) this uses
         # the parent's lock (RB3F_CONSOLE_LOCK).
         try:
-            with consolelock.console_link():
-                done, exists = copy_folder(a, items, folder, tmp)
+            with consolelock.console_link() as held:
+                done, exists = copy_folder(a, items, folder, tmp, held)
         except consolelock.ConsoleBusy as e:
             raise SystemExit(f"console link busy: {e}; nothing installed")
     finally:

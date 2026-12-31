@@ -29,6 +29,8 @@ SAVE_GLOB_ROOT = "/dev_hdd0/home"
 ROOT = Path(__file__).resolve().parent.parent
 if os.path.exists("R:/scripts"):          # short drive mapping avoids MAX_PATH problems
     ROOT = Path("R:/")
+if os.environ.get("RB3F_ROOT"):                 # tests: a private root
+    ROOT = Path(os.environ["RB3F_ROOT"])
 CODE = Path(__file__).resolve().parent.parent       # this script's own checkout (its rb3f package)
 if str(CODE) not in sys.path:
     sys.path.insert(0, str(CODE))

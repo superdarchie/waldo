@@ -27,7 +27,8 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent   # data
+ROOT = (Path(os.environ["RB3F_ROOT"]) if os.environ.get("RB3F_ROOT")   # tests: a private root
+        else Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent)   # data
 CODE = Path(__file__).resolve().parent.parent          # the checkout this script belongs to
 sys.path.insert(0, str(CODE))
 

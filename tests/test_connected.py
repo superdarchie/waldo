@@ -186,8 +186,12 @@ def stage_fixture(slug, expected_artist="Unknown Artist", **kw):
     dist.mkdir()
     pkg = dist / f"{slug}.pkg"
     pkg.write_bytes(raw)
+    mid = sd / "onyx/notes.mid"
+    mid.parent.mkdir(exist_ok=True)
+    mid.write_bytes(b"MThd chart")
     config.save_json(dist / "build.json",dict(slug=slug, pkg_file=pkg.name, shortname=slug, song_id=1950000001,
-                     folder="OTEST", magma="require", sha256=build.sha256_file(pkg), pkg_size=len(raw)))
+                     folder="OTEST", magma="require", sha256=build.sha256_file(pkg), pkg_size=len(raw),
+                     notes_mid_sha256=build.sha256_file(mid)))
     return {"ok":True}
 
 
@@ -202,7 +206,7 @@ def built(home, monkeypatch):
     monkeypatch.setattr(ps3, "_pkg_module", lambda: SimpleNamespace(Pkg=FixturePackage))
     monkeypatch.setattr(ps3, "deploy", partial(ps3.deploy, poll=0.01, timeout=2))
     checks = []
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: checks.append(slug) or (True, "OK"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: checks.append(slug) or (True, "OK"))
     monkeypatch.setattr(connected, "probe", lambda: "Not reachable")    # no background scan in these tests
     assert sheets.process_pending(client)["built"] == 1
     assert console.http_log == []
@@ -276,7 +280,7 @@ def test_refused_installs(built, monkeypatch, scenario):
         return
     assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
     if scenario == "end check":
-        monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (False, "DEFECT: audio stops early"))
+        monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (False, "DEFECT: audio stops early"))
     if scenario == "game running":
         (console.root / "cpursx.html").write_text("[ Exit ] BLUS30463 Rock Band 3 CPU: 60C")
     if scenario == "tamper":
@@ -291,7 +295,7 @@ def test_refused_installs(built, monkeypatch, scenario):
 
 def test_a_refused_build_is_not_offered_again_until_it_is_rebuilt(built, monkeypatch):
     tab, client = built.tab, built.client
-    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None: (False, "DEFECT: audio stops early"))
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (False, "DEFECT: audio stops early"))
     assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
     assert approve(built) == 1 and client.read_queue()[0]["status"] == "Install failed"
     asked = []
@@ -304,6 +308,40 @@ def test_a_refused_build_is_not_offered_again_until_it_is_rebuilt(built, monkeyp
     pkg.write_bytes(pkg.read_bytes() + b" ")
     config.save_json(config.song_dir(SLUG) / "dist/build.json", dict(info, sha256=build.sha256_file(pkg)))
     assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+
+
+@pytest.mark.parametrize("failure", ["could not run (FileNotFoundError)", "onyx/notes.mid missing"])
+def test_a_temporary_check_failure_is_not_remembered(built, monkeypatch, failure):
+    tab = built.tab
+    monkeypatch.setattr(installcheck, "end_of_song", lambda slug, pkg=None, mid=None: (False, failure))
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    assert approve(built) == 1
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202      # may be asked again
+
+
+def test_a_rebuild_during_the_check_does_not_blacklist_the_new_build(built, monkeypatch):
+    tab = built.tab
+    sd = config.song_dir(SLUG)
+
+    def defect_then_rebuild(slug, pkg=None, mid=None):
+        info = config.load_json(sd / "dist/build.json")              # the owner rebuilds meanwhile
+        (sd / "dist/letitgrow.pkg").write_bytes(b"rebuilt package")
+        config.save_json(sd / "dist/build.json", dict(info, sha256=build.sha256_file(sd / "dist/letitgrow.pkg")))
+        return False, "DEFECT: audio stops early"                     # verdict on the OLD (checked) copy
+
+    monkeypatch.setattr(installcheck, "end_of_song", defect_then_rebuild)
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202
+    assert approve(built) == 1
+    assert tab.post("/api/link/install/"+JOB, headers=AUTH).status_code == 202      # the new build is welcome
+
+
+def test_requests_from_before_timestamps_count_as_just_arrived(built):
+    path = approvals._path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    config.save_json(path, {JOB: {"row_id": built.row["row_id"], "title": TITLE, "artist": "", "slug": SLUG,
+                                  "requested": "2026-12-01 10:00"}})
+    assert list(approvals.pending()) == [JOB]
+    assert isinstance(config.load_json(path)["pending"][JOB]["at"], float)
 
 
 def test_requests_expire_after_two_hours_and_can_be_declined(built, monkeypatch):

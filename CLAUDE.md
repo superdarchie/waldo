@@ -17,7 +17,8 @@ arranging brief for charter agents is `docs/CHARTER_GUIDE.md`.
   (`scripts/ps3_rb3dx.py` shows the pattern; vanilla 1.05 backup is in `ps3/backup_pre_rb3dx`).
   Every tool in this repo that opens FTP to the console (`rb3f deploy`/`library`, Songbook, and
   `scripts/batch_songs.py`, `ps3_*.py`) goes through `rb3f/consolelock.py` (`tmp/ps3_install.lock`
-  with owner token and heartbeat, pause flags); new console code must too. Never install a song
+  owned by a process; taken over only once that process is gone); new console code must too and
+  should call `Held.check()` between whole files. Never install a song
   whose `qa/report.json` has hard errors or that fails the end-of-song check: the song installers
   (`rb3f deploy`, `rb3f sheets approve`, `batch_songs.py --install`) check a copy of the package
   with `rb3f/installcheck.py` under the lock and install exactly that copy. The low-level tools

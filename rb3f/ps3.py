@@ -570,9 +570,12 @@ def cmd_library(args) -> int:
 # =========================================================================== deploy
 def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, poll: float = 5.0,
            library_json: Path | None = None, skip_xmb_check: bool = False, reinstall: bool = False,
-           pkg: Path | None = None, expect_sha256: str | None = None) -> dict:
+           pkg: Path | None = None, expect_sha256: str | None = None, guard=None) -> dict:
     """`pkg` + `expect_sha256`: install exactly this checked copy (rb3f.installcheck.checked_package);
-    refused unless both it and build.json still have the checked SHA-256."""
+    refused unless both it and build.json still have the checked SHA-256.
+
+    `guard`: called before every console operation (e.g. `Held.check` of rb3f.consolelock); when
+    it raises, the install stops there, between whole-file transfers, never in the middle of one."""
     sd = config.song_dir(slug)
     bj = sd / "dist" / "build.json"
     if not bj.exists():
@@ -616,6 +619,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
         return plan
     if con is None:
         raise DeployError("no console")
+    step = guard or (lambda: None)
 
     pkg_mod = _pkg_module()
     p = pkg_mod.Pkg(pkg)
@@ -627,6 +631,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     if not skip_xmb_check:
         st = check_xmb(con, need_mb=info["pkg_size"] * 3 / 1e6 + 50)
         log(f"console on the XMB (HDD free {st['hdd_free_mb']} MB)")
+    step()
     if con.size(dta_remote) is not None and not reinstall:
         raise DeployError(f"{dta_remote} already exists (song installed); pass --reinstall to overwrite")
     if not con.exists_dir(pkg_dir):
@@ -636,17 +641,22 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
 
     # 1. upload under a temporary name, verify size + full read-back hash, then rename
     log(f"uploading {pkg.name} ({info['pkg_size'] / 1e6:.1f} MB) -> {remote_tmp}")
+    step()
     con.upload(pkg, remote_tmp)
+    step()
     got = con.size(remote_tmp)
     if got != info["pkg_size"]:
         raise DeployError(f"size mismatch after upload: remote {got}, local {info['pkg_size']}")
+    step()
     h = con.sha256(remote_tmp, progress=True)
     if h != info["sha256"]:
         raise DeployError(f"read-back SHA-256 mismatch ({h} != {info['sha256']}); {remote_tmp} left on console")
+    step()
     con.rename(remote_tmp, remote_pkg)
     log("upload verified (size + full read-back SHA-256)")
 
     # 2. trigger webMAN install
+    step()
     log(f"GET {install_path}")
     try:
         resp = con.http_get(install_path, timeout=120)
@@ -657,6 +667,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     # 3. poll for the installed songs.dta
     t0 = time.time()
     while True:
+        step()
         if con.size(dta_remote) is not None:
             break
         if time.time() - t0 > timeout:
@@ -666,6 +677,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     deadline = time.time() + timeout
     while True:
         bad = {}
+        step()
         for name, it in items.items():
             if not name.startswith("USRDIR/"):
                 continue
@@ -677,6 +689,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
         if time.time() > deadline:
             raise DeployError(f"installed files incomplete/mismatched: {bad}")
         time.sleep(poll)
+    step()
     if con.read(dta_remote) != want_dta:
         raise DeployError("installed songs.dta differs from the one in the pkg")
     log(f"installed: {game_dir}/USRDIR/{folder} ({len([n for n in items if n.startswith('USRDIR/')])} files verified)")
@@ -707,7 +720,7 @@ def _console_turn(args):
         return contextlib.nullcontext()
     wait = float(getattr(args, "wait", 1800))
     if consolelock.install_locked() or consolelock.ftp_paused():
-        log(f"another job is using the PS3 link; waiting up to {wait:.0f}s for it")
+        log(f"another job is using the PS3 link ({consolelock.describe()}); waiting up to {wait:.0f}s for it")
     return consolelock.console_link(wait=wait)
 
 
@@ -721,14 +734,14 @@ def cmd_deploy(args) -> int:
         if args.dry_run:
             deploy(args.slug, con=None, dry_run=True, library_json=Path(args.library_json) if args.library_json else None)
             return 0
-        with _console_turn(args):
+        with _console_turn(args) as held:
             with checked_package(args.slug) as (copy, sha):
                 con = open_console(args)
                 try:
                     deploy(args.slug, con=con, dry_run=False, timeout=args.timeout, poll=args.poll,
                            library_json=Path(args.library_json) if args.library_json else None,
                            skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall, pkg=copy,
-                           expect_sha256=sha)
+                           expect_sha256=sha, guard=held.check if held is not None else None)
                 finally:
                     con.close()
     except Refused as e:

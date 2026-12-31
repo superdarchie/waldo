@@ -29,7 +29,8 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent   # data
+ROOT = (Path(os.environ["RB3F_ROOT"]) if os.environ.get("RB3F_ROOT")   # tests: a private root
+        else Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent)   # data
 CODE = Path(__file__).resolve().parent.parent          # the checkout this script belongs to
 sys.path.insert(0, str(CODE / "scripts"))
 sys.path.insert(0, str(CODE))
@@ -116,6 +117,8 @@ class Link:
         for attempt in range(1, TRIES + 1):
             try:
                 return fn(self.get())
+            except consolelock.ConsoleBusy:
+                raise                    # the link stayed busy or was taken: stop, do not retry
             except (ftplib.all_errors + (RuntimeError,)) as e:  # all_errors covers OSError/EOFError
                 last = e
                 log(f"  {what}: try {attempt}/{TRIES} failed: {e!r}; closing connection")
@@ -498,7 +501,30 @@ def main():
     a = ap.parse_args()
     if a.cmd == "fetch" and len(a.items) % 2:
         raise SystemExit("fetch needs pairs: REMOTE_REL LOCAL")
-    {"scan": cmd_scan, "repair": cmd_repair, "report": cmd_report, "fetch": cmd_fetch}[a.cmd](a)
+    fn = {"scan": cmd_scan, "repair": cmd_repair, "report": cmd_report, "fetch": cmd_fetch}[a.cmd]
+    if a.cmd != "scan":
+        return fn(a)
+    clear_downloads(older_than=consolelock.READER_FILE_FRESH)   # left by an interrupted scan
+    try:
+        fn(a)
+    except consolelock.ConsoleBusy as e:
+        raise SystemExit(f"scan stopped: {e}. Results so far are saved; run it again later to continue.")
+    finally:
+        clear_downloads()
+
+
+def clear_downloads(older_than: float = 0.0) -> None:
+    """Empty this scanner's download folder (tmp/scan_moggs): defective files have already been
+    moved to ps3/scan/<FOLDER>/, anything still here is an unfinished or finished temp copy."""
+    if not TMP.is_dir():
+        return
+    now = time.time()
+    for f in TMP.iterdir():
+        try:
+            if f.is_file() and now - f.stat().st_mtime >= older_than:
+                f.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

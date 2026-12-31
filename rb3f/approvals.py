@@ -46,22 +46,29 @@ def _lock():
     return FileLock(str(path) + ".lock", timeout=15)
 
 
-def _load() -> dict:
-    data = config.load_json(_path(), default={})
+def _load() -> tuple[dict, bool]:
+    """(state, stamped): requests from before timestamps existed count as just arrived."""
+    try:
+        data = config.load_json(_path(), default={})
+    except ValueError:
+        data = {}
     if not isinstance(data, dict):
         data = {}
     if "pending" not in data:                       # first format: the pending map itself
         data = {"pending": data, "refused": {}}
     data.setdefault("refused", {})
-    now = time.time()
+    now, stamped = time.time(), False
+    for item in data["pending"].values():
+        if isinstance(item, dict) and not isinstance(item.get("at"), (int, float)):
+            item["at"], stamped = now, True
     data["pending"] = {k: v for k, v in data["pending"].items()
-                       if isinstance(v, dict) and now - float(v.get("at", 0)) < EXPIRES}
-    return data
+                       if isinstance(v, dict) and now - float(v["at"]) < EXPIRES}
+    return data, stamped
 
 
 def _update(fn) -> bool:
     with _lock():
-        data = _load()
+        data, _ = _load()
         changed = fn(data)
         config.save_json(_path(), data)
         return bool(changed)
@@ -70,21 +77,22 @@ def _update(fn) -> bool:
 def pending() -> dict:
     """cloud_id -> {row_id, title, artist, slug, requested, at}; expired requests are left out."""
     with _lock():
-        return _load()["pending"]
+        data, stamped = _load()
+        if stamped:
+            config.save_json(_path(), data)
+        return data["pending"]
 
 
 def discard(cloud_id: str) -> None:
     _update(lambda d: d["pending"].pop(cloud_id, None) is not None)
 
 
-def remember_refusal(slug: str) -> None:
-    """Answer requests for this exact build with the same refusal until the song is rebuilt."""
-    try:
-        sha = config.load_json(config.song_dir(slug) / "dist" / "build.json").get("sha256")
-    except (OSError, ValueError):
-        return
-    if sha:
-        _update(lambda d: d["refused"].__setitem__(slug, sha))
+def remember_refusal(slug: str, sha256: str | None) -> None:
+    """Answer requests for this exact package (the one that was checked) with the same refusal,
+    until the song is rebuilt. Only for refusals that would repeat (rb3f.installcheck.Refused
+    `deterministic`); a temporary failure is never remembered."""
+    if sha256:
+        _update(lambda d: d["refused"].__setitem__(slug, sha256))
 
 
 def resolve(row: dict) -> str:
@@ -116,7 +124,7 @@ def resolve(row: dict) -> str:
     if build.get("magma") != "require":
         raise Refused(f"songs/{slug} was not built with Magma checks")
     with _lock():
-        refused = _load()["refused"].get(slug)
+        refused = _load()[0]["refused"].get(slug)
     if refused and refused == build.get("sha256"):
         raise Refused(f"songs/{slug}: this build already failed the pre-install checks; rebuild it")
     problems = installcheck.qa_problems(slug) + installcheck.package_problems(slug, verify_hash=False)
@@ -151,26 +159,33 @@ def install(client, row: dict, slug: str, *, wait: float = 600, quiet_seconds: f
     copy (it also requires the XMB and never replaces an installed song). The approval is used up
     once the console is ours; when the console stays busy it is kept for another try."""
     rid = row["row_id"]
+    got_link = False
     try:
-        with consolelock.console_link(wait=wait, quiet_seconds=quiet_seconds):
+        with consolelock.console_link(wait=wait, quiet_seconds=quiet_seconds) as held:
+            got_link = True
             discard(row["cloud_id"])
             try:
                 with installcheck.checked_package(slug) as (copy, sha):
                     client.set_status(rid, "Deploying", INSTALLING, expected=row)
                     con = (con_factory or console)()
                     try:
-                        result = ps3.deploy(slug, con=con, pkg=copy, expect_sha256=sha)
+                        result = ps3.deploy(slug, con=con, pkg=copy, expect_sha256=sha, guard=held.check)
                     finally:
                         con.close()
             except installcheck.Refused as e:
-                remember_refusal(slug)
+                if e.deterministic:
+                    remember_refusal(slug, e.sha256)
                 client.set_status(rid, "Install failed", REFUSED, expected=row)
                 say(f"[songbook] not installed: {e}")
                 return "refused"
         if not result.get("installed"):
             raise ps3.DeployError("installation could not be confirmed")
-    except consolelock.ConsoleBusy:
-        say("[songbook] another job is using the PS3 link; the request stays pending. Approve it again later.")
+    except consolelock.ConsoleBusy as exc:
+        if got_link:                                 # the lock was lost part-way: stopped between files
+            say(f"[songbook] install stopped: {exc}")
+            client.set_status(rid, "Install failed", FAILED, expected=row)
+            return "failed"
+        say(f"[songbook] {exc}; the request stays pending. Approve it again later.")
         return "busy"
     except Exception as exc:  # noqa: BLE001 - reported locally, generic text in the queue
         say(f"[songbook] install failed: {type(exc).__name__}: {exc}")

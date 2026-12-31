@@ -11,7 +11,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent
+ROOT = (Path(os.environ["RB3F_ROOT"]) if os.environ.get("RB3F_ROOT")   # tests: a private root
+        else Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent)
 sys.path.insert(0, str(ROOT))
 from rb3f import dta  # noqa: E402
 
