@@ -1292,3 +1292,69 @@ def test_enclose_notes_extends_or_pulls_markers_and_parts_keep_the_invariant():
     assert all(TC._enclosed(ph, n) for k in ("vocals", "harm1", "harm2", "harm3") if parts.get(k)
                for n in parts[k]["notes"])
     assert info["phrase_invariant_unresolved"] == 0
+
+
+# ----------------------------------------------------------------------------- vocal overdrive vs notes (jersey_giant)
+def test_moved_boundary_keeps_the_last_lead_note_off_the_next_phrase_start():
+    # regression (jersey_giant): touching phrases, the harmony note starts where the last lead note
+    # ends - the boundary moved onto that point, so overdrive on the next phrase began as a note ended
+    ph = [[0, 1000], [1000, 1000]]
+    lead = [[100, 290, 60, "La", ""], [1100, 200, 62, "Lo", ""]]
+    h = [[390, 800, 64, "ah", ""]]
+    TC.fit_boundaries(ph, lead, h)
+    starts = [p[0] for p in ph]
+    assert not any(n[0] < s <= n[0] + n[1] for n in lead for s in starts)
+
+
+def test_clear_phrase_starts_shortens_a_note_ending_on_the_next_marker():
+    ph = [[0, 1000], [1000, 1000]]
+    notes = [[700, 300, 60, "la", ""], [1000, 200, 62, "Lo", ""]]
+    assert TC.clear_phrase_starts(ph, notes) == 1
+    assert notes[0][0] + notes[0][1] == 1000 - TC.EDGE and notes[1][0] == 1000
+
+
+def _od_chart(note_end):
+    ch = _vchart([(1.0, 2.0), (2.0, 3.0)], [(1.1, note_end, 60, "La", ""), (2.0, 2.4, 62, "Lo", "")], od=[(2.0, 3.0)])
+    return ch
+
+
+def test_validator_rejects_overdrive_that_begins_during_a_note():
+    import tempfile
+    from pathlib import Path
+
+    from rb3f.midi_io import write_midi
+    from rb3f.validate import Issues, check_raw_midi
+    from rb3f.vocals.rbn_rules import od_edge_issues
+
+    bad, good = _od_chart(2.0), _od_chart(1.9)              # a note ending exactly at the overdrive start
+    assert [r for r, *_ in od_edge_issues(bad.parts)] == ["vocal_od_during_note"]
+    assert od_edge_issues(good.parts) == []
+    off = _vchart([(1.0, 2.0), (2.0, 3.0)], [(1.1, 1.9, 60, "La", ""), (2.0, 2.4, 62, "Lo", "")], od=[(2.0, 2.8)])
+    assert [r for r, *_ in od_edge_issues(off.parts)] == ["vocal_od_phrase"]
+    for ch, n_err in ((bad, 1), (good, 0)):                 # as a hard error on the written MIDI (HARM1 too)
+        ch.parts["harm2"] = _vchart([(1.0, 2.0)], [(1.1, 1.5, 64, "ah", "")]).parts["vocals"]
+        ch.parts["harm2"].phrases, ch.parts["harm2"].overdrive = [], []
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "n.mid"
+            write_midi(ch, mp)
+            I = Issues(TM120)
+            check_raw_midi(mp, I)
+        od = [e for e in I.errors if e["rule"].startswith("vocal_od")]
+        assert len(od) == 2 * n_err and ({e["part"] for e in od} == ({"vocals", "harm1"} if n_err else set()))
+
+
+def test_vocal_overdrive_placement_skips_a_phrase_whose_start_a_note_still_sounds():
+    from rb3f.chart.overdrive import place_vocal_overdrive
+
+    ph, ns = _lines(10, gap=0.0)
+    ch = _vchart(ph, ns)
+    place_vocal_overdrive(ch, TM120)
+    first = {o.tick for o in ch.parts["vocals"].overdrive}
+    k = next(i for i, s in enumerate(sorted(ch.parts["vocals"].phrases, key=lambda s: s.tick)) if s.tick in first)
+    st = sorted(ch.parts["vocals"].phrases, key=lambda s: s.tick)[k].tick
+    # make the previous phrase's last note end exactly on that start
+    vn = ch.parts["vocals"].notes
+    i = max((j for j, n in enumerate(vn) if n.tick < st), key=lambda j: vn[j].tick)
+    vn[i] = vn[i]._replace(dur=st - vn[i].tick)
+    place_vocal_overdrive(ch, TM120)
+    assert st not in {o.tick for o in ch.parts["vocals"].overdrive}

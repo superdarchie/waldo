@@ -259,6 +259,17 @@ def check_raw_midi(path, I: Issues) -> None:
 
     _fmt, tpq, raw = parse_smf(path)
     tracks = [_Track(t) for t in raw]
+    try:                      # vocal overdrive per track as written (the writer builds HARM1 from PART VOCALS)
+        from rb3f.midi_io import _read_vocals
+        from rb3f.vocals.rbn_rules import od_edge_issues
+
+        names = {"PART VOCALS": "vocals", "HARM1": "harm1", "HARM2": "harm2", "HARM3": "harm3"}
+        vparts = {names[t.name.strip()]: _read_vocals(t, []) for t in tracks if (t.name or "").strip() in names}
+        for rule, msg, part, tick in od_edge_issues(vparts):
+            soft = I.mode == "corpus" and rule != "vocal_od_during_note"     # Harmonix MIDI: see od_edge_issues
+            (I.warn if soft else I.err)(rule, msg, part, None, tick)
+    except Exception as e:    # never let the check itself hide the other raw-MIDI checks
+        I.warn("vocal_od_check", f"vocal overdrive check could not run: {type(e).__name__}")
     end = None
     for tr in tracks:
         if tr.name == "EVENTS":

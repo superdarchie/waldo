@@ -337,10 +337,16 @@ def place_vocal_overdrive(chart: Chart, tm: TempoMap) -> dict:
     ph = sorted(v.phrases, key=lambda s: s.tick)
     notes = sorted(n.tick for n in v.notes)
     last_bar = tm.bar_of(max(notes)) if notes else tm.bar_of(ph[-1].tick)
+    spans = [(n.tick, n.tick + max(1, n.dur)) for p_ in ("vocals", "harm1") if isinstance(chart.parts.get(p_), VocalPart)
+             for n in chart.parts[p_].notes]
+
+    def clear(s):          # the compiler rejects overdrive that begins / ends while a note sounds
+        a, b = s.tick, s.tick + s.dur
+        return not any(x < a <= y or x < b < y for x, y in spans)
     usable = [i for i, s in enumerate(ph) if tm.bar_of(s.tick + s.dur) <= last_bar - NO_OD_LAST_BARS
-              and bisect.bisect_left(notes, s.tick + s.dur) > bisect.bisect_left(notes, s.tick)]
+              and bisect.bisect_left(notes, s.tick + s.dur) > bisect.bisect_left(notes, s.tick) and clear(s)]
     if not usable:
-        usable = [i for i in range(len(ph))][: max(1, len(ph) // 2)]
+        usable = [i for i in range(len(ph)) if clear(ph[i])][: max(1, len(ph) // 2)] or             [i for i in range(len(ph))][: max(1, len(ph) // 2)]
     n = max(1, int(round(len(ph) / VOCAL_PHRASES_PER_OD)))
     picked = []
     for k in range(n):
