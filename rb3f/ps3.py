@@ -44,6 +44,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from html import unescape
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
@@ -362,22 +363,34 @@ _TITLE_RE = re.compile(r"\b([A-Z]{4}\d{5})\b")
 
 
 def parse_cpursx(html: str) -> dict:
-    """What webMAN's /cpursx.ps3 says: running title id (None = XMB) and HDD free space.
-
-    The running game is printed between the "[ Exit ]" link and the "CPU:" temperature line
-    (same parse as scripts/ps3_rb3dx.py).  Anything that looks like a title id there means a
-    game is running."""
-    text = re.sub(r"(?s)<script.*?</script>|<style.*?</style>|<[^>]+>", " ", html)
+    """Read the current webMAN status. Only a parsed, empty running_text means XMB."""
+    markup = re.sub(r"(?is)<!--.*?-->|<script\b.*?</script>|<style\b.*?</style>", " ", html)
+    text = unescape(re.sub(r"<[^>]+>", " ", markup))
     text = re.sub(r"\s+", " ", text)
-    m = re.search(r"\[ Exit \]\s*(.*?)\s*CPU:", text)
-    seg = m.group(1) if m else None
+    m = re.search(r"\[\s*Exit\s*\]\s*(.*?)\s*CPU:", text)
+    seg = m.group(1).strip() if m else ""
     tid = _TITLE_RE.search(seg) if seg else None
+    # webMAN MOD only emits the Exit action in game. Its home screen marks
+    # the memory reading with (XMB). A missing Exit action alone proves nothing.
+    home = re.search(r"\bMEM: \d[\d,.' ]* KB \(XMB\) HDD: \d", text)
+    has_exit = "/xmb.ps3$exit" in markup.lower()
+    if home:
+        # Only inspect the status header. A mounted disc can be listed below
+        # the readings even when the game isn't running.
+        header = text[:home.start()]
+        temps = re.search(r"\bCPU: \d+.*?\bRSX: \d+", header)
+        conflict = m or has_exit or _TITLE_RE.search(header) or re.search(r"\bpid\s*=", header, re.I)
+        parsed = bool(temps and not conflict)
+    else:
+        # Keep the older empty title slot, but an actual Exit action without
+        # a readable game name must never make a console look idle.
+        parsed = bool(m and (seg or not has_exit))
     free = re.search(r"HDD:\s*([\d.,]+)\s*([GM]B) free", text)
     free_mb = None
     if free:
         v = float(free.group(1).replace(",", ""))
         free_mb = v * 1024 if free.group(2) == "GB" else v
-    return {"parsed": m is not None, "running_text": (seg or "").strip(),
+    return {"parsed": parsed, "running_text": seg,
             "running": tid.group(1) if tid else None, "hdd_free_mb": free_mb}
 
 

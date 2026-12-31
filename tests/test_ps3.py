@@ -51,6 +51,47 @@ def test_allocate_song_id(sandbox):
 
 
 # ----------------------------------------------------------------------------- cpursx
+HOME = """<b>webMAN MOD</b> Refresh Eject Insert Restart Shutdown
+<a href="/cpursx.ps3?up">CPU: 59°C (MAX: 68°C)<br>RSX: 67°C</a><hr>
+<a href="/cpursx.ps3?dn">CPU: 138°F (MAX: 154°F)<br>RSX: 152°F</a>
+<br>GPU: 500 Mhz &bull; VRAM: 650/650 Mhz<hr>
+<a href="/games.ps3">MEM: 1,580 KB (XMB)</a><br>
+<a href="/dev_hdd0">HDD: 9.5 GB free</a><hr>"""
+
+
+def test_home_screen_without_exit_button(tmp_path):
+    con = ps3.LocalConsole(tmp_path)
+    (tmp_path / "cpursx.html").write_text(HOME, encoding="utf-8")
+    state = ps3.check_xmb(con)
+    assert state["parsed"] and state["running"] is None and state["running_text"] == ""
+    assert state["hdd_free_mb"] == 9728
+    with pytest.raises(ps3.DeployError, match="only 9728 MB"):
+        ps3.check_xmb(con, need_mb=10000)
+    assert ps3.parse_cpursx(HOME.replace("1,580 KB", "1580&nbsp;KB"))["parsed"]
+    assert ps3.parse_cpursx(HOME + "<a>Mounted /dev_bdvd/BLUS30463</a>")["parsed"]
+
+
+@pytest.mark.parametrize("page", [
+    HOME.replace("(XMB)", ""),
+    HOME.replace("(XMB)", "") + "<script>MEM: 1,580 KB (XMB)</script>",
+    HOME.replace("RSX:", "other:"),
+    HOME.replace("MEM: 1,580 KB", "Mode:"),
+    HOME.replace("(XMB)", "") + "Back to (XMB)",
+    "BLUS30463 Rock Band 3 " + HOME,
+    "[ Exit ] BLES00000 Other Game " + HOME,
+    "<a href='/xmb.ps3$exit'>Exit</a> " + HOME,
+    "pid=01090200 " + HOME,
+    "[<a href='/xmb.ps3$exit'>Exit</a>] CPU: 55°C RSX: 53°C",
+])
+def test_incomplete_or_conflicting_home_page_never_allows_install(tmp_path, page):
+    con = ps3.LocalConsole(tmp_path)
+    (tmp_path / "cpursx.html").write_text(page, encoding="utf-8")
+    with pytest.raises(ps3.DeployError):
+        ps3.check_xmb(con)
+    with pytest.raises(ps3.DeployError):
+        ps3.check_install_target(con, allow_rb3=True)
+
+
 def test_parse_cpursx():
     xmb = "<b>webMAN</b> <a>[ Exit ]</a> <br>CPU: 55°C RSX: 50°C HDD: 123.4 GB free"
     st = ps3.parse_cpursx(xmb)

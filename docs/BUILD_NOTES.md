@@ -175,9 +175,10 @@ Short name = `o<hash>_<title>_<artist>`, lowercased and cut to 26 chars.
 ## 6. Deploy (implemented in rb3f/ps3.py, tested only against the fake console)
 1. `dist/build.json` + pkg sha256 check.
 2. song_id clash check against `corpus/library.json`.
-3. `GET /cpursx.ps3`: refuse unless the text between `[ Exit ]` and `CPU:` is empty. That parse is taken from
-   `scripts/ps3_rb3dx.py`. **The exact XMB page text has not been seen on this console; check it on first use.**
-   It also checks HDD free space.
+3. `GET /cpursx.ps3` checks for the webMAN home screen. This console shows `(XMB)` beside the
+   memory reading between the temperature and disk readings. The in-game page has an Exit action
+   and a running title. Waldo also accepts the older empty title field. Missing or conflicting
+   status information blocks installation. Waldo checks HDD free space when reported.
 4. Refuse if the folder is already installed (`--reinstall` overrides).
 5. Whole-file STOR to `/dev_hdd0/packages/<slug>.pkg.part`, then SIZE, then a full RETR read-back with SHA-256,
    then RNFR/RNTO to `<slug>.pkg`.

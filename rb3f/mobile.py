@@ -272,9 +272,11 @@ def serve(client, args):
         from rb3f.connected import ORIGIN
         if not config.ONYX.is_file():
             print("Onyx wasn't found. Install it before building PS3 packages. See docs/BUILD_NOTES.md.")
-        print("Open this private pairing link on this computer only, sign in and leave the tab open:")
+        print("The 127.0.0.1 address above is for the local queue. To sync with phones, use the HTTPS link below.")
+        print("Open this private pairing link on this computer only, in a NEW tab signed in as the owner:")
         link = f"{ORIGIN}/#factory={args.port}.{token}"
         print(link, flush=True)
+        print("Keep that tab open. The browser hides #factory= after reading it. Leave the PS3 at the XMB to scan.")
         print("PS3 installs: Songbook can only ask. Each install waits for your approval on this PC:\n"
               "  run `rb3f sheets approve` (or Approve Songbook installs.cmd) in another window.", flush=True)
         if args.open_browser:

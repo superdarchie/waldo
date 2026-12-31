@@ -556,6 +556,10 @@ def wait_for_songs(tab, n):
 
 def test_pairing_imports_installed_songs_and_keeps_cache_on_failure(home, monkeypatch):
     tab, _, console = home
+    # webMAN MOD omits the in-game Exit action at the XMB.
+    (console.root / "cpursx.html").write_text(
+        "CPU: 59°C (MAX: 68°C)<br>RSX: 67°C<hr>MEM: 1,580 KB (XMB)<br>HDD: 9.5 GB free",
+        encoding="utf-8")
     fill_console(console)
     reads = []
     read = console.read
@@ -569,6 +573,7 @@ def test_pairing_imports_installed_songs_and_keeps_cache_on_failure(home, monkey
     cached = [{"folder": "PACK0", "shortname": "track0", "title": "Old", "mid": "track0.mid"}]
     config.save_json(path, cached)
     snapshot = wait_for_songs(tab, 3)
+    assert snapshot["console"] == "At XMB"
     assert sorted(r["title"] for r in snapshot["songs"]) == ["Track 0", "Track 1", "Track 2"]
     assert all(r["state"] == "Installed" for r in snapshot["songs"])
     assert len(reads) == 3 and all(p.endswith("/songs/songs.dta") for p in reads)
