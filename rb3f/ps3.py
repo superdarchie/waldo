@@ -31,8 +31,10 @@ import hashlib
 import io
 import json
 import re
+import secrets
 import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -371,7 +373,8 @@ def parse_cpursx(html: str) -> dict:
             "running": tid.group(1) if tid else None, "hdd_free_mb": free_mb}
 
 
-def check_xmb(con, need_mb: float | None = None) -> dict:
+def check_install_target(con, need_mb: float | None = None, *, allow_rb3: bool = False) -> dict:
+    """An approved song-folder transfer can also run with the US game open."""
     try:
         html = con.http_get("/cpursx.ps3", timeout=20)
     except Exception as e:  # noqa: BLE001
@@ -379,11 +382,15 @@ def check_xmb(con, need_mb: float | None = None) -> dict:
     st = parse_cpursx(html)
     if not st["parsed"]:
         raise DeployError("could not read the running-title line from cpursx.ps3 (unknown webMAN page)")
-    if st["running"] or st["running_text"]:
+    if st["running_text"] and not (allow_rb3 and set(_TITLE_RE.findall(st["running_text"])) == {GAME_ID}):
         raise DeployError(f"a game is running ({st['running_text']!r}); quit to the XMB first")
     if need_mb and st["hdd_free_mb"] is not None and st["hdd_free_mb"] < need_mb:
         raise DeployError(f"only {st['hdd_free_mb']:.0f} MB free on the HDD; need ~{need_mb:.0f} MB")
     return st
+
+
+def check_xmb(con, need_mb: float | None = None) -> dict:
+    return check_install_target(con, need_mb)
 
 
 # =========================================================================== library
@@ -556,6 +563,98 @@ def cmd_library(args) -> int:
 
 
 # =========================================================================== deploy
+def _record_install(slug, folder, want_dta, lib_path):
+    rows = rows_from_dta_bytes(want_dta, folder)
+    for r in rows:
+        r["deployed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        r["slug"] = slug
+    lib = merge_library(config.load_json(lib_path, default=[]), rows, replace_all=False)
+    write_library(lib, lib_path, lib_path.with_suffix(".csv"))
+    config.mark_stage(slug, "deploy", notes=f"USRDIR/{folder}")
+    log(f"library updated: {lib_path}")
+
+
+def rb3_song_files(info: dict) -> dict:
+    """Allow only the five song files from a single Onyx build. Ignore package root files."""
+    folder, short = info["folder"], info["shortname"]
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v) for v in (folder, short)):
+        raise DeployError("Unexpected RB3 folder or shortname")
+    base = f"USRDIR/{folder}/songs"
+    expected = {f"{base}/songs.dta", f"{base}/{short}/{short}.mid.edat",
+                f"{base}/{short}/{short}.mogg", f"{base}/{short}/gen/{short}.milo_ps3",
+                f"{base}/{short}/gen/{short}_keep.png_ps3"}
+    files = {name: size for name, size in info["files"].items() if name.startswith("USRDIR/")}
+    if set(files) != expected or any(size <= 0 for size in files.values()):
+        raise DeployError(f"{folder}: unexpected song files. Use the XMB installer for this layout.")
+    return files
+
+
+def deploy_rb3_folder(info: dict, con) -> dict:
+    """Publish one preflighted new song while RB3 Deluxe is idle. Never run the XMB installer."""
+    from .build import sha256_file
+
+    settings = config.load_config()["ps3"]
+    game = f"/dev_hdd0/game/{GAME_ID}"
+    if settings["game_dir"].rstrip("/") != game:
+        raise DeployError("Running game and configured PS3 folder differ.")
+    slug, folder, short = info["slug"], info["folder"], info["shortname"]
+    files = rb3_song_files(info)
+    pkg = config.song_dir(slug) / "dist" / f"{slug}.pkg"
+    if sha256_file(pkg) != info["sha256"]:
+        raise DeployError(f"{slug}: package changed since preflight")
+    dest = f"{game}/USRDIR/{folder}"
+    prefix = f"USRDIR/{folder}/"
+    metadata = "songs/songs.dta"
+    # Stay on the same filesystem for RNFR/RNTO, outside the library during upload.
+    parent = "/dev_hdd0/packages"
+    stage = f"{parent}/waldo-{secrets.token_hex(8)}.part"
+
+    def ready():
+        if check_install_target(con, allow_rb3=True)["running"] != GAME_ID:
+            raise DeployError("Rock Band 3 closed during the comparison. Retry the install.")
+        if con.exists_dir(dest) or con.size(dest) is not None:
+            raise DeployError(f"{dest} already exists. Nothing replaced.")
+
+    ready()
+    with tempfile.TemporaryDirectory() as tmp:
+        p = _pkg_module().Pkg(pkg)
+        try:
+            entries = [it for it in p.items() if not it["is_dir"] and it["name"] in files]
+            if len(entries) != len(files) or {it["name"]: it["size"] for it in entries} != files:
+                raise DeployError(f"{slug}: package file list changed")
+            for item in entries:
+                local = Path(tmp) / item["name"][len(prefix):]
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(p.read_data(item["offset"], item["size"]))
+                if local.stat().st_size != item["size"]:
+                    raise DeployError(f"{slug}: incomplete song file in package")
+        finally:
+            p.f.close()
+        dta_bytes = (Path(tmp) / metadata).read_bytes()
+        rows = rows_from_dta_bytes(dta_bytes, folder)
+        if (len(rows) != 1 or rows[0]["shortname"] != short
+                or str(rows[0]["song_id"]) != str(info["song_id"])):
+            raise DeployError(f"{slug}: package song identity changed")
+        if not con.exists_dir(parent):
+            con.mkdir(parent)
+        log(f"Staging {slug} outside the game in {stage}")
+        for sub in ("", "/songs", f"/songs/{short}", f"/songs/{short}/gen"):
+            con.mkdir(stage + sub)
+        for name in sorted(files):
+            rel = name[len(prefix):]
+            local, remote = Path(tmp) / rel, f"{stage}/{rel}"
+            con.upload(local, remote)
+            if con.size(remote) != files[name] or con.sha256(remote) != sha256_file(local):
+                raise DeployError(f"FTP verification failed for {remote}. Song not published.")
+        ready()
+        con.rename(stage, dest)
+    if (any(con.size(f"{game}/{name}") != size for name, size in files.items())
+            or con.read(f"{dest}/{metadata}") != dta_bytes):
+        raise DeployError(f"Could not verify {dest} after the FTP rename. Check the console.")
+    _record_install(slug, folder, dta_bytes, config.CORPUS / "library.json")
+    return {"installed": True, "folder": folder, "song_id": info["song_id"]}
+
+
 def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, poll: float = 5.0,
            library_json: Path | None = None, skip_xmb_check: bool = False, reinstall: bool = False) -> dict:
     sd = config.song_dir(slug)
@@ -665,14 +764,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
         log(f"note: {remote_pkg} is still on the console (webMAN normally deletes it)")
 
     # 4. library
-    rows = rows_from_dta_bytes(want_dta, folder)
-    for r in rows:
-        r["deployed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        r["slug"] = slug
-    lib = merge_library(lib, rows, replace_all=False)
-    write_library(lib, lib_path, lib_path.with_suffix(".csv"))
-    config.mark_stage(slug, "deploy", notes=f"USRDIR/{folder}")
-    log(f"library updated: {lib_path}")
+    _record_install(slug, folder, want_dta, lib_path)
     return {**plan, "installed": True, "pkg_left_on_console": leftover}
 
 

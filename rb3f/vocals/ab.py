@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import csv
+import ftplib
 import hashlib
 from importlib.util import find_spec
 import json
@@ -119,7 +120,7 @@ def listen_times(charts):
     return moments
 
 
-def prepare(root, snapshot, label, reference):
+def prepare(root, snapshot, label, reference, *, install_only=False):
     song, files, hashes, key, experiment = snapshot
     slug = f"vab{key[:12]}{label[0].lower()}"
     dest = config.song_dir(slug)
@@ -133,6 +134,8 @@ def prepare(root, snapshot, label, reference):
         print(f"Reusing {title}")
         return dest
 
+    if install_only:
+        raise ComparisonError(f"{title}: no saved comparison for these inputs. Run Compare Vocals.cmd.")
     print(f"Preparing {title}", flush=True)
     # Stage privately and publish only complete copies. No links to editable source files.
     with tempfile.TemporaryDirectory(dir=config.SONGS, prefix="vtmp") as temp:
@@ -182,11 +185,13 @@ def require_qa(folder):
         raise ComparisonError(f"{folder.name}: {validate.qa_summary(report)}. See {folder / 'qa/report.json'}.")
 
 
-def package(folder, project_only):
+def package(folder, project_only, *, install_only=False):
     slug = folder.name
     song = config.load_song(slug)
     receipt = folder / "dist/build.json"
     if not receipt.exists():
+        if install_only:
+            raise ComparisonError(f"{slug}: missing build. Run Compare Vocals.cmd.")
         require_qa(folder)
         build.build(slug, magma="require", project_only=project_only, copy_to_dist=False)
         if project_only:
@@ -218,7 +223,7 @@ def check_collisions(packages, inventory):
                     raise ComparisonError(f"{info['slug']}: {field} {info[field]} already used. Nothing overwritten.")
 
 
-def compare(roots, project_only=False):
+def compare(roots, project_only=False, *, install_only=False):
     rows, packages = [], []
     for root in roots:
         snapshot = inputs(root)
@@ -229,7 +234,7 @@ def compare(roots, project_only=False):
         charts = []
         seen = {}
         for label in LABELS:
-            folder = prepare(root, snapshot, label, reference)
+            folder = prepare(root, snapshot, label, reference, install_only=install_only)
             chart = Chart.load(folder / CHART)
             charts.append(chart)
             report = config.load_json(folder / "qa/vocals/check.json")
@@ -244,7 +249,7 @@ def compare(roots, project_only=False):
                 print(f"{label} matches {same}. Skipping duplicate package.")
             else:
                 seen[signature] = label
-                info = package(folder, project_only)
+                info = package(folder, project_only, install_only=install_only)
                 if info:
                     packages.append(info)
             rows.append(dict(source=root.name, song=snapshot[0]["title"], artist=song["artist"],
@@ -255,6 +260,8 @@ def compare(roots, project_only=False):
                                        for k in ("vocals", "harm2", "harm3")),
                              missed_s=pm["voiced_without_note_s"], recall=pm["octave_folded_voiced_recall"],
                              three_part_s=report["harmony_counts"]["three_part_s"]))
+        if install_only:
+            continue
         moments = listen_times(charts)
         for row in rows[-len(LABELS):]:
             for mode, times in moments.items():
@@ -283,7 +290,11 @@ def install(packages, con):
     """Preflight the entire batch, then serialize normal, verified, non-replacing installs."""
     settings = config.load_config()["ps3"]
     usrdir = settings["game_dir"] + "/USRDIR"
-    ps3.check_xmb(con)
+    running = ps3.check_install_target(con, allow_rb3=True)["running"]
+    if running:
+        print("Rock Band 3 detected. Keep Deluxe at the main menu until all transfers finish.", flush=True)
+    else:
+        print("XMB detected. Using the webMAN package installer.", flush=True)
     inventory, errors = ps3.scan_library(con, usrdir)
     if errors or not inventory:
         raise ComparisonError("Cannot verify the PS3 library. Check webMAN FTP and sync Songbook first.")
@@ -302,8 +313,12 @@ def install(packages, con):
             raise ComparisonError(f"{slug}: comparison changed after preparation.")
         pkg = folder / "dist" / info["pkg_file"]
         actual = build.inspect_pkg(pkg)
-        if not same_identity(info, actual) or actual["dta"]["name"] != song["title"]:
+        if (not same_identity(info, actual) or actual["dta"]["name"] != song["title"]
+                or actual["sha256"] != info["sha256"] or actual["pkg_size"] != info["pkg_size"]):
             raise ComparisonError(f"{slug}: package metadata differs from the comparison.")
+        if running:
+            if ps3.rb3_song_files(actual) != ps3.rb3_song_files(info):
+                raise ComparisonError(f"{slug}: package contents differ from the build.")
         path = settings["packages_dir"] + "/" + pkg.name
         if (con.exists_dir(usrdir + "/" + info["folder"]) or con.size(path) is not None
                 or con.size(path + ".part") is not None):
@@ -311,12 +326,16 @@ def install(packages, con):
         pending.append(info)
     check_collisions(pending, inventory)
     if pending:
-        ps3.check_xmb(con, need_mb=sum(p["pkg_size"] for p in pending) * 3 / 1e6 + 50)
+        need_mb = sum(p["pkg_size"] for p in pending) * (1 if running else 3) / 1e6 + 50
+        if ps3.check_install_target(con, need_mb, allow_rb3=True)["running"] != running:
+            raise ComparisonError("PS3 changed state during the scan. Retry the installation.")
     for info in pending:
-        result = ps3.deploy(info["slug"], con=con)
+        result = ps3.deploy_rb3_folder(info, con) if running else ps3.deploy(info["slug"], con=con)
         if not result.get("installed"):
             raise ComparisonError(f"{info['slug']}: installation could not be confirmed.")
         print(f"Verified {info['dta']['name']}")
+    if running:
+        print("Transfers complete. Use Refresh Library in Rock Band 3 Deluxe now.")
 
 
 def report(rows):
@@ -371,19 +390,24 @@ def run(args):
         if args.plan:
             return 0
         with FileLock(str(config.ROOT / "queue.worker.lock"), timeout=0):
-            if not args.project_only and not config.ONYX.is_file():
-                raise ComparisonError(f"Use the Windows factory checkout with Onyx and Magma at {config.ONYX}.")
-            if find_spec("swift_f0") is None:
-                raise ComparisonError("Install Waldo's vocal-comparison extra first.")
-            for model in ("game", "rmvpe"):
-                if args.guided:
-                    model_files.install(model)
-                model_files.require(model)
-            rows, packages = compare(roots, args.project_only)
-            report(rows)
-            if not packages or not args.guided:
+            if args.install_only:
+                print("Checking saved builds only. No new analysis or builds.", flush=True)
+                _, packages = compare(roots, install_only=True)
+            else:
+                if not args.project_only and not config.ONYX.is_file():
+                    raise ComparisonError(f"Use the Windows factory checkout with Onyx and Magma at {config.ONYX}.")
+                if find_spec("swift_f0") is None:
+                    raise ComparisonError("Install Waldo's vocal-comparison extra first.")
+                for model in ("game", "rmvpe"):
+                    if args.guided:
+                        model_files.install(model)
+                    model_files.require(model)
+                rows, packages = compare(roots, args.project_only)
+                report(rows)
+            if not packages or not (args.guided or args.install_only):
                 return 0
-            print("Leave the PS3 on the XMB. Originals will not be replaced.")
+            print("Leave RB3 Deluxe idle at its main menu for FTP, or stay at the XMB for package installation.")
+            print("Only new song folders will be added. Wait until transfers finish to refresh the library.")
             ip = config.load_config()["ps3"]["ip"]
             confirm = input(f"Type INSTALL to install up to {len(packages)} test packages on {ip}, or press Enter to stop: ")
             if confirm.strip() == "INSTALL":
@@ -397,6 +421,6 @@ def run(args):
         return 0
     except Timeout:
         print("Close the running Songbook factory window before building comparisons. Restart it afterward.")
-    except (OSError, ValueError, RuntimeError, ImportError, KeyError, EOFError) as exc:
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError, EOFError, ftplib.Error) as exc:
         print(f"Comparison stopped. {exc}")
     return 1

@@ -154,19 +154,23 @@ def test_listen_times_distinguish_parts():
 
 
 class FixturePackage:
-    """Test transport with only the package container substituted by a DTA file."""
+    """A test DTA and four inert files in the same folders as an Onyx package."""
     def __init__(self, path):
         self.f = path.open("rb")
         self.folder = "O" + path.stem.upper()
         self.content_id = "UP8802-BLUS30463_00-" + self.folder
+        base = f"USRDIR/{self.folder}/songs/{path.stem}"
+        self.data = {f"USRDIR/{self.folder}/songs/songs.dta": self.f.read(),
+                     f"{base}/{path.stem}.mid.edat": b"chart", f"{base}/{path.stem}.mogg": b"audio",
+                     f"{base}/gen/{path.stem}.milo_ps3": b"anim",
+                     f"{base}/gen/{path.stem}_keep.png_ps3": b"cover", "ICON0.PNG": b"package icon"}
 
     def items(self):
-        return [dict(name=f"USRDIR/{self.folder}/songs/songs.dta", offset=0, size=len(self.f.read()),
-                     overwrite=True, is_dir=False)]
+        return [dict(name=name, offset=i, size=len(data), overwrite=False, is_dir=False)
+                for i, (name, data) in enumerate(self.data.items())]
 
     def read_data(self, offset, length):
-        self.f.seek(offset)
-        return self.f.read(length)
+        return list(self.data.values())[offset][:length]
 
 
 def fake_build(slug, **options):
@@ -178,7 +182,11 @@ def fake_build(slug, **options):
     out.mkdir()
     pkg = out / f"{slug}.pkg"
     pkg.write_bytes(dta.encode())
+    bundle = FixturePackage(pkg)
+    files = {i["name"]: i["size"] for i in bundle.items()}
+    bundle.f.close()
     config.save_json(out / "build.json", dict(slug=slug, folder=folder, shortname=slug,
+                     files=files,
                      pkg_file=pkg.name, pkg_size=pkg.stat().st_size, sha256=build.sha256_file(pkg),
                      magma="require", song_id=song["song_id"], roundtrip_tracks=["PART VOCALS"],
                      dta=dict(name=song["title"],rank=dict(vocals=150))))
@@ -289,3 +297,86 @@ def test_mirrored_harm1_required_in_package(home):
     config.save_json(root / "qa/report.json", {"ok": True, "errors": []})
     with pytest.raises(ab.ComparisonError, match="track is missing"):
         ab.package(root, False)
+
+
+RB3_PAGE = "[ Exit ] BLUS30463 Rock Band 3 01.05 &nbsp; pid=01090200 CPU: 52C HDD: 70 GB free"
+
+
+def test_resume_six_in_deluxe_without_models_or_rebuild(home, simulated, monkeypatch, capsys):
+    con, old = simulated
+    roots = old.parents[2]
+    icon = roots.parent / "ICON0.PNG"
+    icon.write_bytes(b"deluxe icon")
+    before = old.read_bytes()
+    _, packages = ab.compare(home)
+    (con.root / "cpursx.html").write_text(RB3_PAGE)
+    with pytest.raises(ps3.DeployError, match="game is running"):
+        ps3.check_xmb(con)
+    def forbidden(*a, **kw):
+        pytest.fail("resume must not analyze, rebuild, or install models")
+    for obj, name in ((build, "build"), (ab.model_files, "install"), (pipeline, "analyse"), (check, "run")):
+        monkeypatch.setattr(obj, name, forbidden)
+    monkeypatch.setattr(ab, "find_spec", lambda name: None)
+    monkeypatch.setattr(ps3, "open_console", lambda args: con)
+    monkeypatch.setattr("builtins.input", lambda prompt: "INSTALL")
+    writes = []
+    def upload(local, remote):
+        assert remote.startswith("/dev_hdd0/packages/waldo-")
+        assert "ICON0.PNG" not in remote
+        writes.append(remote)
+        ps3.LocalConsole.upload(con, local, remote)
+    monkeypatch.setattr(con, "upload", upload)
+    assert main(["vocals-ab", "--install-only"]) == 0
+    assert "Refresh Library" in capsys.readouterr().out
+    assert len(writes) == 30 and not list((con.root / "dev_hdd0/packages").iterdir())
+    assert old.read_bytes() == before and icon.read_bytes() == b"deluxe icon"
+    assert all((roots / i["folder"] / "songs/songs.dta").is_file() for i in packages)
+    assert len([r for r in catalog.records() if r.get("slug") and r["state"] == "Installed"]) == 6
+    assert main(["vocals-ab", "--install-only"]) == 0
+    assert len(writes) == 30
+    assert set(con.http_log) == {"/cpursx.ps3"}
+
+
+def test_deluxe_refuses_other_games_and_stops_before_first_upload(home, simulated):
+    con, old = simulated
+    _, packages = ab.compare(home[:1])
+    page = con.root / "cpursx.html"
+    for text in ["Unrecognized", RB3_PAGE.replace("BLUS30463", "BLES00000"),
+                 RB3_PAGE.replace("BLUS30463", "Other"), RB3_PAGE.replace("70 GB", "1 MB")]:
+        page.write_text(text)
+        with pytest.raises(ps3.DeployError):
+            ab.install(packages, con)
+    page.write_text(RB3_PAGE)
+    last = packages[-1]
+    last["files"]["USRDIR/../PARAM.SFO"] = 4
+    config.save_json(config.song_dir(last["slug"]) / "dist/build.json", last)
+    with pytest.raises(ps3.DeployError, match="unexpected song files"):
+        ab.install(packages, con)
+    assert not list((con.root / "dev_hdd0/packages").iterdir())
+    assert {f.name for f in old.parents[2].iterdir()} == {"MAIN"}
+
+
+def test_deluxe_incomplete_staging_never_publishes(home, simulated, monkeypatch):
+    con, old = simulated
+    _, packages = ab.compare(home[:1])
+    page = con.root / "cpursx.html"
+    page.write_text(RB3_PAGE)
+    with monkeypatch.context() as m:
+        m.setattr(con, "sha256", lambda remote: "bad")
+        with pytest.raises(ps3.DeployError, match="verification failed"):
+            ab.install(packages, con)
+    with monkeypatch.context() as m:
+        def exit_game(local, remote):
+            ps3.LocalConsole.upload(con, local, remote)
+            page.write_text(con.XMB_PAGE)
+        m.setattr(con, "upload", exit_game)
+        with pytest.raises(ps3.DeployError, match="closed"):
+            ab.install(packages, con)
+    assert {f.name for f in old.parents[2].iterdir()} == {"MAIN"}
+    assert not (config.CORPUS / "library.json").exists()
+
+
+def test_install_only_without_saved_build_does_not_create_copies(home, simulated):
+    assert main(["vocals-ab", "--install-only"]) == 1
+    assert not list(config.SONGS.glob("vab*"))
+    assert not simulated[0].http_log

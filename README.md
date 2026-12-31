@@ -14,6 +14,8 @@
 
 For **Little Talks** and **Where You Are**, close the running factory and launch **Compare Vocals.cmd**. It prepares separate **A Original**, **B Experimental** and **C Consensus** copies, skips identical vocal charts and offers PS3 installation after validation. [Read the comparison guide](docs/VOCAL_AB.md) for setup, listening suggestions and how to collect feedback from both phones.
 
+The comparison launcher can also install new song folders over FTP with Rock Band 3 Deluxe idle at its main menu. Wait for **Transfers complete**, then use **Refresh Library**. To resume a completed build, use [the install-only command](docs/VOCAL_AB.md#powershell-options). Regular Songbook package installations still use the XMB.
+
 Tap a vocal song in **Library** and go to **Vocal playtest**. Pick Solo or a harmony part, enter the song time in minutes and seconds, choose what happened and tap **Save moment**. Either household member can mark a passage while the factory is offline. The hosted site shares these reports. Reconnect the updated home factory once to enable the controls for your songs.
 
 Run [a vocal comparison](docs/VOCAL_LAB.md) to check the flagged passages across the available models. The phone shows measurements for the local chart after a fresh vocal check. Songs known only from PS3 metadata can still collect reports.

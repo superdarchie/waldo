@@ -115,6 +115,7 @@ def register(sub):
     mode.add_argument("--plan", action="store_true", help="check source projects without building")
     mode.add_argument("--project-only", action="store_true", help="validate and write Onyx projects without packaging")
     mode.add_argument("--guided", action="store_true", help="set up models, build, then offer PS3 installation")
+    mode.add_argument("--install-only", action="store_true", help="resume verified comparison installs without rebuilding")
     mode.add_argument("--results", action="store_true", help="list synced Songbook feedback by version")
     p.set_defaults(func=cmd_ab)
 
