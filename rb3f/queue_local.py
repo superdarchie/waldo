@@ -80,6 +80,14 @@ class LocalBackend:
     def read_all(self, tab: str) -> list[list[str]]:
         return self._read(tab)
 
+    def delete_column(self, tab: str, index: int, expected: str) -> bool:
+        """Remove one column (0-based) while its header still reads `expected`."""
+        rows = self._read(tab)
+        if not rows or index >= len(rows[0]) or rows[0][index].strip() != expected.strip():
+            return False
+        self._write(tab, [r[:index] + r[index + 1:] for r in rows])
+        return True
+
     def write_rows(self, tab: str, first_row: int, rows: list[list]) -> None:
         cur = self._read(tab)
         width = max([len(r) for r in cur] + [len(r) for r in rows] + [1])

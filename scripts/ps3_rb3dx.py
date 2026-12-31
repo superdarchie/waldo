@@ -24,12 +24,21 @@ import time
 import urllib.request
 from pathlib import Path
 
-HOST = "10.0.0.246"
 GAME = "/dev_hdd0/game/BLUS30463"
 SAVE_GLOB_ROOT = "/dev_hdd0/home"
 ROOT = Path(__file__).resolve().parent.parent
 if os.path.exists("R:/scripts"):          # short drive mapping avoids MAX_PATH problems
     ROOT = Path("R:/")
+if os.environ.get("RB3F_TEST_ROOT"):                 # tests only: a private root
+    ROOT = Path(os.environ["RB3F_TEST_ROOT"])
+    os.write(2, f"[{Path(__file__).name}] RB3F_TEST_ROOT is set: data root {ROOT} (tests only)\n".encode())
+CODE = Path(__file__).resolve().parent.parent       # this script's own checkout (its rb3f package)
+if str(CODE) not in sys.path:
+    sys.path.insert(0, str(CODE))
+from rb3f import config as _rcfg  # noqa: E402
+from rb3f import consolelock  # noqa: E402  (every FTP use takes the shared console lock)
+
+HOST = _rcfg.load_config()["ps3"]["ip"]              # console address from config.yaml
 BACKUP = ROOT / "ps3" / "backup_pre_rb3dx"
 STAGE = ROOT / "tools" / "rb3dx_stage"
 MANIFEST = BACKUP / "manifest.json"
@@ -330,8 +339,15 @@ def main():
     i.add_argument("--resume", action="store_true")
     sub.add_parser("rollback")
     a = ap.parse_args()
-    {"status": cmd_status, "backup": cmd_backup, "stage": cmd_stage, "install": cmd_install,
-     "rollback": cmd_rollback}[a.cmd](a)
+    fn = {"status": cmd_status, "backup": cmd_backup, "stage": cmd_stage, "install": cmd_install,
+          "rollback": cmd_rollback}[a.cmd]
+    if a.cmd == "stage":                  # local only
+        return fn(a)
+    try:
+        with consolelock.console_link():  # waits for other console jobs, pauses the scanners
+            fn(a)
+    except consolelock.ConsoleBusy as e:
+        raise SystemExit(f"console link busy: {e}; nothing was done")
 
 
 if __name__ == "__main__":

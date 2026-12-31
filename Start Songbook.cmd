@@ -23,6 +23,7 @@ if errorlevel 1 (
     )
 )
 echo Leave this window and the signed-in Songbook tab open.
-echo Installations require confirmation by the Songbook owner and the PS3 at the XMB.
-"%python%" -I -u rb3f_dev.py sheets serve --connect --allow-install --open-browser
+echo Songbook can only ask for PS3 installs. Approve each one on this PC with
+echo "Approve Songbook installs.cmd" (the PS3 must be at the XMB).
+"%python%" -I -u rb3f_dev.py sheets serve --connect --open-browser
 if errorlevel 1 pause

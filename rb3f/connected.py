@@ -1,4 +1,10 @@
-"""Loopback-only link between the signed-in Songbook tab and a home factory."""
+"""Loopback-only link between the signed-in Songbook tab and a home factory.
+
+Trust boundary: the paired tab runs a page served by the hosted site and holds the pairing
+token, so everything arriving here counts as coming from the hosted side. It may hand over
+requests and uploads, read a minimal status snapshot, and *ask* for an install. It cannot
+install: installs are approved and run on this PC with `rb3f sheets approve` (rb3f.approvals).
+"""
 from __future__ import annotations
 
 import re
@@ -7,18 +13,41 @@ import time
 
 from flask import abort, jsonify, request
 
-from rb3f import build, config, playtests, ps3
+from rb3f import approvals, config, consolelock, playtests, ps3, sheets
 
 ORIGIN = "https://waldo-songbook.unhurriedheron2048.chatgpt.site"
 ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
+# What the hosted page may know about a song: enough to list, filter and rank it. Never a path,
+# folder, shortname, song ID, author, cover, lyric text or lyric source.
+HOSTED_SONG_FIELDS = ("title", "artist", "album", "year", "genre", "state", "vocal_parts", "harmony",
+                      "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats")
+# Request state shown on the hosted page, by status. Factory notes reach it only when they are
+# one of the fixed, path-free notes in sheets.PUBLIC_NOTES / approvals.PUBLIC_NOTES.
+STATUS_NOTES = {
+    "Queued": "Waiting for the factory.",
+    "Needs audio": "Waiting for a recording. Attach your file, or ask the owner to add it to the music folder.",
+    "Separating": "Working on it.", "Analyzing": "Working on it.", "Charting": "Working on it.",
+    "Building": "Working on it.",
+    "QA Failed": "The chart needs work before it can be built. The owner will review it.",
+    "QA Passed": "Working on it.",
+    "Built": "Built on the factory computer.",
+    "Deploying": approvals.INSTALLING,
+    "Installed": "On the PS3.",
+    "Install failed": approvals.FAILED,
+    "Error": "The factory stopped. The owner will check it.",
+    "Exported": "MP3 ready on the factory computer.",
+}
+PUBLIC_NOTES = sheets.PUBLIC_NOTES | approvals.PUBLIC_NOTES
+REJECTED = "The factory could not accept this request or its files. Check the file type and try again."
+
 
 def console():
-    settings = config.load_config()["ps3"]
-    return ps3.FtpConsole(settings["ip"], settings["ftp_port"])
+    return approvals.console()
 
 
 def probe():
+    """webMAN's HTTP status page only (no FTP)."""
     con = console()
     try:
         info = ps3.parse_cpursx(con.http_get("/cpursx.ps3", timeout=4))
@@ -31,66 +60,74 @@ def probe():
         con.close()
 
 
-def install(client, row):
-    """Never accept a path, IP, install URL, or package from the remote caller."""
-    slug = config.slugify(row["title"], row["artist"])
-    sd = config.song_dir(slug)
-    con = None
-    try:
-        song = config.load_song(slug)
-        qa = config.load_json(sd / "qa/report.json")
-        package = config.load_json(sd / "dist/build.json")
-        if not (qa.get("ok") is True and qa.get("errors") == [] and not build.qa_hard_errors(qa)
-                and package.get("magma") == "require" and package.get("slug") == slug
-                and package.get("pkg_file") == f"{slug}.pkg"
-                and package.get("shortname") == row["shortname"] and row["shortname"]
-                and all(song.get(k, "").casefold() == row[k].casefold() for k in ("title", "artist") if row[k])
-                and all(song["stages"][k]["done"] for k in ("validate", "build"))):
-            raise ValueError("Review validation and rebuild before installing.")
-        con = console()
-        result = ps3.deploy(slug, con=con)
-        if not result.get("installed"):
-            raise ps3.DeployError("Installation could not be confirmed")
-        status, summary = "Installed", "Verified installed files and song metadata on the PS3."
-    except Exception as exc:
-        status = "Install failed"
-        summary = ("Check QA and rebuild." if isinstance(exc, (ValueError, KeyError, FileNotFoundError))
-                   else "Check webMAN, XMB and the factory log. Existing packages are never overwritten.")
-        print(f"[songbook] {slug}: {type(exc).__name__}: {exc}")
-    finally:
-        if con:
-            con.close()
-    client.set_status(row["row_id"], status, summary, expected=row)
+def hosted_song(record: dict) -> dict:
+    return {k: record.get(k) for k in HOSTED_SONG_FIELDS}
 
 
-def register(app, client, allow_install, library):
+def hosted_row(row: dict, waiting: dict) -> dict:
+    """One request's state for the hosted page. `shortname` and `reference` stay empty: the
+    deployed worker still expects both keys."""
+    status = row["status"]
+    note = row["qa_summary"] if row["qa_summary"] in PUBLIC_NOTES else STATUS_NOTES.get(status, "")
+    if row["cloud_id"] in waiting and status in approvals.INSTALLABLE:
+        note = approvals.WAITING
+    return {"cloud_id": row["cloud_id"], "status": status, "qa_summary": note, "shortname": "", "reference": ""}
+
+
+def _rejected_path():
+    return consolelock.tmp_dir() / "songbook" / "rejected.json"
+
+
+def reject(cloud_id: str) -> None:
+    """Remember a hosted request this factory refused, so the hosted side hears of it (and drops
+    its copy of the upload) instead of offering it again forever. Kept for a week."""
+    path = _rejected_path()
+    data = config.load_json(path, default={})
+    now = time.time()
+    data = {k: v for k, v in data.items() if now - v < 7 * 86400} if isinstance(data, dict) else {}
+    data[cloud_id] = now
+    config.save_json(path, data)
+
+
+def rejected() -> list[str]:
+    data = config.load_json(_rejected_path(), default={})
+    return [k for k in data if ID.fullmatch(k)] if isinstance(data, dict) else []
+
+
+def register(app, client, library):
     """Only the specific hosted origin can use a paired tab, and it still needs the local key."""
-    lock = threading.Lock()
+    scan_guard = threading.Lock()
     checked, state = float("-inf"), "Checking"
     cursor = 0
     scan_due = 0
     scanning = threading.Event()
     refreshed = threading.Event()
     scan_status = ""
+    BUSY = "The PS3 link is busy with another job. Trying again in two minutes."
 
     def scan():
+        """Background inventory read: polite to every other console job (rb3f.consolelock)."""
         nonlocal scan_due, scan_status
-        con = None
         try:
-            con = console()
-            ps3.refresh_songbook(con)
+            with consolelock.polite_read() as held:
+                con = console()
+                try:
+                    ps3.refresh_songbook(consolelock.PoliteConsole(con, held))
+                finally:
+                    con.close()
             scan_status = "Library synced"
             scan_due = time.monotonic() + 1800
             refreshed.set()
-        except Exception as exc:
+        except consolelock.ConsoleBusy:
+            scan_status = BUSY
+            scan_due = time.monotonic() + 120
+        except Exception as exc:  # noqa: BLE001
             scan_status = "Check webMAN FTP and the RB3 game folder. Retrying in two minutes."
-            print(f"[songbook] PS3 scan: {exc}. Keeping the saved library.", flush=True)
+            print(f"[songbook] PS3 scan: {type(exc).__name__}: {exc}. Keeping the saved library.", flush=True)
             scan_due = time.monotonic() + 120
         finally:
-            if con:
-                con.close()
             scanning.clear()
-            lock.release()
+            scan_guard.release()
 
     @app.after_request
     def cors(response):
@@ -111,60 +148,60 @@ def register(app, client, allow_install, library):
 
     @app.get("/api/link")
     def report():
-        nonlocal checked, state, cursor, scan_due
-        if not lock.locked() and time.monotonic() - checked > 45:
+        nonlocal checked, state, cursor, scan_due, scan_status
+        if not scanning.is_set() and time.monotonic() - checked > 45:
             state = probe()
             checked = time.monotonic()
             if state != "At XMB":
                 scan_due = 0
-        # A large console scan can take minutes. Keep reporting the cached library
-        # and serialize FTP with package deployment, including the inventory write.
-        if state == "At XMB" and time.monotonic() >= scan_due and lock.acquire(blocking=False):
-            scanning.set()
-            threading.Thread(target=scan, name="ps3-library", daemon=False).start()
-        rows = []
-        for row in client.read_queue():
-            if ID.fullmatch(row["cloud_id"]):
-                item = {k: row[k] for k in ("cloud_id", "status", "shortname", "reference", "qa_summary")}
-                if item["status"] == "Error":
-                    item["qa_summary"] = "The factory stopped. Check the local queue for details."
-                rows.append(item)
+        # A console scan can take minutes. It runs in the background and gives way to every
+        # other console job: never while the install lock is held or the pause flag is up.
+        if state == "At XMB" and not scanning.is_set() and time.monotonic() >= scan_due:
+            if consolelock.ftp_paused() or consolelock.install_locked() or consolelock.waiters():
+                scan_status, scan_due = BUSY, time.monotonic() + 120
+            elif scan_guard.acquire(blocking=False):
+                scanning.set()
+                # not a daemon: quitting must never cut a whole-file transfer short
+                threading.Thread(target=scan, name="ps3-library", daemon=False).start()
+        waiting = approvals.pending()
+        rows = [hosted_row(row, waiting) for row in client.read_queue() if ID.fullmatch(row["cloud_id"])]
+        known = {r["cloud_id"] for r in rows}
+        rows += [{"cloud_id": k, "status": "Error", "qa_summary": REJECTED, "shortname": "", "reference": ""}
+                 for k in rejected() if k not in known]
         # Rotate through history so the API's snapshot limit never blocks new imports.
         # Each batch is repeated on later cycles if a report fails in transit.
         if cursor >= len(rows):
             cursor = 0
         batch = rows[cursor:cursor + 500]
         cursor += len(batch)
-        result = {"rows": batch, "console": state, "allow_install": allow_install, "busy": lock.locked(),
+        # allow_install tells the hosted page it may *ask* for installs; each one still waits
+        # for the owner's approval on this PC (rb3f.approvals)
+        result = {"rows": batch, "console": state, "allow_install": True,
+                  "busy": scanning.is_set() or consolelock.install_locked(),
                   "inventory": "Reading PS3 song metadata…" if scanning.is_set() else scan_status}
         if request.args.get("library") or refreshed.is_set():
             result["playtest_cursor"] = playtests.cursor()
             refreshed.clear()
-            songs = library()
-            for item in songs:
-                item.pop("cover", None)
+            songs = [hosted_song(item) for item in library()]
             # A fresh checkout or offline console is not an authoritative empty library.
             if songs:
                 result["songs"] = songs
         return jsonify(result)
 
     @app.post("/api/link/install/<cloud_id>")
-    def deploy(cloud_id):
-        if not allow_install or not ID.fullmatch(cloud_id) or not lock.acquire(blocking=False):
-            abort(409, "PS3 installation is unavailable.")
+    def install_request(cloud_id):
+        """Record that the hosted page asked for this install. Never touches the console."""
+        if not ID.fullmatch(cloud_id):
+            abort(400, "Invalid request identifier.")
+        row = next((r for r in client.read_queue() if r["cloud_id"] == cloud_id), None)
+        if row is None:
+            abort(409, "Only completed packages can be installed.")
         try:
-            row = next((r for r in client.read_queue() if r["cloud_id"] == cloud_id), None)
-            if not row or row["mode"] == "Media" or row["status"] not in ("Built", "Install failed"):
-                abort(409, "Only completed packages can be installed.")
-            client.set_status(row["row_id"], "Deploying", "Checking PS3 and package", expected=row)
-            def run():
-                try:
-                    install(client, row)
-                finally:
-                    refreshed.set()
-                    lock.release()
-            threading.Thread(target=run, name="ps3-install", daemon=False).start()
-        except Exception:
-            lock.release()
-            raise
-        return jsonify(started=True)
+            slug = approvals.resolve(row)
+        except approvals.Refused as e:
+            print(f"[songbook] install request for row {row['row_id']} refused: {e}", flush=True)
+            abort(409, "Only completed, validated packages built by this factory can be installed.")
+        if approvals.request(row, slug):
+            print(f"[songbook] Install requested from Songbook: {row['title']} - {row['artist']} (queue row "
+                  f"{row['row_id']}). To install it, run on this PC:  rb3f sheets approve {row['row_id']}", flush=True)
+        return jsonify(pending=True), 202

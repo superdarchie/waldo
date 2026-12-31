@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -116,6 +119,115 @@ def built_record(slug: str, song: dict, build: dict) -> dict:
     return {**metadata, "slug": slug, "shortname": build.get("shortname") or slug,
             "song_id": build.get("song_id") or metadata["song_id"], "folder": build.get("folder"),
             "state": "Built", "lyrics_source": song.get("lyrics_source"), "origin": "rb3f"}
+
+
+# --------------------------------------------------------------------------- one song, one folder
+def _key(text) -> str:
+    """Case-, accent- and punctuation-insensitive form of a title or artist."""
+    text = "".join(c for c in unicodedata.normalize("NFKD", str(text or "")).casefold()
+                   if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[\W_]+", " ", text.replace("&", " and ")).split())
+
+
+def _matches(rec: dict, title: str, artist: str) -> bool:
+    return _key(rec.get("title")) == _key(title) and (not _key(artist) or _key(rec.get("artist")) == _key(artist))
+
+
+def factory_songs(title: str, artist: str = "") -> list[str]:
+    """Slugs of the songs/ projects for this title (and artist, when one is given)."""
+    if not _key(title):
+        return []
+    hits = []
+    for path in sorted(config.SONGS.glob("*/song.json")):
+        try:
+            song = config.load_json(path)
+        except (OSError, ValueError):
+            continue
+        if isinstance(song, dict) and _matches(song, title, artist):
+            hits.append(path.parent.name)
+    return hits
+
+
+def console_songs(title: str, artist: str = "") -> list[dict]:
+    """Entries of the console inventory (corpus/library.json) for this title (and artist)."""
+    if not _key(title):
+        return []
+    rows = config.load_json(config.CORPUS / "library.json", default=[])
+    return [r for r in rows if isinstance(r, dict) and _matches(r, title, artist)]
+
+
+_DEVICE_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+def safe_slug(slug: str) -> str:
+    """Windows device names (con, nul, com1, ...) are not usable as folder names."""
+    return slug + "_song" if slug.lower() in _DEVICE_NAMES else slug
+
+
+def unique_slug(title: str, artist: str = "") -> str:
+    """A songs/ folder name nobody uses yet. Two songs that slugify alike never share a folder."""
+    base = safe_slug(config.slugify(title, artist))
+    if not config.song_dir(base).exists():
+        return base
+    for n in range(2, 10000):
+        slug = f"{base[:34]}_{n}"
+        if not config.song_dir(slug).exists():
+            return slug
+    raise RuntimeError("no free song folder name")
+
+
+def arranged(slug: str) -> bool:
+    """Hand-arranged (chart/notes_*.md or chart/review.md): same test as rb3f.audio.beats.arranged_markers."""
+    chart = config.song_dir(slug) / "chart"
+    return chart.is_dir() and bool(list(chart.glob("notes_*.md")) or list(chart.glob("review.md")))
+
+
+@dataclass
+class Link:
+    """What a request for a song that may already exist turns into (see `link_request`)."""
+    kind: str               # built | console | resume | busy | ambiguous
+    slug: str | None = None
+    shortname: str = ""
+    installed: bool = False
+
+
+def link_request(title: str, artist: str = "") -> Link | None:
+    """Tie a request to the song it names when that song already exists. None: a new song.
+
+    * built - a songs/ project with a complete, validated build: no stage runs again.
+    * resume - a project an earlier queue request created that has not finished (no
+      hand-arranging): the pipeline continues from its first unfinished stage.
+    * busy - any other project (made by hand, hand-arranged, or the owner's work in progress):
+      nothing runs; the request waits until the owner finishes it.
+    * console - not a project here but already in the console inventory.
+    * ambiguous - a title-only request that fits several songs.
+    A request never creates a second folder for an existing song, so it never gets a second
+    song ID either (IDs come only from rb3f.ps3.allocate_song_id() at build time).
+    """
+    from rb3f import installcheck
+
+    slugs = factory_songs(title, artist)
+    if len(slugs) > 1:
+        return Link("ambiguous")
+    if slugs:
+        slug = slugs[0]
+        if not installcheck.qa_problems(slug) and not installcheck.package_problems(slug, verify_hash=False):
+            build = config.load_json(config.song_dir(slug) / "dist" / "build.json")
+            installed = {(r.get("folder"), r.get("shortname"))
+                         for r in config.load_json(config.CORPUS / "library.json", default=[]) if isinstance(r, dict)}
+            short = build.get("shortname") or ""
+            return Link("built", slug, short, (build.get("folder"), short) in installed)
+        song = config.load_song(slug)
+        if song.get("request_origin") == "queue" and not arranged(slug):
+            return Link("resume", slug)
+        return Link("busy", slug)
+    console = console_songs(title, artist)
+    if len(console) > 1 and not _key(artist):
+        if len({(_key(r.get("title")), _key(r.get("artist"))) for r in console}) > 1:
+            return Link("ambiguous")
+    if console:
+        return Link("console", installed=True)
+    return None
 
 
 def records() -> list[dict]:

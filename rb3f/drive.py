@@ -31,12 +31,13 @@ def select(files, title, artist):
     media = matches[0]
     stem = _key(Path(media["name"]).stem)
     result = [(media, "track" + Path(media["name"]).suffix.lower())]
-    for suffixes, dest in (((".lyrics.txt", ".txt"), "lyrics.txt"), (intake.COVER_EXTS, "cover")):
-        for suffix in suffixes:
-            group = [item for item in files if _key(item["name"]) == stem + suffix]
-            if len(group) == 1:
-                result.append((group[0], dest if dest.endswith(".txt") else dest + suffix))
-                break
+    # The track's own lyrics file only. Images are album artwork and are never imported:
+    # covers are generated locally (rb3f cover) unless the owner passes one explicitly.
+    for suffix in (".lyrics.txt", ".txt"):
+        group = [item for item in files if _key(item["name"]) == stem + suffix]
+        if len(group) == 1:
+            result.append((group[0], "lyrics.txt"))
+            break
     return result
 
 

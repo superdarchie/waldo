@@ -415,6 +415,7 @@ REAL_SONGS = [s for s in ("uprising", "where_you_are", "evil_woman", "time", "sm
                           "you_get_what_you_give") if (config.ROOT / "songs" / s / "chart" / "chart.json").exists()]
 
 
+@pytest.mark.real_data   # reads the factory's real files (read-only)
 @pytest.mark.skipif(not REAL_SONGS, reason="no real song chart on this machine")
 def test_round_trip_property_real_chart_copy(tmp_path):
     src = config.ROOT / "songs" / REAL_SONGS[0] / "chart" / "chart.json"

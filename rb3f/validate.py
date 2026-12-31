@@ -128,7 +128,7 @@ def valid_section_names() -> set:
     if _VALID_NAMES is None:
         from rb3f import config
 
-        p = config.ROOT / "research" / "rb3_practice_sections_all.txt"
+        p = Path(__file__).resolve().parent.parent / "research" / "rb3_practice_sections_all.txt"  # this checkout
         names = set()
         if p.exists():
             for ln in p.read_text(encoding="utf-8").splitlines():

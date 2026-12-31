@@ -85,7 +85,7 @@ window.songbook = (() => {
       await refresh();
     },
     async install(id,refresh) {
-      if (!confirm("Install this validated package on the home PS3 now? Leave the console at the XMB.")) return;
+      if (!confirm("Ask the factory to install this validated package on the home PS3? The owner approves it on the factory computer.")) return;
       const r = await fetch("/api/install/"+id,{method:"POST",headers});
       if (!r.ok) alert((await r.json()).error);
       await refresh();

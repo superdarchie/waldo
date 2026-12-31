@@ -93,7 +93,8 @@ while a worker is running. Sort and filter **Library** freely between syncs.
 - **Audio File** accepts an exact filename or a path inside a configured music folder or
   `input/`. Leave it empty to search by tags and filename. Put shared recordings in a synced
   music folder available to the computer. A missing file triggers **Needs audio**. The worker
-  retries on the next pass. Optional **Studio reference** links are for version review only.
+  retries on the next pass. (An older sheet's **Studio reference** column is removed by `sheets setup`
+  or the next worker start; the columns after it keep their data.)
 - **QA Summary** reports progress and errors. Set **Status** back to Queued to retry a failed
   request after fixing the issue. **Built** means the package is ready for a separate installation.
   Leave **Cloud request** unchanged for rows submitted through the hosted site.

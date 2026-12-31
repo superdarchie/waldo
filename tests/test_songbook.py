@@ -3,6 +3,7 @@ import io
 import json
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,13 +107,15 @@ def test_real_ingest_and_runner_bridge(client, monkeypatch):
     src = config.INPUT / "Artist - Signal.wav"
     src.write_bytes(audio().read())
     src.with_suffix(".lyrics.txt").write_text("private", encoding="utf-8")
-    src.with_suffix(".jpg").touch()
+    src.with_suffix(".jpg").touch()                 # album artwork next to the file: never adopted
+    (config.INPUT / "cover.png").touch()
     client.add_request("Signal", "Artist", mode="Song + MP3", genre="rock", target_vocals="2")
 
     def simulate_stages(slug, start, through, quiet, progress):
         song = config.load_song(slug)
-        assert song["genre"] == "rock" and song["target_vocals"] == 2 and song["cover"] == "cover.jpg"
-        assert song["lyrics_source"] == "file"
+        assert song["genre"] == "rock" and song["target_vocals"] == 2 and song["cover"] is None
+        assert not list(config.song_dir(slug).glob("cover.*"))
+        assert song["lyrics_source"] == "file" and song["request_origin"] == "queue"
         assert through == "build" and start == "separate" and quiet
         progress("validate")
         dest = config.song_dir(slug) / "dist"
@@ -185,34 +188,103 @@ def test_phone_rejects_bad_batches(client, phone, bad):
     assert not client.pending()
 
 
-def test_reference_ranking_and_missing_audio_flow(client, monkeypatch):
-    from rb3f import references
+def test_missing_audio_just_waits_for_a_file(client, monkeypatch):
+    import urllib.request
 
-    def result(channel, name, video_id):
-        return {"snippet": {"channelTitle": channel, "title": name}, "id": {"videoId": video_id}}
-
-    other = [result("Not the Artist", "Signal", "a" * 11), result("Artist", "Signal (Live)", "b" * 11),
-             result("ArtistVEVO", "Artist - Signal (Official Video)", "c" * 11)]
-    assert references.choose_reference("Signal", "Artist", other) == ""
-    other += [result("ArtistVEVO", "Artist - Signal (Official Audio)", "d" * 11),
-              result("Artist - Topic", "Signal", "e" * 11)]
-    calls = []
-    def search(req, timeout):
-        calls.append(req.full_url)
-        return io.BytesIO(json.dumps({"items": other}).encode())
-
-    references.lookup.cache_clear()
-    monkeypatch.setenv("WALDO_YOUTUBE_API_KEY", "test-key")
-    monkeypatch.setattr(references.urllib.request, "urlopen", search)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: pytest.fail("no outside lookups"))
     client.add_request("Signal", "Artist")
     client.add_request("Speech", "Artist", mode="Media")
     for _ in range(2):
         assert sheets.process_pending(client)["needs_audio"] == 2
     r1, r2 = client.read_queue()
-    assert len(calls) == 1 and calls[0].startswith("https://www.googleapis.com/youtube/v3/search?")
-    assert r1["reference"].endswith("e" * 11) and not r2["reference"]
-    assert "test-key" not in str(r1)
-    references.lookup.cache_clear()
+    assert r1["status"] == r2["status"] == "Needs audio" and "reference" not in r1
+    assert "Studio reference" not in client.backend.read_all("Request Queue")[0]
+
+
+def test_old_queue_with_the_retired_reference_column_still_loads(client):
+    old = sheets.QUEUE_HEADERS[:12] + ["Studio reference", "Cloud request"]
+    link = "https://www.youtube.com/watch?v=" + "e" * 11
+    cloud = "12345678-1234-1234-1234-123456789abc"
+    row = ["Signal", "Artist", "", "Auto", "", "Needs audio", "waiting", "", "2026-01-01 10:00", "", "", "Song",
+           link, cloud]
+    path = config.ROOT / "queue.csv"
+    path.write_text("", encoding="utf-8")
+    client.backend.write_rows("Request Queue", 1, [old, row])
+    loaded, = client.read_queue()                   # readable before any upgrade
+    assert loaded["cloud_id"] == cloud and loaded["status"] == "Needs audio"
+    client.ensure_layout()                          # `sheets setup` / every worker start
+    headers = client.backend.read_all("Request Queue")[0]
+    assert headers[:13] == sheets.QUEUE_HEADERS and "Studio reference" not in headers
+    loaded, = client.read_queue()
+    assert loaded["cloud_id"] == cloud and loaded["status"] == "Needs audio" and loaded["mode"] == "Song"
+    assert link not in path.read_text(encoding="utf-8-sig")
+    client.add_request("Next", "Band")              # new rows line up with the upgraded header
+    assert client.read_queue()[1]["title"] == "Next" and client.read_queue()[1]["cloud_id"] == ""
+    client.set_status(2, "Queued", "again", expected=loaded)
+    assert client.read_queue()[0]["qa_summary"] == "again"
+
+
+class FakeWorksheet:
+    """Records every call; values as the Sheets API would show them."""
+    def __init__(self, rows):
+        self.rows, self.calls = [list(r) for r in rows], []
+
+    def get_all_values(self):
+        self.calls.append("get_all_values")
+        return [list(r) for r in self.rows]
+
+    def cell(self, row, col):
+        self.calls.append(("cell", row, col))
+        return SimpleNamespace(value=self.rows[row - 1][col - 1])
+
+    def delete_columns(self, start, end=None):
+        self.calls.append(("delete_columns", start))
+        for r in self.rows:
+            del r[start - 1]
+
+    def __getattr__(self, name):            # anything else (update, batch_clear, ...) is a write
+        def write(*a, **kw):
+            self.calls.append((name, a, kw))
+        return write
+
+
+def google_queue(rows):
+    import gspread
+
+    backend = sheets.GspreadBackend.__new__(sheets.GspreadBackend)
+    backend.gspread, ws = gspread, FakeWorksheet(rows)
+    backend._ws = {"Request Queue": ws}
+    return backend, ws
+
+
+def test_google_sheet_loses_only_the_retired_column(monkeypatch):
+    pytest.importorskip("gspread")
+    old = sheets.QUEUE_HEADERS[:12] + ["Studio reference", "Cloud request"]
+    cloud = "12345678-1234-1234-1234-123456789abc"
+    backend, ws = google_queue([old, ["Signal", "Artist"] + [""] * 10 + ["link", cloud]])
+    c = sheets.SheetClient(backend, mode="google")
+    assert c.read_queue()[0]["cloud_id"] == cloud                   # either layout reads by header
+    assert c._drop_retired_columns() is True
+    writes = [call for call in ws.calls if call != "get_all_values" and call[0] != "cell"]
+    assert writes == [("delete_columns", 13)]                         # one API column delete, nothing rewritten
+    assert ws.rows[0] == sheets.QUEUE_HEADERS and c.read_queue()[0]["cloud_id"] == cloud
+    # a header that changed in the meantime is left alone
+    backend, ws = google_queue([old[:12] + ["Studio reference (moved)", "Cloud request"]])
+    assert backend.delete_column("Request Queue", 12, "Studio reference") is False
+    assert not any(call[0] == "delete_columns" for call in ws.calls if call != "get_all_values")
+
+
+def test_a_tab_whose_old_column_cannot_go_keeps_its_layout(client, monkeypatch):
+    old = sheets.QUEUE_HEADERS[:12] + ["Studio reference", "Cloud request"]
+    cloud = "12345678-1234-1234-1234-123456789abc"
+    client.backend.write_rows("Request Queue", 1, [old, ["Signal", "Artist"] + [""] * 10 + ["link", cloud]])
+    monkeypatch.setattr(client.backend, "delete_column", lambda *a: False)
+    client.ensure_layout()
+    assert client.backend.read_all("Request Queue")[0] == old          # header not rewritten over the data
+    client.add_request("Next", "Band")
+    nxt = client.read_queue()[1]
+    assert nxt["title"] == "Next" and nxt["mode"] == "Song" and nxt["cloud_id"] == ""
+    assert client.read_queue()[0]["cloud_id"] == cloud
 
 
 def test_embedded_lyrics_and_moved_rows(client):
@@ -234,7 +306,7 @@ def test_embedded_lyrics_and_moved_rows(client):
     assert client.read_queue()[0]["status"] == "Queued"
 
 
-def test_mobile_cover_and_rejected_uploads(client, phone):
+def test_mobile_cover_and_rejected_uploads(client, phone, monkeypatch):
     from PIL import Image
 
     photo = io.BytesIO()
@@ -243,10 +315,25 @@ def test_mobile_cover_and_rejected_uploads(client, phone):
     data = {"items": item, "audio": (audio(), "bad.txt")}
     assert phone.post("/api/queue", headers=AUTH, data=data).status_code == 400
     assert not client.pending()
-    data = {"items": item, "audio": (audio(), "audio.wav"), "cover": (io.BytesIO(photo.getvalue()), "cover.png")}
+    data = {"items": item, "audio": (audio(), "../audio.wav"), "cover": (io.BytesIO(photo.getvalue()), "../x.png")}
     assert phone.post("/api/queue", headers=AUTH, data=data).status_code == 201
-    folder = (config.INPUT / client.pending()[0]["audio_file"]).parent
-    assert (folder / "cover.png").exists()
+    src = config.INPUT / client.pending()[0]["audio_file"]
+    folder = src.parent
+    assert src.name == "track.wav" and folder.parent == config.INPUT / "mobile"
+    assert sorted(p.name for p in folder.iterdir()) == ["cover.png", "track.wav", "upload.json"]
+    # the requester's uploaded cover is an explicit choice and is used
+    assert intake.uploaded_cover(src) == str(folder / "cover.png")
+
+    def stages(slug, **kw):
+        assert config.load_song(slug)["cover"] == "cover.png"
+        return {"ok": False, "failed": "separate", "stages": {"separate": {"note": "stop"}}}
+
+    monkeypatch.setattr(runner, "run", stages)
+    sheets.process_pending(client)
+    assert (config.song_dir("signal_sun") / "cover.png").is_file()
+    # an image that merely sits next to a recording is not a cover, not even in an upload folder
+    (folder / "upload.json").unlink()
+    assert intake.uploaded_cover(src) is None
     album = config.song_dir("signal") / "onyx"
     album.mkdir(parents=True)
     (album / "cover.png").write_bytes(photo.getvalue())
@@ -261,6 +348,13 @@ def test_duplicate_upload_does_not_replace_a_project(client, monkeypatch):
     slug = new_song(str(source), "Day", "Morning")
     source.write_bytes(b"other recording")
     monkeypatch.setattr(runner, "run", lambda *a, **kw: pytest.fail("wrong project"))
+    # a project the queue did not create is never continued or re-ingested
+    result = runner.run_request("Day", "Morning", str(source))
+    assert result["status"] == "Error" and "left unchanged" in result["qa_summary"]
+    assert (config.song_dir(slug) / "audio/source.wav").read_bytes() == audio().read()
+    # one the queue created is continued, but not with a different recording
+    song = config.load_song(slug)
+    config.save_song(slug, dict(song, request_origin="queue"))
     result = runner.run_request("Day", "Morning", str(source))
     assert result["status"] == "Error" and "another recording" in result["qa_summary"]
     assert (config.song_dir(slug) / "audio/source.wav").read_bytes() == audio().read()
@@ -298,3 +392,158 @@ def test_mobile_playtests_are_bound_to_the_chart_without_lyrics(client, phone):
     updated, = phone.get("/api/library", headers=AUTH).json["songs"]
     assert updated["play_id"] == song["play_id"] and "quality" not in updated
     assert phone.post(url, json=flag, headers=AUTH).status_code == 409
+
+
+# ----------------------------------------------------------------------------- one song, one folder
+def built_song(slug, title, artist, song_id, arranged=False, installed=False):
+    """A finished factory project (possibly hand-arranged) with a validated build."""
+    sd = config.song_dir(slug)
+    stages = {k: {"done": True} for k in ("new", "separate", "chart", "validate", "build")}
+    config.save_song(slug, {"slug": slug, "title": title, "artist": artist, "song_id": song_id, "stages": stages})
+    config.save_json(sd / "qa/report.json", {"ok": True, "errors": []})
+    (sd / "dist").mkdir(parents=True)
+    (sd / "dist" / f"{slug}.pkg").write_bytes(b"pkg")
+    config.save_json(sd / "dist/build.json", {"slug": slug, "pkg_file": f"{slug}.pkg", "shortname": slug,
+                                              "folder": "O" + slug.upper(), "song_id": song_id, "magma": "require"})
+    if arranged:
+        (sd / "chart").mkdir()
+        (sd / "chart/notes_guitar.md").write_text("bars 1-8: hand-arranged", encoding="utf-8")
+    if installed:
+        config.save_json(config.CORPUS / "library.json", [{"title": title, "artist": artist, "shortname": slug,
+                                                            "folder": "O" + slug.upper(), "song_id": song_id}])
+    return sd
+
+
+def snapshot(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_duplicate_request_links_to_the_existing_song(client, monkeypatch, installed):
+    sd = built_song("tidesong", "Tide Song", "The Band", 1950000042, arranged=True, installed=installed)
+    before = snapshot(sd)
+    (config.INPUT / "The Band - Tide Song.wav").write_bytes(audio().read())
+    monkeypatch.setattr(runner, "run", lambda *a, **kw: pytest.fail("an existing song is never rebuilt"))
+    allocated = []
+    from rb3f import ps3
+    monkeypatch.setattr(ps3, "allocate_song_id", lambda *a, **kw: allocated.append(1) or 1950000099)
+    client.add_request("Tide Song", "The Band")
+    client.add_request("tide song", "the band")             # the same song asked for twice
+    client.add_request("Tide Song", "")                      # and by title only
+    counts = sheets.process_pending(client)
+    assert counts["linked"] == 3 and counts["built"] == 0
+    rows = client.read_queue()
+    want = "Installed" if installed else "Built"
+    assert [r["status"] for r in rows] == [want] * 3 and {r["shortname"] for r in rows} == {"tidesong"}
+    assert sorted(p.name for p in config.SONGS.iterdir()) == ["tidesong"]      # no second folder
+    assert snapshot(sd) == before and not allocated                              # nothing overwritten, no new ID
+
+
+def test_request_for_a_song_in_progress_waits_without_touching_it(client, monkeypatch):
+    sd = config.song_dir("draft")
+    config.save_song("draft", {"slug": "draft", "title": "Draft Tune", "artist": "Me", "stages": {"new": {"done": True}}})
+    (sd / "chart").mkdir()
+    (sd / "chart/review.md").write_text("bar 12: fix", encoding="utf-8")
+    before = snapshot(sd)
+    (config.INPUT / "Me - Draft Tune.wav").write_bytes(audio().read())
+    monkeypatch.setattr(runner, "run", lambda *a, **kw: pytest.fail("the owner's song is not the queue's to run"))
+    # a request that also asks for settings changes none of them
+    client.add_request("Draft Tune", "Me", target_vocals="2", vocal_gender="female", genre="rock")
+    for _ in range(2):
+        assert sheets.process_pending(client)["linked"] == 1
+    row, = client.read_queue()
+    assert row["status"] == "Queued" and row["qa_summary"] == sheets.LINKED_WAITING
+    assert snapshot(sd) == before and sorted(p.name for p in config.SONGS.iterdir()) == ["draft"]
+    # nor does the pipeline bridge when called directly (only `request_origin: queue` projects run)
+    result = runner.run_request({"title": "Draft Tune", "artist": "Me", "audio_path": "", "target_vocals": 2,
+                                 "vocal_gender": "female", "genre": "rock", "slug": "draft"})
+    assert result["status"] == "Error" and "left unchanged" in result["qa_summary"]
+    assert snapshot(sd) == before
+
+
+def test_request_for_a_console_song_links_to_it(client, monkeypatch):
+    config.save_json(config.CORPUS / "library.json", [{"title": "Old Hit", "artist": "Legends", "shortname": "oldhit",
+                                                        "folder": "PACK1", "song_id": 77}])
+    monkeypatch.setattr(runner, "run", lambda *a, **kw: pytest.fail("already on the console"))
+    client.add_request("Old Hit", "Legends")
+    client.add_request("Old Hit", "")
+    assert sheets.process_pending(client)["linked"] == 2
+    a, b = client.read_queue()
+    assert a["status"] == b["status"] == "Installed"
+    assert a["qa_summary"] == sheets.ON_PS3 and b["qa_summary"] == sheets.ON_PS3_TITLE_ONLY
+    assert not config.SONGS.exists() or not list(config.SONGS.iterdir())
+
+
+def test_songs_that_slugify_alike_get_their_own_folders(client, monkeypatch):
+    built_song("helloworld", "Hello World", "", 1950000001)
+    # "HelloWorld" is another song with the same slug: it gets a fresh folder
+    assert catalog.factory_songs("HelloWorld") == [] and catalog.factory_songs("hello, world!") == ["helloworld"]
+    assert catalog.unique_slug("HelloWorld") == "helloworld_2"
+    # titles with no Latin letters all slugify to "song"; long titles share their first 40 letters
+    assert catalog.unique_slug("東京") == "song"
+    config.song_dir("song").mkdir()
+    assert catalog.unique_slug("大阪") == "song_2"
+    long_a = "A" * 50
+    config.song_dir(config.slugify(long_a)).mkdir(parents=True)
+    assert catalog.unique_slug(long_a + " B") != config.slugify(long_a)
+    seen = []
+
+    def stages(slug, **kw):
+        seen.append(slug)
+        return {"ok": False, "failed": "separate", "stages": {"separate": {"note": "stop"}}}
+
+    monkeypatch.setattr(runner, "run", stages)
+    (config.INPUT / "HelloWorld.wav").write_bytes(audio().read())
+    client.add_request("HelloWorld", "", audio_file="HelloWorld.wav")
+    sheets.process_pending(client)
+    assert seen == ["helloworld_2"] and config.load_song("helloworld")["title"] == "Hello World"
+    assert config.load_song("helloworld_2")["title"] == "HelloWorld"
+
+
+def test_two_requests_for_one_new_song_share_one_folder(client, monkeypatch):
+    (config.INPUT / "Pair - Twin.wav").write_bytes(audio().read())
+    runs = []
+
+    def stages(slug, start, **kw):
+        runs.append((slug, start))
+        if len(runs) == 1:                      # the first request stops early (e.g. GPU busy)
+            return {"ok": False, "failed": "separate", "stages": {"separate": {"note": "busy"}}}
+        config.save_json(config.song_dir(slug) / "qa/report.json", {"ok": True, "errors": []})
+        for stage in ("separate", "chart", "validate", "build"):
+            config.mark_stage(slug, stage)
+        config.save_json(config.song_dir(slug) / "dist/build.json",
+                         {"slug": slug, "pkg_file": "twin.pkg", "shortname": "twin", "magma": "require"})
+        (config.song_dir(slug) / "dist/twin.pkg").touch()
+        return {"ok": True}
+
+    monkeypatch.setattr(runner, "run", stages)
+    client.add_request("Twin", "Pair")
+    client.add_request("Twin", "Pair")
+    sheets.process_pending(client)
+    assert runs == [("twin_pair", "separate"), ("twin_pair", "separate")]    # the second continued the first
+    assert [r["status"] for r in client.read_queue()] == ["Error", "Built"]
+    client.add_request("Twin", "Pair")
+    assert sheets.process_pending(client)["linked"] == 1 and len(runs) == 2
+    assert sorted(p.name for p in config.SONGS.iterdir()) == ["twin_pair"]
+
+
+def test_lyrics_txt_next_to_a_single_recording(client, tmp_path):
+    from rb3f.audio.ingest import new_song
+
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    (alone / "take.wav").write_bytes(audio().read())
+    (alone / "lyrics.txt").write_text("la la", encoding="utf-8")
+    slug = new_song(str(alone / "take.wav"), "Alone", "Solo")
+    assert config.load_song(slug)["lyrics_source"] == "file"
+    assert (config.song_dir(slug) / "lyrics.txt").read_text(encoding="utf-8") == "la la"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for name in ("one.wav", "two.wav"):
+        (shared / name).write_bytes(audio().read())
+    (shared / "lyrics.txt").write_text("la la", encoding="utf-8")
+    slug = new_song(str(shared / "one.wav"), "One", "Duo")
+    assert config.load_song(slug)["lyrics_source"] == "none"          # never another track's lyrics
+    (tmp_path / "given.txt").write_text("na na", encoding="utf-8")
+    slug = new_song(str(shared / "two.wav"), "Two", "Duo", lyrics=str(tmp_path / "given.txt"))
+    assert (config.song_dir(slug) / "lyrics.txt").read_text(encoding="utf-8") == "na na"

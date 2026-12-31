@@ -104,6 +104,7 @@ def test_report_written(tmp_path, monkeypatch):
     assert "part_missing" in rules(rep) or "vocals" in rep["metrics"]
 
 
+@pytest.mark.real_data   # reads the factory's real files (read-only)
 @pytest.mark.skipif(not Path("R:/corpus/mid").exists(), reason="corpus not available")
 def test_harmonix_charts_pass():
     import json

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ps3_rb3dx import connect, rsize, sha256, upload, verify_remote  # noqa: E402
+from ps3_rb3dx import connect, consolelock, rsize, sha256, upload, verify_remote  # noqa: E402
 
 
 def main():
@@ -22,6 +22,14 @@ def main():
     ap.add_argument("--remote", required=True)
     ap.add_argument("--backup", required=True, help="local copy of the file currently on the console")
     a = ap.parse_args()
+    try:
+        with consolelock.console_link():      # the shared console lock + pause flag
+            replace(a)
+    except consolelock.ConsoleBusy as e:
+        raise SystemExit(f"console link busy: {e}; nothing replaced")
+
+
+def replace(a):
     local, backup = Path(a.local), Path(a.backup)
     f = connect()
     cur = rsize(f, a.remote)

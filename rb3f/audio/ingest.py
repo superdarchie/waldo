@@ -13,7 +13,9 @@ def decode_to_wav(src: Path, dst: Path, sr: int = SR) -> None:
     """Decode any audio/video container to 16-bit stereo WAV at `sr` (first audio stream)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".tmp.wav")
-    cmd = [config.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file", "-i", str(src),
+    # -protocol_whitelist file: a crafted upload (playlist, concat script) cannot make ffmpeg open
+    # a network or other non-file input.
+    cmd = [config.ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file", "-i", str(src),
            "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(sr), "-c:a", "pcm_s16le", str(tmp)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 or not tmp.exists():
@@ -45,7 +47,9 @@ def new_song(media: str, title: str, artist: str, album: str | None = None, year
     src = Path(media)
     if not src.is_file():
         raise SystemExit(f"input file not found: {src} (input must be a local file)")
-    slug = slug or config.slugify(title, artist)
+    from rb3f.catalog import safe_slug
+
+    slug = safe_slug(slug or config.slugify(title, artist))     # never a Windows device name
     p = Paths(slug)
     if (p.root / "song.json").exists() and not force:
         raise SystemExit(f"songs/{slug} already exists (use --force to re-ingest)")
@@ -58,9 +62,10 @@ def new_song(media: str, title: str, artist: str, album: str | None = None, year
 
     from rb3f.intake import embedded_lyrics, sidecars
 
-    nearby = sidecars(src)
-    cover = cover or nearby["cover"]
-    lyrics = lyrics or nearby["lyrics"]
+    # Lyrics: --lyrics, else a per-track file next to the audio (or a lyrics.txt that is alone
+    # with this one recording), else the file's own plain lyrics tag. Cover: only --cover (an
+    # image next to the audio is album artwork, never adopted; see rb3f.intake.sidecars).
+    lyrics = lyrics or sidecars(src)["lyrics"]
     cover_rel = None
     if cover:
         c = Path(cover)

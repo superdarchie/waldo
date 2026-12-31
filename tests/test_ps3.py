@@ -73,6 +73,7 @@ def test_merge_library_keeps_extra_keys():
     assert len(out) == 3
 
 
+@pytest.mark.real_data   # reads the factory's real files (read-only)
 def test_library_scan_local_corpus(tmp_path):
     usr = config.ROOT / "corpus" / "ps3_raw" / "USRDIR"
     if not usr.exists():

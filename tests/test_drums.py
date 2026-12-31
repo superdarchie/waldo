@@ -106,6 +106,7 @@ def test_score_against():
     assert s["R"]["f1"] == 1.0
 
 
+@pytest.mark.real_data   # reads the factory's real files (read-only)
 @pytest.mark.skipif(not Path("R:/corpus/mid").exists(), reason="corpus not available")
 def test_reducer_on_a_few_corpus_charts():
     res = R.evaluate_corpus(limit=5)

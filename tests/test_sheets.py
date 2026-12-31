@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from rb3f import sheets
+from rb3f import config, sheets
 from rb3f.queue_local import LocalBackend, TabSpec
 from rb3f.sheets import SheetClient, find_audio, rank_to_tier
 
@@ -46,7 +46,11 @@ class FakeBackend:
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, monkeypatch):
+    # process_pending links a request to an existing song (songs/ or the console inventory):
+    # keep the factory's real folders out of these tests
+    monkeypatch.setattr(config, "SONGS", tmp_path / "songs")
+    monkeypatch.setattr(config, "CORPUS", tmp_path / "corpus")
     c = SheetClient(FakeBackend())
     c.ensure_layout()
     return c

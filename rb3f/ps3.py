@@ -19,6 +19,11 @@ deploy:
 library: walk /dev_hdd0/game/BLUS30463/USRDIR/*/songs/songs.dta, parse every entry, and write
 corpus/library.json + corpus/library.csv (existing extra keys such as `mid`/`decrypt` kept).
 
+`deploy` and `library` take the shared console lock and pause flag first (rb3f/consolelock.py,
+the same ones scripts/batch_songs.py and the PS3 scripts use; `--wait` seconds, default 1800).
+`rb3f deploy` then checks a private copy of the package (rb3f/installcheck.py: validation,
+unchanged package, end-of-song check) and installs exactly that copy.
+
 Testing without the console: `--fake DIR` runs the same code against a local directory that
 plays the console (DIR/dev_hdd0/...; install.ps3 is simulated by extracting the pkg with
 scripts/ps3_pkg.py).  `--dry-run` never connects (deploy) / never writes (library).
@@ -537,11 +542,18 @@ def cmd_library(args) -> int:
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"{f}: {e}")
     else:
-        con = open_console(args)
+        from .consolelock import ConsoleBusy
+
         try:
-            rows, errors = scan_library(con, usrdir)
-        finally:
-            con.close()
+            with _console_turn(args):
+                con = open_console(args)
+                try:
+                    rows, errors = scan_library(con, usrdir)
+                finally:
+                    con.close()
+        except ConsoleBusy as e:
+            log(f"ERROR: {e}; nothing scanned")
+            return 1
     old = config.load_json(jpath, default=[]) if jpath.exists() else []
     merged = merge_library(old, rows, replace_all=True)
     old_keys = {(r.get("folder"), r.get("shortname")) for r in old}
@@ -656,19 +668,30 @@ def deploy_rb3_folder(info: dict, con) -> dict:
 
 
 def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, poll: float = 5.0,
-           library_json: Path | None = None, skip_xmb_check: bool = False, reinstall: bool = False) -> dict:
+           library_json: Path | None = None, skip_xmb_check: bool = False, reinstall: bool = False,
+           pkg: Path | None = None, expect_sha256: str | None = None, guard=None) -> dict:
+    """`pkg` + `expect_sha256`: install exactly this checked copy (rb3f.installcheck.checked_package);
+    refused unless both it and build.json still have the checked SHA-256.
+
+    `guard`: called before every console operation (e.g. `Held.check` of rb3f.consolelock); when
+    it raises, the install stops there, between whole-file transfers, never in the middle of one."""
     sd = config.song_dir(slug)
     bj = sd / "dist" / "build.json"
     if not bj.exists():
         raise DeployError(f"{bj} not found - run `rb3f build {slug}` first")
     info = config.load_json(bj)
-    pkg = sd / "dist" / info["pkg_file"]
+    pkg = Path(pkg) if pkg is not None else sd / "dist" / info["pkg_file"]
     if not pkg.exists():
         raise DeployError(f"{pkg} missing")
+    if pkg.name != info["pkg_file"]:
+        raise DeployError(f"{pkg.name} is not the package build.json describes")
     from .build import sha256_file
 
-    if sha256_file(pkg) != info["sha256"]:
+    digest = sha256_file(pkg)
+    if digest != info["sha256"]:
         raise DeployError(f"{pkg} does not match build.json (rebuilt?) - re-run build")
+    if expect_sha256 is not None and digest != expect_sha256:
+        raise DeployError("the package changed since it was checked - run the install again")
     cfg = config.load_config()["ps3"]
     pkg_dir = cfg.get("packages_dir", "/dev_hdd0/packages")
     game_dir = cfg.get("game_dir", f"/dev_hdd0/game/{GAME_ID}")
@@ -695,6 +718,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
         return plan
     if con is None:
         raise DeployError("no console")
+    step = guard or (lambda: None)
 
     pkg_mod = _pkg_module()
     p = pkg_mod.Pkg(pkg)
@@ -706,6 +730,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     if not skip_xmb_check:
         st = check_xmb(con, need_mb=info["pkg_size"] * 3 / 1e6 + 50)
         log(f"console on the XMB (HDD free {st['hdd_free_mb']} MB)")
+    step()
     if con.size(dta_remote) is not None and not reinstall:
         raise DeployError(f"{dta_remote} already exists (song installed); pass --reinstall to overwrite")
     if not con.exists_dir(pkg_dir):
@@ -715,17 +740,22 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
 
     # 1. upload under a temporary name, verify size + full read-back hash, then rename
     log(f"uploading {pkg.name} ({info['pkg_size'] / 1e6:.1f} MB) -> {remote_tmp}")
+    step()
     con.upload(pkg, remote_tmp)
+    step()
     got = con.size(remote_tmp)
     if got != info["pkg_size"]:
         raise DeployError(f"size mismatch after upload: remote {got}, local {info['pkg_size']}")
+    step()
     h = con.sha256(remote_tmp, progress=True)
     if h != info["sha256"]:
         raise DeployError(f"read-back SHA-256 mismatch ({h} != {info['sha256']}); {remote_tmp} left on console")
+    step()
     con.rename(remote_tmp, remote_pkg)
     log("upload verified (size + full read-back SHA-256)")
 
     # 2. trigger webMAN install
+    step()
     log(f"GET {install_path}")
     try:
         resp = con.http_get(install_path, timeout=120)
@@ -736,6 +766,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     # 3. poll for the installed songs.dta
     t0 = time.time()
     while True:
+        step()
         if con.size(dta_remote) is not None:
             break
         if time.time() - t0 > timeout:
@@ -745,6 +776,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     deadline = time.time() + timeout
     while True:
         bad = {}
+        step()
         for name, it in items.items():
             if not name.startswith("USRDIR/"):
                 continue
@@ -756,6 +788,7 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
         if time.time() > deadline:
             raise DeployError(f"installed files incomplete/mismatched: {bad}")
         time.sleep(poll)
+    step()
     if con.read(dta_remote) != want_dta:
         raise DeployError("installed songs.dta differs from the one in the pkg")
     log(f"installed: {game_dir}/USRDIR/{folder} ({len([n for n in items if n.startswith('USRDIR/')])} files verified)")
@@ -768,18 +801,47 @@ def deploy(slug: str, con=None, dry_run: bool = False, timeout: float = 900.0, p
     return {**plan, "installed": True, "pkg_left_on_console": leftover}
 
 
+def _console_turn(args):
+    """The shared console lock + pause flag (rb3f/consolelock.py) for a real console; a --fake
+    directory is not the console and needs neither."""
+    import contextlib
+
+    from . import consolelock
+
+    if getattr(args, "fake", None):
+        return contextlib.nullcontext()
+    wait = float(getattr(args, "wait", 1800))
+    if consolelock.install_locked() or consolelock.ftp_paused():
+        log(f"another job is using the PS3 link ({consolelock.describe()}); waiting up to {wait:.0f}s for it")
+    return consolelock.console_link(wait=wait)
+
+
 def cmd_deploy(args) -> int:
-    con = None if args.dry_run else open_console(args)
+    """Under the console lock: check a private copy of the package (rb3f/installcheck.py:
+    validation, unchanged package, end-of-song check) and install exactly that copy."""
+    from .consolelock import ConsoleBusy
+    from .installcheck import Refused, checked_package
+
     try:
-        deploy(args.slug, con=con, dry_run=args.dry_run, timeout=args.timeout, poll=args.poll,
-               library_json=Path(args.library_json) if args.library_json else None,
-               skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall)
-    except DeployError as e:
+        if args.dry_run:
+            deploy(args.slug, con=None, dry_run=True, library_json=Path(args.library_json) if args.library_json else None)
+            return 0
+        with _console_turn(args) as held:
+            with checked_package(args.slug) as (copy, sha):
+                con = open_console(args)
+                try:
+                    deploy(args.slug, con=con, dry_run=False, timeout=args.timeout, poll=args.poll,
+                           library_json=Path(args.library_json) if args.library_json else None,
+                           skip_xmb_check=args.skip_xmb_check, reinstall=args.reinstall, pkg=copy,
+                           expect_sha256=sha, guard=held.check if held is not None else None)
+                finally:
+                    con.close()
+    except Refused as e:
+        print(f"[ps3] NOT INSTALLED: {'; '.join(e.problems)}", file=sys.stderr)
+        return 1
+    except (DeployError, ConsoleBusy) as e:
         print(f"[ps3] ERROR: {e}", file=sys.stderr)
         return 1
-    finally:
-        if con is not None:
-            con.close()
     return 0
 
 
@@ -794,6 +856,8 @@ def register(sub) -> None:
     p.add_argument("--library-json", help="library.json to update (default corpus/library.json)")
     p.add_argument("--reinstall", action="store_true", help="allow overwriting an installed folder")
     p.add_argument("--skip-xmb-check", action="store_true", help=argparse_suppress())
+    p.add_argument("--wait", type=float, default=1800,
+                   help="seconds to wait for another job's console lock (tmp/ps3_install.lock)")
     p.set_defaults(func=cmd_deploy)
 
     q = sub.add_parser("library", help="scan every USRDIR/*/songs/songs.dta into corpus/library.json + .csv")
@@ -802,6 +866,8 @@ def register(sub) -> None:
     q.add_argument("--local", metavar="USRDIR", help="scan a local USRDIR mirror instead of FTP")
     q.add_argument("--ip")
     q.add_argument("--library-json", help="output path (default corpus/library.json; .csv alongside)")
+    q.add_argument("--wait", type=float, default=1800,
+                   help="seconds to wait for another job's console lock (tmp/ps3_install.lock)")
     q.set_defaults(func=cmd_library)
 
 

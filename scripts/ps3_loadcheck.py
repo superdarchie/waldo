@@ -29,7 +29,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent
+ROOT = (Path(os.environ["RB3F_TEST_ROOT"]) if os.environ.get("RB3F_TEST_ROOT")   # tests only: a private root
+        else Path("R:/") if os.path.exists("R:/scripts") else Path(__file__).resolve().parent.parent)
+if os.environ.get("RB3F_TEST_ROOT"):
+    os.write(2, f"[{Path(__file__).name}] RB3F_TEST_ROOT is set: data root {ROOT} (tests only)\n".encode())
 sys.path.insert(0, str(ROOT))
 from rb3f import dta  # noqa: E402
 

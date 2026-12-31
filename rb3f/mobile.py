@@ -14,13 +14,14 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_file
 from PIL import Image
+from werkzeug.exceptions import HTTPException
 
 from rb3f import catalog, config, intake, playtests, sheets
 
-MAX_UPLOAD = 300 * 1024 * 1024
+MAX_UPLOAD = 300 * 1024 * 1024    # whole request (local service); the hosted site caps at 24 MB
 PUBLIC_FIELDS = ("title", "artist", "album", "year", "genre", "state", "author", "vocal_parts", "harmony",
                  "busiest", "solo_parts", "seconds", "difficulty", "sections", "stats", "lyrics_source")
-QUEUE_FIELDS = ("row_id", "title", "artist", "status", "updated", "mode", "qa_summary", "shortname", "reference")
+QUEUE_FIELDS = ("row_id", "title", "artist", "status", "updated", "mode", "qa_summary", "shortname")
 
 
 def _items():
@@ -49,6 +50,11 @@ def _items():
 
 
 def _upload(row, folder):
+    """Stage one request's files. Uploads are untrusted: an uploaded name is never a path (only
+    an allow-listed extension is kept), the request size is capped (MAX_UPLOAD here, 24 MB on the
+    hosted site), lyrics must be small UTF-8 text, a cover is decoded by Pillow (PNG/JPEG/WebP
+    only, pixel cap) and re-encoded, and audio is later decoded only by ffmpeg restricted to the
+    file protocol. Nothing in an upload folder is executed."""
     media = request.files.get("audio")
     if not media:
         abort(400, "Attach the recording along with its lyrics or artwork.")
@@ -81,6 +87,8 @@ def _upload(row, folder):
                 im.convert("RGB").save(folder / "cover.png")
         except (OSError, Image.DecompressionBombError):
             abort(400, "Choose a JPEG, PNG or WebP cover.")
+        # The requester chose this image as the cover; images are never picked up otherwise.
+        config.save_json(folder / intake.UPLOAD_MANIFEST, {"cover": "cover.png"})
     destination = config.INPUT / "mobile" / secrets.token_hex(10)
     destination.parent.mkdir(parents=True, exist_ok=True)
     folder.rename(destination)
@@ -88,14 +96,20 @@ def _upload(row, folder):
     return destination
 
 
-def create_app(client, token: str, worker: bool, connect=False, allow_install=False):
+def create_app(client, token: str, worker: bool, connect=False):
     app = Flask(__name__, static_folder="web", static_url_path="/assets")
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD
 
     @app.before_request
     def check_key():
         if request.method == "OPTIONS":
-            return "", 204
+            # Cross-origin use is allowed for the paired hosted tab on /api/link* only; every other
+            # route answers no preflight and sends no CORS headers (browsers then refuse it).
+            from rb3f.connected import ORIGIN
+
+            if connect and request.path.startswith("/api/link") and request.headers.get("Origin") == ORIGIN:
+                return "", 204
+            abort(403, "Cross-origin requests are not accepted here.")
         if request.path.startswith("/api/") and not hmac.compare_digest(
                 request.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
             abort(401, "Open the private link or scan the current QR code on the factory computer.")
@@ -110,10 +124,24 @@ def create_app(client, token: str, worker: bool, connect=False, allow_install=Fa
 
     @app.errorhandler(400)
     @app.errorhandler(401)
+    @app.errorhandler(403)
     @app.errorhandler(409)
     @app.errorhandler(413)
     def problem(error):
         return jsonify(error="Upload limit is 300 MB." if error.code == 413 else error.description), error.code
+
+    # Fixed texts: an unexpected error never sends a path or exception text to a browser.
+    @app.errorhandler(404)
+    def missing(error):
+        return jsonify(error="Not found."), 404
+
+    @app.errorhandler(405)
+    def method(error):
+        return jsonify(error="Method not allowed."), 405
+
+    @app.errorhandler(500)
+    def failed(error):
+        return jsonify(error="The factory could not finish this request. Check the factory window."), 500
 
     @app.get("/")
     def index():
@@ -169,7 +197,7 @@ def create_app(client, token: str, worker: bool, connect=False, allow_install=Fa
     if connect:
         from rb3f import connected
 
-        connected.register(app, client, allow_install, songs_for_phone)
+        connected.register(app, client, songs_for_phone)
 
         @app.post("/api/link/import")
         def receive():
@@ -178,9 +206,17 @@ def create_app(client, token: str, worker: bool, connect=False, allow_install=Fa
                 abort(400, "Invalid request identifier.")
             with client.lock:
                 existing = {r["cloud_id"]: r for r in client.read_queue() if r["cloud_id"]}
-                if cloud_id in existing:
+                if cloud_id in existing or cloud_id in connected.rejected():
                     return jsonify(added=0)
-                return submit(cloud_id=cloud_id, previous=existing.get(request.form.get("previous")))
+                try:
+                    return submit(cloud_id=cloud_id, previous=existing.get(request.form.get("previous")))
+                except HTTPException as e:
+                    if e.code not in (400, 409, 413):
+                        raise
+                    # Answer the hosted side with an Error status so it drops its copy of the upload.
+                    print(f"[songbook] refused a hosted request: {e.description}", flush=True)
+                    connected.reject(cloud_id)
+                    return jsonify(added=0, rejected=True)
 
     @app.post("/api/queue")
     @app.post("/api/queue/<int:row_id>/retry")
@@ -220,11 +256,14 @@ def serve(client, args):
     import waitress
 
     token = secrets.token_urlsafe(24)
-    if (args.allow_install or args.open_browser) and not args.connect:
-        raise SystemExit("--allow-install and --open-browser require --connect")
+    if getattr(args, "allow_install", False):
+        raise SystemExit("--allow-install was removed. Installs asked for on Songbook now wait for your approval "
+                         "on this PC: run `rb3f sheets approve`.")
+    if args.open_browser and not args.connect:
+        raise SystemExit("--open-browser requires --connect")
     if args.connect and (args.lan or args.no_worker):
         raise SystemExit("--connect needs the local worker and runs on loopback only")
-    app = create_app(client, token, worker=not args.no_worker, connect=args.connect, allow_install=args.allow_install)
+    app = create_app(client, token, worker=not args.no_worker, connect=args.connect)
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = waitress.create_server(app, host=host, port=args.port, max_request_body_size=MAX_UPLOAD)
     print(f"Open Waldo on this computer: http://127.0.0.1:{args.port}/#{token}")
@@ -235,6 +274,8 @@ def serve(client, args):
         print("Open this private pairing link on this computer only, sign in and leave the tab open:")
         link = f"{ORIGIN}/#factory={args.port}.{token}"
         print(link, flush=True)
+        print("PS3 installs: Songbook can only ask. Each install waits for your approval on this PC:\n"
+              "  run `rb3f sheets approve` (or Approve Songbook installs.cmd) in another window.", flush=True)
         if args.open_browser:
             import webbrowser
 
