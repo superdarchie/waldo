@@ -14,6 +14,17 @@ from rb3f.vocals import ab, check, pipeline
 import test_pipeline_fixture as fixture
 
 
+def test_moved_factory_ignores_another_waldo_on_short_drive(tmp_path):
+    current, old = tmp_path / "moved", tmp_path / "old"
+    for project in (current, old):
+        (project / "rb3f").mkdir(parents=True)
+        (project / "docs").mkdir()
+    assert config._project_root(current, old) == current
+    assert config._project_root(current, tmp_path / "absent") == current
+    alias = old / ".." / "moved"
+    assert config._project_root(current, alias) == alias
+
+
 def source(slug, title):
     root = fixture.make_song(config.SONGS, slug)
     song = config.load_song(slug)

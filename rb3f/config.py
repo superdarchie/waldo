@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -10,10 +9,19 @@ from typing import Any
 
 import yaml
 
-_HERE = Path(__file__).resolve().parent.parent
-# The project lives under a very long scratch path; R: is a `subst` alias that keeps
-# every path under Windows' 260-character limit. Prefer it whenever it points at us.
-ROOT = Path("R:/") if (os.path.exists("R:/rb3f") and os.path.exists("R:/docs")) else _HERE
+
+def _project_root(checkout: Path, alias: Path) -> Path:
+    """Use the short Windows drive only while it maps to this exact factory."""
+    try:
+        if alias.is_absolute() and alias.samefile(checkout):
+            return alias
+    except OSError:
+        # The optional subst drive can be absent or still point at an old location.
+        pass
+    return checkout
+
+
+ROOT = _project_root(Path(__file__).resolve().parent.parent, Path("R:/"))
 
 SONGS = ROOT / "songs"
 CORPUS = ROOT / "corpus"

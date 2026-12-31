@@ -4,6 +4,8 @@ Close the local Songbook factory after any running job finishes. Double-click **
 
 The launcher looks for `songs/little_talks` and `songs/where_you_are`. It also recognizes a unique matching title in another local folder. Each source needs a saved vocal chart, beat grid, vocal stem and the rest of the working arrangement. A PS3 inventory row alone lacks these files.
 
+If you moved Waldo, open the folder containing `Compare Vocals.cmd`, `rb3f_dev.py`, `.venv`, `songs`, `models` and `tools`. A fresh Git checkout alone lacks the local projects and tools. The launcher prints its factory folder. Wait for Waldo to ask for `INSTALL` after it lists the test packages. Never type it at the normal Windows prompt.
+
 ## What to expect
 
 | Label in the song list | What you sing |
@@ -34,8 +36,8 @@ Open `dist/vocal-tests/comparison.html` on the PC to see each song's three versi
 Run the following commands individually from the checkout. The first checks for the two source projects without building. The second shows saved feedback by version.
 
 ```powershell
-& .\.venv\Scripts\python.exe -I -m rb3f vocals-ab --plan
-& .\.venv\Scripts\python.exe -I -m rb3f vocals-ab --results
+& .\.venv\Scripts\python.exe -I rb3f_dev.py vocals-ab --plan
+& .\.venv\Scripts\python.exe -I rb3f_dev.py vocals-ab --results
 ```
 
 To use different folders, pass one or more exact local folder names after `vocals-ab`. Use `--guided` for setup and the install prompt. With the [optional models installed](VOCAL_LAB.md), omit that flag to build locally or use `--project-only` to validate and export Onyx projects without compiling packages.

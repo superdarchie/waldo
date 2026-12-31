@@ -7,7 +7,7 @@ if not exist "%python%" (
     pause
     exit /b 1
 )
-"%python%" -I -c "import rb3f.connected, waitress, qrcode, gspread, PIL" >nul 2>&1
+"%python%" -I -c "import sys; sys.path.insert(0, '.'); import rb3f.connected, waitress, qrcode, gspread, PIL" >nul 2>&1
 if errorlevel 1 (
     echo Setting up Songbook in the current Waldo environment...
     where uv >nul 2>&1
@@ -24,5 +24,5 @@ if errorlevel 1 (
 )
 echo Leave this window and the signed-in Songbook tab open.
 echo Installations require confirmation by the Songbook owner and the PS3 at the XMB.
-"%python%" -I -u -m rb3f sheets serve --connect --allow-install --open-browser
+"%python%" -I -u rb3f_dev.py sheets serve --connect --allow-install --open-browser
 if errorlevel 1 pause
